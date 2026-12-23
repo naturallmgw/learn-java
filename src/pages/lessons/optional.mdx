@@ -1,0 +1,741 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Optional and null"
+track: l
+module: l7
+meta: about 50 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "null is Java's way of saying \"no value here\", and NullPointerException is the price of forgetting it. You'll see exactly why NPEs happen and how the JVM's helpful messages point at the culprit, then learn Optional: a return type that says \"maybe nothing\" out loud, with map, filter, orElse, orElseGet and orElseThrow. You'll also learn when not to use Optional, and finish by making a null-riddled program safe."
+next:
+  href: lessons/dates-and-times/
+  label: "Next: Dates and times"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A box that might be empty
+
+<Fig name="l7-optional" wide caption="An <code>Optional</code> holds one value or nothing. <code>map</code> and <code>filter</code> work on the value if there is one and pass emptiness along untouched. At the end you choose what an empty box means: a default, a value computed on demand, or an exception." />
+
+Three ideas carry this lesson:
+
+1. **null is a missing object, and touching it throws.** Any reference variable can hold `null`. Calling a method on it, reading a field from it or unboxing it throws `NullPointerException`, and the compiler can't warn you.
+2. **Optional makes "maybe nothing" part of the type.** A method that returns `Optional<Customer>` tells every caller, in its signature, that there might be no customer. The caller has to unwrap it, so they can't forget.
+3. **Optional is for return values.** Use it where a method may legitimately find nothing. Don't use it for fields, parameters or collections; there, check with `Objects.requireNonNull` or use an empty collection.
+
+## <span class="sec-tag">The theory</span>null, NullPointerException and Optional
+
+### Where null comes from
+
+Fields of object type start as `null`. So do the elements of a new `String[]`. `Map.get` returns `null` for a missing key. Lots of older APIs return `null` to mean "not found". Then somewhere far away, someone calls a method on it:
+
+```java
+String drink = orders.get("Tom");      // null: Tom never ordered
+int n = drink.length();                // NullPointerException here
+```
+
+Since Java 14 (on by default since 15), the JVM's **helpful NullPointerException messages** say exactly which value was null: `Cannot invoke "String.length()" because "drink" is null`. Fields, array elements and method results are always named. A local variable's name is only known if the class was compiled with `javac -g`, which IDEs, Maven and Gradle do for you; a bare `javac` (like the Run button) drops local names, so the message says `"<local4>"` instead, meaning the fourth local variable slot.
+
+### Defending against null
+
+| Tool | Use it for |
+|---|---|
+| `if (x != null)` | the plain check, fine in small doses |
+| `Objects.requireNonNull(x, "x")` | rejecting `null` at the door, in constructors and public methods |
+| `Objects.requireNonNullElse(x, fallback)` | a default when `x` is `null` |
+| `Objects.equals(a, b)` | comparing when either side might be `null` |
+| `map.getOrDefault(k, d)` | avoiding `null` from a map lookup |
+| `List.of()`, `Map.of()` | returning "nothing" as an empty collection, never `null` |
+
+Failing fast with `requireNonNull` matters: a `null` stored in a field today blows up next week in unrelated code. Refusing it in the constructor puts the stack trace right where the mistake was made.
+
+### Optional
+
+`java.util.Optional<T>` is a small, immutable box:
+
+```java
+Optional<String> some = Optional.of("latte");          // must not be null
+Optional<String> none = Optional.empty();
+Optional<String> maybe = Optional.ofNullable(lookup()); // null becomes empty
+```
+
+| Method | On a full Optional | On an empty one |
+|---|---|---|
+| `isPresent()`, `isEmpty()` | true / false | false / true |
+| `map(f)` | `Optional` of `f(value)` (empty if `f` returns null) | empty |
+| `flatMap(f)` | `f(value)`, which is itself an `Optional` | empty |
+| `filter(p)` | itself if `p` holds, else empty | empty |
+| `orElse(x)` | the value | `x` |
+| `orElseGet(supplier)` | the value | `supplier.get()` |
+| `orElseThrow()` | the value | throws `NoSuchElementException` |
+| `orElseThrow(supplier)` | the value | throws the exception you supply |
+| `ifPresent(action)`, `ifPresentOrElse(a, b)` | runs `action` | does nothing / runs `b` |
+| `or(supplier)` | itself | the other `Optional` from the supplier |
+| `stream()` | a one-element stream | an empty stream |
+
+### orElse vs orElseGet
+
+`orElse(x)` evaluates `x` *before* it's called, every time, even when the Optional is full. `orElseGet(() -> x)` only runs the lambda when it's empty. For a constant like `"tea"` that's the same. For `orElse(loadFromDatabase())` it means the database is queried every time, used or not. Use `orElseGet` whenever the fallback costs anything.
+
+### When not to use Optional
+
+- **Fields**: an `Optional` field is an extra object per instance and isn't serializable. Use a nullable field privately and return `Optional` from the getter.
+- **Parameters**: callers then have to wrap every argument. Overload the method, or accept `null` and check it.
+- **Collections**: `Optional<List<T>>` has two kinds of nothing. Return an empty list.
+- **Instead of `if (x != null)` on a local**: `Optional.ofNullable(x).ifPresent(...)` is longer and no safer.
+- **`get()` without checking**: that is a NullPointerException with a different name. Prefer `orElseThrow()`, whose name admits the risk.
+
+`OptionalInt`, `OptionalLong` and `OptionalDouble` exist for primitives (you've met them from `IntStream.max()` and `average()`).
+
+<Callout kind="cs">
+C# solved the same problem in the compiler: nullable reference types make <code>string</code> and <code>string?</code> different, and <code>?.</code> and <code>??</code> handle the empty case. Java has no such operators or checks. Optional is a library type you use on purpose, mostly for return values, and tools like annotations (<code>@Nullable</code>) and IDE inspections fill part of the gap.
+</Callout>
+
+## <span class="sec-tag">The code</span>From NPE to Optional
+
+First, the problem. The JVM's message points at the exact expression that was `null`.
+
+<Run title="1. A helpful NullPointerException">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class Customer {
+        String name;
+        Customer friend;
+        Customer(String name) { this.name = name; }
+    }
+
+    public static void main(String[] args) {
+        Map<String, String> usual = new HashMap<>();
+        usual.put("Mahin", "flat white");
+        usual.put("Rafi", "tea");
+
+        for (String who : List.of("Mahin", "Rafi", "Tom")) {
+            try {
+                String drink = usual.get(who);
+                System.out.println(who + " usually has " + drink.length() + " letters of " + drink);
+            } catch (NullPointerException e) {
+                System.out.println(who + ": " + e.getMessage());
+            }
+        }
+
+        Customer ana = new Customer("Ana");
+        try {
+            System.out.println(ana.friend.name.toUpperCase());
+        } catch (NullPointerException e) {
+            System.out.println(e.getMessage());
+        }
+
+        Integer loyaltyPoints = null;
+        try {
+            int points = loyaltyPoints;           // unboxing null
+            System.out.println(points);
+        } catch (NullPointerException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+```
+
+```text
+Mahin usually has 10 letters of flat white
+Rafi usually has 3 letters of tea
+Tom: Cannot invoke "String.length()" because "<local4>" is null
+Cannot read field "name" because "<local2>.friend" is null
+Cannot invoke "java.lang.Integer.intValue()" because "<local3>" is null
+```
+
+</Run>
+
+`ana.friend.name` fails on `.name` because `friend` is null, and the message says so. The `<local4>`, `<local2>` and `<local3>` are local variables (`drink`, `ana`, `loyaltyPoints`): this program was compiled without `-g`, so the JVM only knows their slot numbers. Compiled in an IDE, the same messages read `because "drink" is null`. The last case is easy to miss: assigning an `Integer` to an `int` calls `intValue()` behind the scenes, which can't work on `null`.
+
+Defending at the door, and the null-safe helpers in `Objects`:
+
+<Run title="2. requireNonNull and friends">
+
+```java
+import java.util.*;
+
+public class Main {
+    static final class Order {
+        private final String customer;
+        private final String drink;
+
+        Order(String customer, String drink) {
+            this.customer = Objects.requireNonNull(customer, "customer");
+            this.drink = Objects.requireNonNullElse(drink, "house coffee");
+        }
+
+        @Override
+        public String toString() {
+            return customer + ": " + drink;
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Order("Nadia", "mocha"));
+        System.out.println(new Order("Tom", null));
+        try {
+            new Order(null, "tea");
+        } catch (NullPointerException e) {
+            System.out.println("refused: " + e.getMessage());
+        }
+
+        String a = null, b = "tea";
+        System.out.println("Objects.equals: " + Objects.equals(a, b) + ", " + Objects.equals(null, null));
+        System.out.println("toString: " + Objects.toString(a, "(none)"));
+        System.out.println("hash of null: " + Objects.hashCode(a));
+        System.out.println("isNull: " + Objects.isNull(a) + ", nonNull: " + Objects.nonNull(b));
+
+        Map<String, Integer> stock = Map.of("beans", 12);
+        System.out.println("milk in stock: " + stock.getOrDefault("milk", 0));
+    }
+}
+```
+
+```text
+Nadia: mocha
+Tom: house coffee
+refused: customer
+Objects.equals: false, true
+toString: (none)
+hash of null: 0
+isNull: true, nonNull: true
+milk in stock: 0
+```
+
+</Run>
+
+Now Optional. A lookup that may find nothing returns one, and the caller chooses what nothing means:
+
+<Run title="3. Making and unwrapping Optionals">
+
+```java
+import java.util.*;
+
+public class Main {
+    static final Map<String, String> USUAL = Map.of("Mahin", "flat white", "Rafi", "tea");
+
+    static Optional<String> usualFor(String customer) {
+        return Optional.ofNullable(USUAL.get(customer));
+    }
+
+    public static void main(String[] args) {
+        Optional<String> m = usualFor("Mahin");
+        Optional<String> t = usualFor("Tom");
+        System.out.println(m + " " + t);
+        System.out.println("present? " + m.isPresent() + " " + t.isPresent());
+        System.out.println("isEmpty? " + m.isEmpty() + " " + t.isEmpty());
+
+        System.out.println("orElse:    " + t.orElse("house coffee"));
+        System.out.println("orElseGet: " + t.orElseGet(() -> "today's special"));
+        m.ifPresent(d -> System.out.println("ifPresent: making a " + d));
+        t.ifPresentOrElse(d -> System.out.println("making " + d),
+                () -> System.out.println("ifPresentOrElse: ask Tom what he wants"));
+
+        System.out.println("orElseThrow on full: " + m.orElseThrow());
+        try {
+            t.orElseThrow();
+        } catch (NoSuchElementException e) {
+            System.out.println("orElseThrow on empty: " + e.getMessage());
+        }
+        try {
+            t.orElseThrow(() -> new IllegalStateException("Tom has no usual"));
+        } catch (IllegalStateException e) {
+            System.out.println("custom exception: " + e.getMessage());
+        }
+        try {
+            Optional.of(null);
+        } catch (NullPointerException e) {
+            System.out.println("Optional.of(null) throws; use ofNullable");
+        }
+    }
+}
+```
+
+```text
+Optional[flat white] Optional.empty
+present? true false
+isEmpty? false true
+orElse:    house coffee
+orElseGet: today's special
+ifPresent: making a flat white
+ifPresentOrElse: ask Tom what he wants
+orElseThrow on full: flat white
+orElseThrow on empty: No value present
+custom exception: Tom has no usual
+Optional.of(null) throws; use ofNullable
+```
+
+</Run>
+
+`map`, `filter` and `flatMap` let you keep working inside the box. Each step on an empty Optional does nothing and passes the emptiness on:
+
+<Run title="4. map, filter, flatMap and or">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Customer(String name, String email) {
+        Optional<String> emailIfAny() {
+            return Optional.ofNullable(email);
+        }
+    }
+
+    static final List<Customer> CUSTOMERS = List.of(
+            new Customer("Mahin", "mahin@example.com"),
+            new Customer("Rafi", null),
+            new Customer("Ana", "ANA@Example.com"));
+
+    static Optional<Customer> find(String name) {
+        return CUSTOMERS.stream().filter(c -> c.name().equals(name)).findFirst();
+    }
+
+    public static void main(String[] args) {
+        for (String name : List.of("Mahin", "Rafi", "Ana", "Tom")) {
+            String domain = find(name)
+                    .flatMap(Customer::emailIfAny)
+                    .map(String::toLowerCase)
+                    .map(e -> e.substring(e.indexOf('@') + 1))
+                    .orElse("(no email)");
+            System.out.printf("%-6s %s%n", name, domain);
+        }
+
+        Optional<String> shortName = find("Ana").map(Customer::name).filter(n -> n.length() <= 3);
+        Optional<String> longName = find("Mahin").map(Customer::name).filter(n -> n.length() <= 3);
+        System.out.println(shortName + " " + longName);
+
+        Optional<Customer> anyone = find("Tom").or(() -> find("Rafi"));
+        System.out.println("Tom or else Rafi: " + anyone.map(Customer::name).orElse("nobody"));
+
+        System.out.println("map to null gives: " + find("Rafi").map(Customer::email));
+    }
+}
+```
+
+```text
+Mahin  example.com
+Rafi   (no email)
+Ana    example.com
+Tom    (no email)
+Optional[Ana] Optional.empty
+Tom or else Rafi: Rafi
+map to null gives: Optional.empty
+```
+
+</Run>
+
+`emailIfAny` returns an `Optional`, so `map(Customer::emailIfAny)` would give an `Optional<Optional<String>>`. `flatMap` flattens it, exactly like `flatMap` on streams. And when `map`'s function returns `null` (Rafi's email), the result is simply empty.
+
+The difference between `orElse` and `orElseGet` shows up as soon as the fallback does work:
+
+<Run title="5. orElse runs its argument every time">
+
+```java
+import java.util.*;
+
+public class Main {
+    static int brews = 0;
+
+    static String brewFresh() {
+        brews++;
+        return "fresh brew #" + brews;
+    }
+
+    public static void main(String[] args) {
+        Optional<String> full = Optional.of("latte");
+        Optional<String> empty = Optional.empty();
+
+        System.out.println(full.orElse(brewFresh()));
+        System.out.println(full.orElse(brewFresh()));
+        System.out.println("brews after orElse on a full Optional: " + brews);
+
+        System.out.println(full.orElseGet(Main::brewFresh));
+        System.out.println(full.orElseGet(Main::brewFresh));
+        System.out.println("brews after orElseGet on a full Optional: " + brews);
+
+        System.out.println(empty.orElseGet(Main::brewFresh));
+        System.out.println("brews in total: " + brews);
+    }
+}
+```
+
+```text
+latte
+latte
+brews after orElse on a full Optional: 2
+latte
+latte
+brews after orElseGet on a full Optional: 2
+fresh brew #3
+brews in total: 3
+```
+
+</Run>
+
+Two coffees were brewed and thrown away, because Java evaluates `brewFresh()` before `orElse` is even called. With a database call or a network request as the fallback, that waste is real.
+
+Optional meets streams in both directions: stream operations return Optionals, and `Optional.stream()` turns each one into zero or one elements.
+
+<Run title="6. Optional and streams">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    static Optional<Integer> parseCups(String s) {
+        try {
+            return Optional.of(Integer.parseInt(s.trim()));
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
+    }
+
+    public static void main(String[] args) {
+        List<String> typed = List.of("3", " 2", "lots", "", "5", "two");
+
+        List<Integer> cups = typed.stream()
+                .map(Main::parseCups)
+                .flatMap(Optional::stream)
+                .toList();
+        System.out.println("parsed: " + cups);
+
+        Optional<Integer> most = cups.stream().max(Integer::compare);
+        Optional<Integer> over10 = cups.stream().filter(n -> n > 10).findFirst();
+        System.out.println("most: " + most.orElse(0) + ", first over 10: " + over10);
+
+        OptionalDouble avg = IntStream.of().average();
+        System.out.println("average of nothing: " + avg + ", or " + avg.orElse(0.0));
+
+        long bad = typed.stream().map(Main::parseCups).filter(Optional::isEmpty).count();
+        System.out.println("couldn't read " + bad + " entries");
+    }
+}
+```
+
+```text
+parsed: [3, 2, 5]
+most: 5, first over 10: Optional.empty
+average of nothing: OptionalDouble.empty, or 0.0
+couldn't read 3 entries
+```
+
+</Run>
+
+<Callout kind="core">
+An <code>Optional</code> is an ordinary object: one small allocation holding one reference. <code>Optional.empty()</code> always returns the same shared instance. In a hot loop the JIT's escape analysis can often remove the allocation entirely when the Optional never leaves the method. It's a <b>value-based class</b>: don't compare Optionals with <code>==</code> or synchronize on them, because future Java versions may turn such classes into value objects with no identity.
+</Callout>
+
+## <span class="sec-tag">The project</span>Make a null-riddled program safe
+
+Here is a small loyalty-card program written the old way. Every lookup can return `null`, and two customers crash it. First the broken version, then the same logic with `null` refused at the door, `Optional` for lookups that may find nothing, and empty collections instead of `null` lists.
+
+<Run title="7. Before: one null away from a crash">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class Card {
+        String owner;
+        Integer points;
+        List<String> rewards;
+    }
+
+    static Map<String, Card> cards = new HashMap<>();
+
+    static Card find(String owner) {
+        return cards.get(owner);
+    }
+
+    static String report(String owner) {
+        Card c = find(owner);
+        return owner + ": " + c.points + " points, " + c.rewards.size() + " rewards, next free coffee in "
+                + (10 - c.points % 10);
+    }
+
+    public static void main(String[] args) {
+        Card a = new Card();
+        a.owner = "Ana"; a.points = 23; a.rewards = new ArrayList<>(List.of("muffin"));
+        Card r = new Card();
+        r.owner = "Rafi"; r.points = 7;            // rewards forgotten: null
+        cards.put("Ana", a);
+        cards.put("Rafi", r);
+
+        for (String who : List.of("Ana", "Rafi", "Tom")) {
+            try {
+                System.out.println(report(who));
+            } catch (NullPointerException e) {
+                System.out.println(who + " crashed it: " + e.getMessage());
+            }
+        }
+    }
+}
+```
+
+```text
+Ana: 23 points, 1 rewards, next free coffee in 7
+Rafi crashed it: Cannot invoke "java.util.List.size()" because "<local1>.rewards" is null
+Tom crashed it: Cannot read field "points" because "<local1>" is null
+```
+
+</Run>
+
+<Run title="8. After: null has nowhere to hide">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Card(String owner, int points, List<String> rewards) {
+        Card {
+            Objects.requireNonNull(owner, "owner");
+            if (points < 0) throw new IllegalArgumentException("points < 0");
+            rewards = rewards == null ? List.of() : List.copyOf(rewards);
+        }
+
+        int toNextFreeCoffee() {
+            return 10 - points % 10;
+        }
+    }
+
+    static final class Cards {
+        private final Map<String, Card> byOwner = new HashMap<>();
+
+        void add(Card c) {
+            byOwner.put(c.owner(), c);
+        }
+
+        Optional<Card> find(String owner) {
+            return Optional.ofNullable(byOwner.get(owner));
+        }
+
+        List<String> rewardsOf(String owner) {
+            return find(owner).map(Card::rewards).orElse(List.of());
+        }
+    }
+
+    static String report(Cards cards, String owner) {
+        return cards.find(owner)
+                .map(c -> owner + ": " + c.points() + " points, " + c.rewards().size()
+                        + " rewards, next free coffee in " + c.toNextFreeCoffee())
+                .orElseGet(() -> owner + ": no card yet, offer one");
+    }
+
+    public static void main(String[] args) {
+        Cards cards = new Cards();
+        cards.add(new Card("Ana", 23, List.of("muffin")));
+        cards.add(new Card("Rafi", 7, null));
+
+        for (String who : List.of("Ana", "Rafi", "Tom")) {
+            System.out.println(report(cards, who));
+        }
+        System.out.println("Tom's rewards: " + cards.rewardsOf("Tom"));
+
+        int total = List.of("Ana", "Rafi", "Tom").stream()
+                .map(cards::find)
+                .flatMap(Optional::stream)
+                .mapToInt(Card::points)
+                .sum();
+        System.out.println("points across known cards: " + total);
+
+        try {
+            cards.add(new Card(null, 5, List.of()));
+        } catch (NullPointerException e) {
+            System.out.println("refused a card with no owner: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+Ana: 23 points, 1 rewards, next free coffee in 7
+Rafi: 7 points, 0 rewards, next free coffee in 3
+Tom: no card yet, offer one
+Tom's rewards: []
+points across known cards: 30
+refused a card with no owner: owner
+```
+
+</Run>
+
+The fixes, one by one:
+
+- **The record's compact constructor guards the door.** An owner can't be `null`, points can't be negative, and a missing rewards list becomes an empty one. Every `Card` that exists is valid, so nothing downstream has to check.
+- **`points` became an `int`.** A count of points is never "unknown", so the wrapper type `Integer`, which can be `null`, was the wrong choice.
+- **`find` returns `Optional<Card>`.** The one place where "nothing" is a real answer (a customer without a card) now says so in its type, and `report` handles it with `orElseGet`.
+- **`rewardsOf` returns an empty list, not an empty Optional.** For collections, empty *is* the nothing value.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Integer stock = null; int n = stock; What happens?", o:["n becomes 0","A NullPointerException, because unboxing calls stock.intValue()","A compile error","n becomes -1"], a:1, w:"Unboxing calls intValue() on the Integer. On null that throws NullPointerException; the compiler can't tell the Integer is null."},
+{q:"opt.orElse(loadDefault()) on a full Optional. Does loadDefault() run?", o:["No, never","Yes: arguments are evaluated before orElse is called","Only the first time","Only if loadDefault returns null"], a:1, w:"Java evaluates method arguments first. Use orElseGet(() -> loadDefault()) to run it only when the Optional is empty."},
+{q:"A method finds a customer's email, which may be missing, and returns it. Which return type fits best?", o:["String, returning null when missing","Optional<String>","Optional<Optional<String>>","List<Optional<String>>"], a:1, w:"Optional is designed for exactly this: a return value that may legitimately be absent."},
+{q:"Which is a recommended use of Optional?", o:["A field: private Optional<String> nickname;","A parameter: void greet(Optional<String> name)","A return type: Optional<Order> findOrder(int id)","A collection: Optional<List<Order>>"], a:2, w:"Optional works best as a return type. For fields and parameters use plain references with checks; for collections return an empty collection."},
+{q:"find(name) returns Optional<Customer>, and Customer::emailIfAny returns Optional<String>. Which gives Optional<String>?", o:["find(name).map(Customer::emailIfAny)","find(name).flatMap(Customer::emailIfAny)","find(name).filter(Customer::emailIfAny)","find(name).get().emailIfAny().get()"], a:1, w:"map would wrap the Optional again, giving Optional<Optional<String>>. flatMap uses the inner Optional as the result."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Safe configuration
+
+Settings arrive as a `Map<String, String>` that may lack keys or hold blank values. Write `Optional<String> setting(String key)` that returns empty for missing or blank values, and `int intSetting(String key, int fallback)` built on it that also falls back when the value isn't a number. Print the port, the timeout and the cups-per-hour settings.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Safe configuration">
+
+```java
+import java.util.*;
+
+public class Main {
+    static final Map<String, String> CONFIG = Map.of("port", "8080", "timeout", "  ", "name", "Bean Bar",
+            "cupsPerHour", "lots");
+
+    static Optional<String> setting(String key) {
+        return Optional.ofNullable(CONFIG.get(key)).map(String::trim).filter(s -> !s.isEmpty());
+    }
+
+    static int intSetting(String key, int fallback) {
+        return setting(key).flatMap(Main::toInt).orElse(fallback);
+    }
+
+    static Optional<Integer> toInt(String s) {
+        try {
+            return Optional.of(Integer.parseInt(s));
+        } catch (NumberFormatException e) {
+            return Optional.empty();
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("name: " + setting("name").orElse("(unnamed)"));
+        System.out.println("port: " + intSetting("port", 80));
+        System.out.println("timeout: " + intSetting("timeout", 30));
+        System.out.println("cups per hour: " + intSetting("cupsPerHour", 60));
+        System.out.println("theme: " + setting("theme").orElse("light"));
+    }
+}
+```
+
+```text
+name: Bean Bar
+port: 8080
+timeout: 30
+cups per hour: 60
+theme: light
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the NPEs
+
+This method crashes for two of the three inputs. Make it return "unknown" instead, without a single explicit `null` check, using `Optional`.
+
+```java
+static String cityOf(Map<String, Map<String, String>> people, String name) {
+    return people.get(name).get("city").toUpperCase();
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="City lookup">
+
+```java
+import java.util.*;
+
+public class Main {
+    static String cityOf(Map<String, Map<String, String>> people, String name) {
+        return Optional.ofNullable(people.get(name))
+                .map(details -> details.get("city"))
+                .map(String::toUpperCase)
+                .orElse("unknown");
+    }
+
+    public static void main(String[] args) {
+        Map<String, Map<String, String>> people = Map.of(
+                "Mahin", Map.of("city", "Dhaka"),
+                "Rafi", Map.of("phone", "01700"));
+        for (String who : List.of("Mahin", "Rafi", "Tom")) {
+            System.out.println(who + ": " + cityOf(people, who));
+        }
+    }
+}
+```
+
+```text
+Mahin: DHAKA
+Rafi: unknown
+Tom: unknown
+```
+
+</Run>
+
+Rafi's details exist but have no city, so the second `map` gets `null` back and the Optional becomes empty. Tom has no details at all, so it was empty from the start. Both end at `orElse`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Cheapest in stock
+
+A shop has items with a name, a price in cents and a stock count. Write `Optional<Item> cheapestInStock(List<Item> items)` and print the result for a list where some items are sold out, and for a list where everything is sold out, using `ifPresentOrElse`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Cheapest in stock">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Item(String name, int cents, int stock) {}
+
+    static Optional<Item> cheapestInStock(List<Item> items) {
+        return items.stream()
+                .filter(i -> i.stock() > 0)
+                .min(Comparator.comparingInt(Item::cents));
+    }
+
+    static void show(List<Item> items) {
+        cheapestInStock(items).ifPresentOrElse(
+                i -> System.out.printf("cheapest: %s at %d.%02d (%d left)%n", i.name(), i.cents() / 100,
+                        i.cents() % 100, i.stock()),
+                () -> System.out.println("everything is sold out"));
+    }
+
+    public static void main(String[] args) {
+        show(List.of(new Item("muffin", 250, 0), new Item("cookie", 120, 4), new Item("cake", 380, 2),
+                new Item("biscuit", 90, 0)));
+        show(List.of(new Item("muffin", 250, 0), new Item("biscuit", 90, 0)));
+    }
+}
+```
+
+```text
+cheapest: cookie at 1.20 (4 left)
+everything is sold out
+```
+
+</Run>
+
+</details>
+</div>
