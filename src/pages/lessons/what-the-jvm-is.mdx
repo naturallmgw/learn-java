@@ -1,0 +1,774 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "What the JVM actually is"
+track: k
+module: k1
+meta: about 70 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "You've typed java Main hundreds of times. This lesson opens that one command up: what the JDK, the runtime and the JVM each are, what HotSpot is and why there are so many OpenJDK downloads, what the java launcher does before your code runs, what the JVM specification promises and what it leaves open, why bytecode runs unchanged everywhere, and how Java versions and LTS releases work. The project traces, with real logs, every step between pressing Enter and the first line of main."
+next:
+  href: lessons/jit-compiler/
+  label: "Next: The JIT compiler"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Twenty milliseconds before your first line
+
+<Fig name="k1-startup" wide caption="The <b>launcher</b> finds and loads the JVM library, <b>HotSpot</b> starts itself and boots the core of the class library, the <b>app class loader</b> loads Main, and only then does <code>main</code> run. Underneath: the JDK contains a runtime, and the runtime contains the JVM." />
+
+Three ideas carry this lesson:
+
+1. **The JVM is a program that runs another program.** `java` is a small C launcher. It loads `libjvm.so` (or `jvm.dll` on Windows), which is HotSpot: a class loader, a bytecode interpreter, two JIT compilers, several garbage collectors and a thread manager. Your `Main.class` is data that HotSpot reads and executes.
+2. **The specification is a contract, HotSpot is one way to keep it.** The Java Virtual Machine Specification says what a class file means and what every instruction does. It says nothing about how fast, which garbage collector, or how objects are laid out in memory. That freedom is why several JVMs exist and why HotSpot can keep getting faster without breaking your code.
+3. **Bytecode is the portable part.** A `.class` file holds instructions for an imaginary stack machine, not for Intel or ARM. The same file runs on any JVM that understands its class file version, which is why a library compiled years ago on someone's Mac runs today on your Linux server.
+
+## <span class="sec-tag">The theory</span>The JDK, HotSpot, the launcher and the spec
+
+### JDK vs JRE vs JVM
+
+Three names get mixed up all the time. They nest inside each other like the boxes in the figure.
+
+| Name | What it is | What's in it |
+|---|---|---|
+| **JVM** | Java Virtual Machine: the engine that runs bytecode | class loading, verification, interpreter, JIT compilers, garbage collectors, threads. On disk it's one native library: `lib/server/libjvm.so` |
+| **Runtime** (once called the **JRE**) | what you need to *run* Java programs | the JVM, the `java` launcher, and the class library (`java.lang`, `java.util` and the rest, packed into `lib/modules`) |
+| **JDK** | Java Development Kit: what you need to *write* Java | the runtime plus the tools: `javac`, `javap`, `jshell`, `jar`, `jcmd`, `jlink`, `jpackage`, `jdb`... |
+
+Until Java 8 you downloaded a separate **JRE** to run programs and a JDK to build them. Since Java 11 most vendors ship only the JDK, and the official way to get a small runtime is to build one for your app with `jlink` (Library 12). Some vendors, like Eclipse Temurin, still offer JRE downloads for convenience; they're a JDK with the tools left out.
+
+Here's what's actually inside the JDK this course runs on:
+
+```shell
+$ ls /usr/lib/jvm/java-25-openjdk-amd64/bin
+jar  jarsigner  java  javac  javadoc  javap  jcmd  jdb  jdeprscan  jdeps  jfr  jhsdb  jimage
+jinfo  jlink  jmap  jmod  jnativescan  jpackage  jps  jrunscript  jshell  jstack  jstat
+jstatd  jwebserver  keytool  rmiregistry  serialver
+$ ls -l /usr/lib/jvm/java-25-openjdk-amd64/lib/server
+classes.jsa  classes_coh.jsa  classes_nocoops.jsa  classes_nocoops_coh.jsa  libjsig.so  libjvm.so
+$ ls -l /usr/lib/jvm/java-25-openjdk-amd64/lib/modules
+-rw-r--r-- 1 root root 144577216 Nov 18 04:29 lib/modules
+$ java --list-modules | wc -l
+69
+```
+
+`libjvm.so` (29 MB) is the JVM. `lib/modules` (145 MB) is the whole class library, all 69 modules, in a compact format called *jimage*. The four `.jsa` files are **class data sharing** archives: the core classes already parsed and laid out, so the JVM can map them straight into memory instead of loading them one by one. There are four because the layout depends on two settings you'll meet in Core 4: compressed pointers on or off, and compact object headers (`coh`) on or off.
+
+### HotSpot
+
+**HotSpot** is the JVM inside every OpenJDK build. Sun bought it in 1997 and made it the default in Java 1.3. Its name is its strategy: start running bytecode at once in a simple interpreter, count how often each method runs, and spend compile time only on the hot spots. That's why you see `mixed mode` in `java -version`:
+
+```shell
+$ java -version
+openjdk version "25.0.5.1" 2026-11-17
+OpenJDK Runtime Environment (build 25.0.5.1+2-1-24.04.1-Ubuntu)
+OpenJDK 64-Bit Server VM (build 25.0.5.1+2-1-24.04.1-Ubuntu, mixed mode, sharing)
+```
+
+*Mixed mode* means interpreter plus JIT. *Sharing* means the class data sharing archive is in use. *Server VM* is the only VM a 64-bit JDK still has; `lib/jvm.cfg` lists it first, and the old `-client` option is now ignored.
+
+HotSpot is several cooperating parts:
+
+| Part | Job | Where you meet it |
+|---|---|---|
+| Class loader subsystem | finds, parses, verifies and links class files | Core 3 |
+| Interpreter | runs bytecode one instruction at a time, from the first moment | this lesson |
+| C1 and C2 JIT compilers | turn hot methods into machine code: C1 quickly, C2 thoroughly | Core 6 |
+| Garbage collectors | Serial, Parallel, G1 (the default), ZGC, Shenandoah | Core 5 |
+| Runtime | threads, locks, exceptions, safepoints, JNI | Concurrency section |
+
+HotSpot isn't the only JVM. **Eclipse OpenJ9** (from IBM) uses less memory and starts faster in some setups. **GraalVM** adds a JIT compiler written in Java and the `native-image` tool (Core 9). **Azul Platform Prime** replaces C2 with its own Falcon compiler and a pauseless collector. All of them run the same class files because they all implement the same specification. Android's ART is the odd one out: it runs Java-language code, but only after a tool converts class files to its own `.dex` format, so it is not a JVM.
+
+### OpenJDK builds
+
+OpenJDK is the open-source project where Java is developed. It publishes source code, not installers. Many companies build that source, test it and give it away, so you'll see many "different" Java downloads that are almost the same program:
+
+| Build | From | Notes |
+|---|---|---|
+| Eclipse Temurin | Adoptium (Eclipse Foundation) | the most common free choice; JDK and JRE packages |
+| Oracle OpenJDK builds | Oracle, at jdk.java.net | free, but updated only for six months per release |
+| Oracle JDK | Oracle | Oracle's commercial build, with its own licence terms |
+| Amazon Corretto, Microsoft Build of OpenJDK | Amazon, Microsoft | used inside their clouds, free to everyone |
+| Azul Zulu, BellSoft Liberica, SapMachine, Red Hat build | various | free builds, with paid support offered |
+| Your Linux distribution | Ubuntu, Debian, Fedora... | `apt install openjdk-25-jdk`; this course's machine runs Ubuntu's |
+
+They differ in how long each release gets security fixes, which platforms they support, what support you can buy and sometimes a few extras. The language, the class library and HotSpot itself are the same code. The `java.vendor` property tells you whose build you're on; this machine prints `Ubuntu`.
+
+### The java launcher
+
+`java` is a small native program, not the JVM. When you type `java Main` it:
+
+1. Parses the command line. Options before the class name go to the JVM; words after it become `args`.
+2. Finds the JDK it belongs to, from its own path, and reads `lib/jvm.cfg` to pick a VM (always `server` now).
+3. Loads `lib/server/libjvm.so` and calls `JNI_CreateJavaVM` with the options turned into a list: `-Djava.class.path=.`, `-Dsun.java.command=Main` and so on.
+4. Asks a Java helper class, `sun.launcher.LauncherHelper`, to load your main class through the **app class loader**, check it has a usable `main`, and hand it back.
+5. Starts a new thread called `main` (so that `-Xss` can set its stack size), calls your `main` method through JNI, and waits.
+6. When `main` returns, calls `DestroyJavaVM`, which waits until every non-daemon thread has finished, runs shutdown hooks, and exits with the right exit code.
+
+The launcher has four ways to find your code:
+
+| Command | Runs |
+|---|---|
+| `java -cp classes Main` | a class from the class path (the default class path is `.`) |
+| `java -jar app.jar` | the `Main-Class` named in the JAR's manifest |
+| `java -m my.module/com.shop.Main` | a class from a module on the module path |
+| `java Main.java` | source-file mode: compile in memory, then run |
+
+Options come in three kinds. **Standard** options like `-cp`, `-D`, `--version` work on every JVM. **`-X` options** like `-Xmx512m` and `-Xss2m` are non-standard but widely supported. **`-XX:` options** like `-XX:+UseZGC` are HotSpot's own flags; there are over 500 of them (`java -XX:+PrintFlagsFinal -version` lists them all with their current values). The launcher also reads the `JDK_JAVA_OPTIONS` environment variable and adds it to every `java` command, printing a `NOTE: Picked up JDK_JAVA_OPTIONS` line so you know.
+
+### The JVM specification
+
+*The Java Virtual Machine Specification* (JVMS) is a free document, republished for every release; this course uses the Java SE 25 edition. It defines:
+
+- the **class file format**: magic number, versions, constant pool, fields, methods, attributes (Core 2);
+- the **instruction set**: about 200 opcodes, what each takes from the operand stack and what it pushes;
+- **verification**: the rules a class file must pass before it may run, so that bytecode can't forge pointers or smash the stack;
+- **loading, linking and initialisation**: when classes are loaded and when static initialisers run (Core 3);
+- the **run-time data areas** in outline: per-thread stacks of frames, a heap, a method area.
+
+It deliberately leaves out how objects are laid out in memory, which garbage collector to use, whether to interpret or compile, and how fast anything is. JVMS chapter 2 says it in so many words: the JVM "does not mandate any particular internal structure for objects". That gap is where HotSpot does its clever work, and it's why the rest of this section talks about *HotSpot's* memory layout and *HotSpot's* collectors rather than "the JVM's".
+
+The Java *language* has a separate document, the Java Language Specification. `javac` follows the JLS to turn source into class files; the JVM follows the JVMS to run them. The JVM doesn't know or care that your class files came from Java: Kotlin, Scala, Groovy and Clojure all compile to the same format.
+
+### Bytecode as a portable instruction set
+
+Bytecode is a machine language for a computer that doesn't exist. It's a **stack machine**: instructions take their inputs from an operand stack and push their results back, instead of naming CPU registers. `a + b` becomes "push a, push b, add":
+
+```java
+static int add(int a, int b) {
+    return a + b;
+}
+// iload_0      push local 0 (a)
+// iload_1      push local 1 (b)
+// iadd         pop two ints, push their sum
+// ireturn      return the int on top of the stack
+```
+
+Why a stack machine? Because real processors disagree about almost everything: how many registers they have (x86-64 has 16 general ones, ARM64 has 31), byte order, instruction encodings. A stack machine assumes none of that, the code is compact (most instructions are one byte, hence the name), and it's easy to verify. The JIT compiler does the hard job of mapping the stack onto your processor's registers, once, on the machine where the program actually runs.
+
+Bytecode is also *typed*. There's `iadd` for ints, `ladd` for longs, `dadd` for doubles, and `aload` for references. That's what lets the verifier prove, before a method ever runs, that it never treats an int as a pointer.
+
+### Java versions and LTS releases
+
+A new Java release comes out every six months, in March and September. Every two years one of them is a **long-term support** (LTS) release, which vendors keep patching for many years. Most companies move from LTS to LTS.
+
+| Release | Date | LTS? | Class file version | Remembered for |
+|---|---|---|---|---|
+| Java 8 | March 2014 | yes | 52 | lambdas and streams |
+| Java 11 | September 2018 | yes | 55 | `HttpClient`, `java Main.java` |
+| Java 17 | September 2021 | yes | 61 | records, sealed classes |
+| Java 21 | September 2023 | yes | 65 | virtual threads, pattern matching for switch |
+| **Java 25** | September 2025 | **yes** | **69** | compact source files, `IO`, scoped values, generational Shenandoah |
+| Java 26 | March 2026 | no | 70 | the current feature release |
+
+Each class file records the version of the format it uses: the feature release number plus 44, so Java 25 writes major version 69. A JVM refuses class files newer than itself, because they might use instructions or attributes it doesn't understand. Older ones are always accepted. That one-way rule is why you can compile for an older Java with `javac --release 21`, which also checks that you only use APIs that existed in Java 21.
+
+Preview features (like primitive types in patterns in Java 25) are marked with a minor version of `65535` and run only with `--enable-preview`, so nobody depends on them by accident.
+
+<Callout kind="note">
+Version strings have four parts on this machine: <code>25.0.5.1</code> is feature release 25, interim 0, update 5, patch 1. Programs should check <code>Runtime.version().feature()</code> rather than parse the string, because vendors add their own suffixes.
+</Callout>
+
+## <span class="sec-tag">The code</span>Asking the JVM about itself
+
+These programs ask the running JVM what it is and how it started your code. Their output is the same on any JDK 25, including the one behind the Run button.
+
+<Run title="1. Which Java, which format?">
+
+```java
+import java.io.InputStream;
+import java.lang.reflect.ClassFileFormatVersion;
+import java.util.HexFormat;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        System.out.println("Java feature version:  " + Runtime.version().feature());
+        System.out.println("JVM spec version:      " + System.getProperty("java.vm.specification.version"));
+        System.out.println("class file version:    " + System.getProperty("java.class.version"));
+        System.out.println("newest format known:   " + ClassFileFormatVersion.latest());
+        System.out.println("String comes from:     " + String.class.getModule());
+
+        byte[] head;
+        try (InputStream in = Main.class.getResourceAsStream("Main.class")) {
+            head = in.readNBytes(8);
+        }
+        System.out.println("Main.class starts:     " + HexFormat.ofDelimiter(" ").formatHex(head));
+        int major = ((head[6] & 0xFF) << 8) | (head[7] & 0xFF);
+        System.out.println("major version " + major + " = Java " + (major - 44));
+    }
+}
+```
+
+```text
+Java feature version:  25
+JVM spec version:      25
+class file version:    69.0
+newest format known:   RELEASE_25
+String comes from:     module java.base
+Main.class starts:     ca fe ba be 00 00 00 45
+major version 69 = Java 25
+```
+
+</Run>
+
+The program reads its own class file as a resource. Every class file starts with the four bytes `CA FE BA BE`, a joke from 1990s Sun engineers that has outlived them all. Then come two bytes of minor version and two of major version: `00 45` is 69.
+
+When the major version is too new, the JVM stops before running anything. Here is a class compiled by JDK 25, run on JDK 21 (also installed on this machine), then compiled again with `--release 21`:
+
+```shell
+$ /usr/lib/jvm/java-21-openjdk-amd64/bin/java Main
+Error: LinkageError occurred while loading main class Main
+	java.lang.UnsupportedClassVersionError: Main has been compiled by a more recent version
+	of the Java Runtime (class file version 69.0), this version of the Java Runtime only
+	recognizes class file versions up to 65.0
+$ javac --release 21 -d r21 Main.java
+$ /usr/lib/jvm/java-21-openjdk-amd64/bin/java -cp r21 Main
+Hello, Java!
+```
+
+Every class is loaded by a **class loader**. The JVM has three built in, arranged parent above child. Core 3 explains why; for now, see who loaded what.
+
+<Run title="2. Three class loaders">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        show("Main", Main.class);
+        show("java.sql.Connection", java.sql.Connection.class);
+        show("java.lang.String", String.class);
+
+        System.out.println();
+        ClassLoader loader = Main.class.getClassLoader();
+        while (loader != null) {
+            System.out.println(loader.getName() + " -> parent: "
+                    + (loader.getParent() == null ? "bootstrap" : loader.getParent().getName()));
+            loader = loader.getParent();
+        }
+    }
+
+    static void show(String label, Class<?> c) {
+        ClassLoader l = c.getClassLoader();
+        String from = c.getModule().isNamed() ? c.getModule().getName() : "the class path";
+        System.out.printf("%-20s loaded by %-9s from %s%n", label,
+                l == null ? "bootstrap" : l.getName(), from);
+    }
+}
+```
+
+```text
+Main                 loaded by app       from the class path
+java.sql.Connection  loaded by platform  from java.sql
+java.lang.String     loaded by bootstrap from java.base
+
+app -> parent: platform
+platform -> parent: bootstrap
+```
+
+</Run>
+
+`String` reports `null` as its loader: the **bootstrap loader** is written in C++ inside HotSpot and has no Java object to stand for it. The **platform loader** loads less central JDK modules like `java.sql`. The **app loader** loads your code from the class path.
+
+Before `main` runs, the JVM *initialises* the class: it runs static field initialisers and static blocks, top to bottom. And when `main` returns, the program doesn't necessarily end.
+
+<Run title="3. What runs before main, and after">
+
+```java
+public class Main {
+    static final String SHOP = announce("the static field SHOP");
+
+    static {
+        System.out.println("2. Main's static block runs");
+    }
+
+    static String announce(String what) {
+        System.out.println("1. initialising " + what);
+        return "Bean Bar";
+    }
+
+    public static void main(String[] args) {
+        System.out.println("3. main starts on thread '" + Thread.currentThread().getName() + "'");
+        StackTraceElement[] frames = new Throwable().getStackTrace();
+        System.out.println("   Java frames on the stack: " + frames.length);
+        for (StackTraceElement f : frames) {
+            System.out.println("   " + f);
+        }
+        System.out.println("   args has " + args.length + " elements, not null");
+
+        Thread mainThread = Thread.currentThread();
+        Thread.ofPlatform().start(() -> {
+            try {
+                mainThread.join();     // wait until main has returned
+            } catch (InterruptedException e) {
+                return;
+            }
+            System.out.println("4. main has ended, but the JVM waited for this thread");
+        });
+        System.out.println("   main returns now");
+    }
+}
+```
+
+```text
+1. initialising the static field SHOP
+2. Main's static block runs
+3. main starts on thread 'main'
+   Java frames on the stack: 1
+   Main.main(Main.java:15)
+   args has 0 elements, not null
+   main returns now
+4. main has ended, but the JVM waited for this thread
+```
+
+</Run>
+
+Notice two things. There is exactly **one** Java frame on the stack: nothing in Java called `main`. The C launcher called it through JNI. And line 4 prints *after* `main` has returned, because `DestroyJavaVM` waits for every non-daemon thread. Mark a thread as a daemon (`Thread.ofPlatform().daemon()`) and the JVM won't wait for it.
+
+Bytecode is a real instruction set, and Java 25 can write it for you. The `java.lang.classfile` API (final since Java 24) builds class files in memory. This program writes a class by hand, instruction by instruction, then loads and runs it:
+
+<Run title="4. Write bytecode, then run it">
+
+```java
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        // Build a class called Answer with one method: static int answer()
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("Answer"), cls -> cls
+            .withMethodBody("answer", MethodTypeDesc.ofDescriptor("()I"),
+                ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                code -> code
+                    .bipush(6)      // push 6
+                    .bipush(7)      // push 7
+                    .imul()         // pop both, push 42
+                    .ireturn()));   // return the top of the stack
+
+        System.out.println("class file: " + bytes.length + " bytes, starts with "
+                + String.format("%02X%02X%02X%02X", bytes[0], bytes[1], bytes[2], bytes[3]));
+
+        Class<?> answer = MethodHandles.lookup().defineHiddenClass(bytes, true).lookupClass();
+        Method m = answer.getMethod("answer");
+        System.out.println("answer() returned " + m.invoke(null));
+    }
+}
+```
+
+```text
+class file: 112 bytes, starts with CAFEBABE
+answer() returned 42
+```
+
+</Run>
+
+Those 112 bytes contain no x86 or ARM code at all. On the Run button's server and on your laptop, HotSpot interprets the same four instructions, and if `answer()` were called often enough, its JIT would compile them into whatever machine code that processor speaks. That's "write once, run anywhere" in one program.
+
+The interpreter is what makes startup fast; the JIT is what makes long runs fast. This program times the same loop five times. It runs on your machine's clock, so it's marked as compile-only here; the output below is from a real run, and yours will differ.
+
+<Run title="5. Interpreter and JIT" check="skip">
+
+```java
+public class Main {
+    static long work(int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) {
+            sum += (i % 7) * (i % 13);
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        for (int round = 1; round <= 5; round++) {
+            long t0 = System.nanoTime();
+            long r = work(20_000_000);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            System.out.println("round " + round + ": " + ms + " ms (result " + r + ")");
+        }
+    }
+}
+```
+
+```text
+round 1: 33 ms (result 359999961)
+round 2: 33 ms (result 359999961)
+round 3: 24 ms (result 359999961)
+round 4: 23 ms (result 359999961)
+round 5: 23 ms (result 359999961)
+```
+
+</Run>
+
+Run it three ways and compare (same machine, same class file):
+
+```shell
+$ java Main                          # mixed mode: interpreter, then C1, then C2
+round 1: 33 ms ... round 5: 23 ms
+$ java -XX:TieredStopAtLevel=1 Main  # only the quick C1 compiler
+round 1: 64 ms ... round 5: 63 ms
+$ java -Xint Main                    # interpreter only, no JIT at all
+round 1: 232 ms ... round 5: 236 ms
+```
+
+Interpreted bytecode is about ten times slower here than C2's machine code. Yet `-Xint` is no slower at *starting* Hello, World (both take about 23 ms), because a short program spends almost no time running its own code. Core 6 shows the JIT at work.
+
+## <span class="sec-tag">The project</span>Trace java Main from Enter to main
+
+The program is the one-line Hello from Foundations 1:
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, Java!");
+    }
+}
+```
+
+You'll follow it through the five stages in the figure, using switches every JDK 25 has. All output is from real runs on this course's machine (4 CPUs, 16 GB, Ubuntu's OpenJDK 25.0.5.1); your times will differ, the shape won't.
+
+**Stage 1: the launcher.** The environment variable `_JAVA_LAUNCHER_DEBUG` makes the launcher describe itself:
+
+```shell
+$ javac Main.java
+$ _JAVA_LAUNCHER_DEBUG=1 java Main
+----_JAVA_LAUNCHER_DEBUG----
+Launcher state:
+	program name:java
+	launcher name:openjdk
+	fullversion:25.0.5.1+2-1-24.04.1-Ubuntu
+Command line args:
+argv[0] = /usr/lib/jvm/java-25-openjdk-amd64/bin/java
+argv[1] = Main
+JDK installation root path is /usr/lib/jvm/java-25-openjdk-amd64
+jvm.cfg[0] = ->-server<-
+jvm.cfg[1] = ->-client<-
+Default VM: server
+Does `/usr/lib/jvm/java-25-openjdk-amd64/lib/server/libjvm.so' exist ... yes.
+JVM path is /usr/lib/jvm/java-25-openjdk-amd64/lib/server/libjvm.so
+1822 micro seconds to LoadJavaVM
+JavaVM args:
+    option[ 0] = '-Dsun.java.launcher.diag=true'
+    option[ 1] = '-Djava.class.path=.'
+    option[ 2] = '-Dsun.java.command=Main'
+    option[ 3] = '-Dsun.java.launcher=SUN_STANDARD'
+15941 micro seconds to InitializeJVM
+Main class is 'Main'
+App's argc is 0
+1137 micro seconds to load main class
+----_JAVA_LAUNCHER_DEBUG----
+Hello, Java!
+```
+
+Everything the figure promised is there: the launcher works out the JDK root from its own path, reads `jvm.cfg`, loads `libjvm.so` (1.8 ms), turns your command into JVM options (the class path became `-Djava.class.path=.`), creates the JVM (16 ms), then loads the main class (1.1 ms).
+
+**Stages 2 and 3: inside `JNI_CreateJavaVM`.** HotSpot has its own startup log:
+
+```shell
+$ java -Xlog:startuptime Main
+[0.003s][info][startuptime] StubRoutines generation initial stubs, 0.0001618 secs
+[0.007s][info][startuptime] Genesis, 0.0040004 secs
+[0.009s][info][startuptime] Interpreter generation, 0.0005842 secs
+[0.010s][info][startuptime] Start VMThread, 0.0000876 secs
+[0.013s][info][startuptime] Initialize java.lang classes, 0.0033953 secs
+[0.014s][info][startuptime] Initialize java.lang.invoke classes, 0.0002584 secs
+[0.016s][info][startuptime] Initialize module system, 0.0016885 secs
+[0.016s][info][startuptime] Create VM, 0.0153437 secs
+Hello, Java!
+```
+
+*Genesis* creates HotSpot's own basic structures and the heap. *Interpreter generation* is a surprise: HotSpot's interpreter isn't a big C++ `switch`; it's machine code **generated at startup** for the exact processor you're on, a template for each bytecode. Then the VM thread starts, the core `java.lang` classes are initialised (`System`, `Thread`, `String`...) and the module system builds the boot layer of 69 modules.
+
+Which classes did all that need? `-Xlog:class+load` prints one line per class:
+
+```shell
+$ java -Xlog:class+load Main | head -3
+[0.008s][info][class,load] java.lang.Object source: shared objects file
+[0.008s][info][class,load] java.io.Serializable source: shared objects file
+[0.008s][info][class,load] java.lang.Comparable source: shared objects file
+$ java -Xlog:class+load Main | grep -c 'class,load'
+428
+$ java -Xlog:class+load Main | grep -c 'shared objects file'
+422
+$ java -Xlog:class+load Main | grep 'Main '
+[0.021s][info][class,load] Main source: file:/tmp/k1k5/k1/
+```
+
+428 classes load before and around a one-line program, and 422 of them come from the **shared objects file**, the CDS archive `classes.jsa`, already parsed and laid out. Turn it off and see what it saves:
+
+| Command | Classes loaded | Wall time (5 runs) |
+|---|---|---|
+| `java Main` | 428 | 24 to 28 ms |
+| `java -Xshare:off Main` | 443 | 44 to 46 ms |
+| `java Main.java` (source-file mode) | 2,525 | about 320 ms |
+
+Sharing nearly halves startup. Source-file mode is convenient but loads the whole `javac` compiler first, which is why the shortcut costs a third of a second.
+
+**Stage 4: loading Main.** The class loader found `Main.class` in `.` (the `file:/tmp/...` source above). `-Xlog:class+init` shows the JVM initialising classes in order; Main is number 311:
+
+```shell
+$ java -Xlog:class+init Main | grep -E "LauncherHelper|'Main'"
+[0.019s][info][class,init] 281 Initializing 'sun/launcher/LauncherHelper' (0x000000003e422740) by thread "main"
+[0.021s][info][class,init] 311 Initializing 'Main'(no method) (0x000000003f040000) by thread "main"
+```
+
+`(no method)` means Main has no static initialiser to run. Program 3 had one, so it would have run right here.
+
+**Stage 5: main runs.** Here's a program that reports what the JVM had set up by the time its `main` began. It reads machine-dependent values, so it's compile-only on the site; the output is from a real run.
+
+<Run title="6. What the JVM did before main" check="skip">
+
+```java
+import java.lang.management.*;
+import java.util.TreeSet;
+
+public class Main {
+    public static void main(String[] args) {
+        long uptime = ManagementFactory.getRuntimeMXBean().getUptime();
+        int classes = ManagementFactory.getClassLoadingMXBean().getLoadedClassCount();
+
+        RuntimeMXBean rt = ManagementFactory.getRuntimeMXBean();
+        System.out.println("== What the JVM did before main ==");
+        System.out.println("time since the JVM started: " + uptime + " ms");
+        System.out.println("classes loaded so far:      " + classes);
+        System.out.println("VM:   " + rt.getVmName() + ", " + rt.getVmVendor());
+        System.out.println("spec: " + rt.getSpecName() + " " + rt.getSpecVersion());
+        System.out.println("JIT:  " + ManagementFactory.getCompilationMXBean().getName());
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            System.out.println("GC:   " + gc.getName());
+        }
+        long maxHeap = Runtime.getRuntime().maxMemory() / (1024 * 1024);
+        System.out.println("heap: up to " + maxHeap + " MB, chosen by ergonomics");
+        System.out.println("CPUs: " + Runtime.getRuntime().availableProcessors());
+
+        TreeSet<String> threads = new TreeSet<>();
+        for (Thread t : Thread.getAllStackTraces().keySet()) {
+            threads.add(t.getName() + (t.isDaemon() ? " (daemon)" : ""));
+        }
+        System.out.println("Java threads already running:");
+        threads.forEach(name -> System.out.println("  " + name));
+        System.out.println("options: " + rt.getInputArguments());
+    }
+}
+```
+
+```text
+== What the JVM did before main ==
+time since the JVM started: 55 ms
+classes loaded so far:      775
+VM:   OpenJDK 64-Bit Server VM, Ubuntu
+spec: Java Virtual Machine Specification 25
+JIT:  HotSpot 64-Bit Tiered Compilers
+GC:   G1 Young Generation
+GC:   G1 Concurrent GC
+GC:   G1 Old Generation
+heap: up to 3420 MB, chosen by ergonomics
+CPUs: 4
+Java threads already running:
+  Common-Cleaner (daemon)
+  Finalizer (daemon)
+  Notification Thread (daemon)
+  Reference Handler (daemon)
+  Signal Dispatcher (daemon)
+  main
+options: []
+```
+
+Read it with care: the management API this program uses is itself big, so asking the question loaded about 350 extra classes and took 30 ms. The logs above are the honest numbers for Hello. The rest is real, though. Without being asked, the JVM chose **G1** as the collector and a maximum heap of about a quarter of the machine's 16 GB. This process of picking settings from the hardware is called **ergonomics**, and `-XX:+PrintFlagsFinal` shows its choices marked `{ergonomic}`:
+
+```shell
+$ java -XX:+PrintFlagsFinal -version | grep -E " (UseG1GC|MaxHeapSize|UseCompressedOops|TieredCompilation) "
+   size_t MaxHeapSize                 = 3586129920       {product} {ergonomic}
+     bool TieredCompilation           = true             {pd product} {default}
+     bool UseCompressedOops           = true             {product lp64_product} {ergonomic}
+     bool UseG1GC                     = true             {product} {ergonomic}
+```
+
+Java code only sees Java threads. The JVM has more of its own. Start a program that sleeps, then ask it with `jcmd`:
+
+```shell
+$ java Cafe &          # prints "Cafe open", then sleeps for 8 seconds
+$ jcmd Cafe VM.version
+19346:
+OpenJDK 64-Bit Server VM version 25.0.5.1+2-1-24.04.1-Ubuntu
+JDK 25.0.5.1
+$ jcmd Cafe Thread.print | grep '^"' | cut -d' ' -f1-3
+"main"
+"Reference Handler"
+"Finalizer"
+"Signal Dispatcher"
+"Service Thread"
+"Monitor Deflation Thread"
+"C2 CompilerThread0"
+"C1 CompilerThread0"
+"Notification Thread"
+"Common-Cleaner"
+"Attach Listener"
+"VM Thread"
+"VM Periodic Task Thread"
+"G1 Service"
+"G1 Refine#0"
+"G1 Conc#0"
+"G1 Main Marker"
+"GC Thread#0"
+```
+
+That's the whole machine from the figure, running: two JIT compiler threads (C1 and C2), five threads belonging to G1, the **VM Thread** that performs operations needing every Java thread stopped, and `Attach Listener`, which appeared the moment `jcmd` connected. The operating system sees one more thread named `java`: the launcher's original thread, still waiting for `main`'s thread to finish.
+
+So the full trace of `java Main` is: launcher (2 ms), HotSpot starting itself and generating its interpreter (about 10 ms), the core library booting with 420-odd classes mapped from the CDS archive (about 6 ms), the app class loader loading, linking and initialising Main (about 1 ms), and then a new thread calling `main` through JNI. Your one line takes a few microseconds of it.
+
+<Callout kind="core">
+The figures in this trace are HotSpot's, not Java's. Another JVM, or HotSpot with an AOT cache from Project Leyden (Core 9), can skip much of stages 2 to 4 by recording a training run. The specification only promises <i>what</i> happens: Main is loaded, linked and initialised before <code>main</code> is invoked. <i>How</i> fast is up to the implementation.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which file on disk is the JVM itself?", o:["bin/java","lib/modules","lib/server/libjvm.so (jvm.dll on Windows)","bin/javac"], a:2, w:"bin/java is a small launcher that loads the JVM library. lib/modules holds the class library. libjvm.so is HotSpot: the interpreter, JIT compilers, GCs and the rest."},
+{q:"What does the JVM specification NOT decide?", o:["What the iadd instruction does","Which garbage collector is used and how objects are laid out in memory","The magic number at the start of a class file","When a class's static initialiser runs"], a:1, w:"JVMS defines the class file format, the instructions, verification and loading rules. Memory layout, GC algorithms and JIT strategy are left to each implementation."},
+{q:"A class compiled by JDK 25 is run on JDK 21. What happens?", o:["It runs, but slower","It runs in interpreted mode","UnsupportedClassVersionError: the class file version 69 is newer than the 65 that Java 21 understands","javac recompiles it automatically"], a:2, w:"JVMs accept older class file versions but refuse newer ones. Compile with javac --release 21 to target Java 21."},
+{q:"Why is Java bytecode designed for a stack machine?", o:["Because stack machines are faster than real processors","It assumes nothing about the real processor's registers, it's compact and easy to verify, and the JIT maps it to registers on the target machine","Because the JVM has no registers at all after JIT compilation","To make Java harder to decompile"], a:1, w:"Real CPUs differ in register count and encoding. A stack machine is neutral, compact and verifiable; the JIT does the register allocation for the processor the program actually runs on."},
+{q:"Your program's main returns, but the process keeps running. What is the most likely reason?", o:["The JIT compiler is still compiling","A non-daemon thread is still running, and DestroyJavaVM waits for it","The garbage collector is cleaning up the heap","The CDS archive is being written"], a:1, w:"After main returns the launcher calls DestroyJavaVM, which waits for every non-daemon thread to finish before exiting. Daemon threads don't keep the JVM alive."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A version guard
+
+Libraries sometimes refuse to start on a Java that's too old. Write a program with a method `static void require(int feature)` that compares the running JVM's feature version with `feature` and prints either `OK: running Java N` or `Needs Java F, found N`. Call it with 17, 25 and 99. Also print the class file major version this JVM's newest format uses, from `ClassFileFormatVersion.latest().major()`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Version guard">
+
+```java
+import java.lang.reflect.ClassFileFormatVersion;
+
+public class Main {
+    public static void main(String[] args) {
+        require(17);
+        require(25);
+        require(99);
+        System.out.println("newest class file major version: "
+                + ClassFileFormatVersion.latest().major());
+    }
+
+    static void require(int feature) {
+        int running = Runtime.version().feature();
+        if (running >= feature) {
+            System.out.println("OK: running Java " + running);
+        } else {
+            System.out.println("Needs Java " + feature + ", found " + running);
+        }
+    }
+}
+```
+
+```text
+FILL
+```
+
+</Run>
+
+Comparing `feature()` numbers is safe across vendors. Parsing `java.version` isn't: this machine's says `25.0.5.1`, and others add their own suffixes.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Hand-written subtraction
+
+Change program 4 so the generated class has a method `static int change(int paid, int price)` that returns `paid - price`. You'll need `iload(0)`, `iload(1)`, `isub()` and `ireturn()`, and the method descriptor `(II)I`. Call it with 500 and 320 through reflection (`getMethod("change", int.class, int.class)`).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Generated change()">
+
+```java
+import java.lang.classfile.ClassFile;
+import java.lang.constant.ClassDesc;
+import java.lang.constant.MethodTypeDesc;
+import java.lang.invoke.MethodHandles;
+import java.lang.reflect.Method;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("Till"), cls -> cls
+            .withMethodBody("change", MethodTypeDesc.ofDescriptor("(II)I"),
+                ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                code -> code
+                    .iload(0)       // paid
+                    .iload(1)       // price
+                    .isub()         // paid - price
+                    .ireturn()));
+
+        Class<?> till = MethodHandles.lookup().defineHiddenClass(bytes, true).lookupClass();
+        Method change = till.getMethod("change", int.class, int.class);
+        System.out.println("change from 500 for 320: " + change.invoke(null, 500, 320));
+    }
+}
+```
+
+```text
+change from 500 for 320: 180
+```
+
+</Run>
+
+Parameters of a static method start at local slot 0. Order matters for `isub`: it pops the top value (`price`) as the right-hand side, so push `paid` first. Swap the two `iload`s and you get -180.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Daemon or not
+
+Write a program whose `main` starts a thread that prints `still brewing` five times, 100 ms apart, then returns immediately after printing `main done`. Run it once with a normal platform thread and once with `Thread.ofPlatform().daemon()`. Predict the difference before you run it, then explain it in terms of `DestroyJavaVM`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Daemon thread" check="skip">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        boolean daemon = args.length > 0 && args[0].equals("daemon");
+        Thread.Builder builder = Thread.ofPlatform().daemon(daemon);
+        builder.start(() -> {
+            for (int i = 1; i <= 5; i++) {
+                System.out.println("still brewing " + i);
+                try {
+                    Thread.sleep(100);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        });
+        System.out.println("main done");
+    }
+}
+```
+
+```text
+main done
+still brewing 1
+still brewing 2
+still brewing 3
+still brewing 4
+still brewing 5
+```
+
+</Run>
+
+That's the normal-thread run. With `java Main daemon` the output is only `main done` and perhaps `still brewing 1`: the JVM exits as soon as `main` returns, because `DestroyJavaVM` waits only for non-daemon threads and kills daemon ones mid-loop. The order of the first lines depends on thread timing, which is why this one is compile-only.
+
+</details>
+</div>

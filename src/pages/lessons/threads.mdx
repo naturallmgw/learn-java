@@ -1,0 +1,761 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Threads"
+track: a
+module: a1
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A thread is a separate line of execution inside your program: while one thread waits for the network, another keeps the screen responsive and a third crunches numbers. You'll start threads with Thread and Runnable, learn why start is not run, wait for them with join, pause and stop them politely with sleep and interrupt, watch a thread move through its states, and meet daemon threads. The project races two threads on one shared counter and shows, in real numbers, the updates they lose."
+next:
+  href: lessons/concurrent-collections/
+  label: "Next: Concurrent collections and atomics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Many stacks, one heap
+
+<Fig name="a1-threads" wide caption="Every thread gets its own <b>stack</b> for local variables and its own place in the code, but all threads share the <b>heap</b>, where objects and static fields live. When two threads run <code>count++</code> on the same field, their read, add and write steps can interleave, and one increment disappears." />
+
+Three ideas carry this lesson:
+
+1. **A thread is a worker inside your program.** Every Java program starts with one thread, called `main`. You can start more, and the operating system runs them at the same time on different processor cores, or takes turns on one core so quickly that they seem to.
+2. **`start()` begins, `join()` waits.** `start()` creates a new thread that runs your code alongside the current one, and returns at once. `join()` makes the current thread wait until another has finished. Between those two calls you can't say which thread is "ahead".
+3. **Shared, changeable data plus threads gives wrong answers.** Local variables are private to a thread, but fields live on the shared heap. When two threads read and write the same field without coordination, updates get lost. Nothing crashes; the numbers are quietly wrong.
+
+## <span class="sec-tag">The theory</span>Starting, waiting, stopping and what goes wrong
+
+### What a thread is
+
+A **process** is a running program: the JVM you start with `java Main` is one process, with its own memory that other programs can't touch. A **thread** is one path of execution inside a process. A process can hold many threads, and they all share the process's memory.
+
+Each thread has:
+
+- its own **stack**, holding the frames of the methods it is in the middle of, with their local variables and parameters;
+- its own **program counter**, the place in the bytecode it is up to;
+- a name, a priority, and a few flags such as "daemon" and "interrupted".
+
+What threads share is the **heap**: every object, every array, every static field. That sharing is what makes threads useful (one thread can put an order in a list and another can take it out) and what makes them dangerous (both can change the same list at once).
+
+Why bother? Three reasons you'll meet again and again:
+
+| Reason | Example |
+|---|---|
+| **Waiting without freezing** | A game keeps drawing frames while another thread loads the next level from disk. |
+| **Using every core** | A laptop has 8 or more cores. One thread uses one; eight threads can do eight times the arithmetic. |
+| **Serving many people** | A web server handles each customer's request on its own thread, so one slow customer doesn't hold up the queue. |
+
+The threads in this lesson are **platform threads**: each `Thread` object is a thin wrapper around a real operating-system thread. They are fairly expensive (each reserves stack memory, typically up to 1 MB, and the OS has to schedule it), so programs use tens or hundreds of them, not millions. Lesson 4 introduces virtual threads, which are cheap enough to have a million.
+
+### Thread and Runnable
+
+The work a thread does is a `Runnable`: an interface with one method, `void run()`. Because it has one method, a lambda can be a `Runnable`. There are three common ways to make a thread:
+
+```java
+// 1. Pass a Runnable to the constructor (the usual way)
+Thread t1 = new Thread(() -> System.out.println("brewing"), "barista-1");
+
+// 2. The builder API (Java 21+): reads well and sets options in one go
+Thread t2 = Thread.ofPlatform().name("barista-2").daemon(false).unstarted(() -> brew());
+
+// 3. Subclass Thread and override run() (older code does this a lot)
+class Kettle extends Thread {
+    @Override public void run() { System.out.println("boiling"); }
+}
+```
+
+Prefer the first two. A `Runnable` keeps "what to do" separate from "which thread does it", so later you can hand the same `Runnable` to a thread pool (lesson 3) without rewriting it. Extending `Thread` ties your job to one way of running it, and uses up your one superclass.
+
+Name your threads. When something goes wrong, the stack trace starts with `Exception in thread "barista-2"`, which is much more useful than `Thread-7`.
+
+### start() versus run()
+
+This is the most common beginner mistake with threads:
+
+```java
+Thread t = new Thread(job);
+t.run();    // runs job on the CURRENT thread, like any method call. No new thread.
+t.start();  // asks the JVM for a new thread, which then calls run() on that thread.
+```
+
+`run()` is an ordinary method. Calling it yourself runs the job right here, on your thread, and only returns when the job is done. `start()` is the call that creates the new thread. It returns almost at once, while the job carries on in parallel. A thread can be started only once: a second `start()` throws `IllegalThreadStateException`.
+
+### join(): waiting for a thread to finish
+
+`t.join()` blocks the current thread until `t` has finished. `t.join(500)` and `t.join(Duration.ofMillis(500))` give up after a time limit. `join` is how `main` knows a result is ready, and it does a second, quieter job: everything the finished thread wrote to memory is guaranteed to be visible to the thread that joined it. That's why reading a result after `join()` is safe, while reading it "a bit later" is not. Lesson 2 names this rule: *happens-before*.
+
+### sleep() and interrupt()
+
+`Thread.sleep(200)` (or `Thread.sleep(Duration.ofMillis(200))`) pauses the **current** thread for at least that long. It's a static method: `other.sleep(200)` compiles but still puts *you* to sleep, not `other`, so always write `Thread.sleep`.
+
+Java has no safe way to kill a thread from outside. (`Thread.stop()` existed, was deprecated in 1998 for leaving objects half-changed, and since Java 20 only throws.) Instead, threads cooperate through **interruption**:
+
+- `t.interrupt()` sets `t`'s *interrupted* flag. It doesn't stop anything by itself.
+- If `t` is blocked in `sleep`, `join` or `wait`, that call ends early by throwing `InterruptedException`, and the flag is cleared.
+- If `t` is busy computing, it must check `Thread.currentThread().isInterrupted()` now and then and stop when it sees `true`.
+
+So the thread being interrupted decides how to stop, at a moment when its data is tidy. When you catch `InterruptedException`, do one of two things: let it propagate (declare `throws InterruptedException`), or, if you can't, restore the flag so code further up can still see it:
+
+```java
+try {
+    Thread.sleep(1_000);
+} catch (InterruptedException e) {
+    Thread.currentThread().interrupt();   // put the flag back
+    return;                               // and stop what you were doing
+}
+```
+
+The one thing never to do is catch it and carry on as if nothing happened. That swallows a request to stop, and the program that asked will wait forever.
+
+### Thread states
+
+`t.getState()` returns one of six values from the `Thread.State` enum:
+
+| State | Means | How it gets there |
+|---|---|---|
+| `NEW` | created, not started | `new Thread(...)` |
+| `RUNNABLE` | running, or ready to run when a core is free | `start()` |
+| `BLOCKED` | waiting to enter a `synchronized` block another thread holds | lesson 2 |
+| `WAITING` | waiting with no time limit | `join()`, `wait()`, `LockSupport.park()` |
+| `TIMED_WAITING` | waiting with a time limit | `sleep(ms)`, `join(ms)`, `wait(ms)` |
+| `TERMINATED` | `run()` has returned or thrown | the end |
+
+A thread goes `NEW` → `RUNNABLE` once, may bounce between `RUNNABLE` and the three waiting states many times, and ends `TERMINATED`. There's no way back from `TERMINATED`. Note that `RUNNABLE` covers both "running on a core" and "ready, waiting for a turn": Java doesn't tell you which.
+
+### Daemon threads
+
+The JVM exits when the last **non-daemon** thread finishes. A **daemon** thread is a background helper the JVM won't wait for: when `main` and every other non-daemon thread are done, daemon threads are stopped wherever they are, without running `finally` blocks. Mark one before starting it with `t.setDaemon(true)` or `Thread.ofPlatform().daemon()`. A new thread copies the daemon flag of the thread that created it, so threads made by `main` are non-daemon unless you say otherwise.
+
+Use daemons for work that is fine to drop mid-way: a clock that ticks, a cache that tidies itself. Never use one for writing a file or saving a game, because it can be cut off half-way through.
+
+### What happens to an exception in a thread
+
+An exception thrown out of `run()` ends that thread only. The JVM prints `Exception in thread "name"` and the stack trace on the error stream, and every other thread carries on, `main` included. `join()` doesn't rethrow it, so `main` may never notice. You can catch it with an *uncaught exception handler*:
+
+```java
+t.setUncaughtExceptionHandler((thread, ex) ->
+        System.out.println(thread.getName() + " failed: " + ex.getMessage()));
+```
+
+Lesson 3's `Future` gives you a better answer: the exception travels back to whoever asks for the result.
+
+### Race conditions you can see
+
+A **race condition** is a bug where the result depends on the exact timing of threads. The classic one is `count++` on a shared field. It looks like one step, but it is three: read `count`, add one, write it back. If two threads both read 5, both write 6, and one of the increments is lost (the right half of the figure).
+
+The second classic is **check-then-act**:
+
+```java
+if (croissants > 0) {   // Rafi's till checks: 1 left
+    croissants--;       // Ana's till checked too, before this line ran. Both sell it.
+}
+```
+
+Both tills see one croissant, both sell it, and the shelf shows `-1`.
+
+Races are hard because they are rare and depend on timing. A program can pass every test on your laptop and fail on a server with more cores. Worse, the JIT compiler is allowed to assume no other thread is watching a plain field, so it may keep `count` in a register for a whole loop and write it back once at the end. That changes *how* the bug shows (whole batches lost instead of single increments) but never fixes it. The project below uses `volatile` on its fields only to stop that optimisation from hiding the race; lesson 2 explains what `volatile` does and why it still doesn't make `count++` safe.
+
+The tools you have so far give one honest fix: **don't share**. Give each thread its own variable or its own slot in an array, and combine the results after `join()`. Lesson 2 adds locks for when threads really must share.
+
+<Callout kind="core">
+Compile <code>static void inc() &#123; count++; &#125;</code> and run <code>javap -c</code> on it. The one line becomes four instructions: <code>getstatic count</code>, <code>iconst_1</code>, <code>iadd</code>, <code>putstatic count</code>. Another thread can run between any two of them. The JIT turns those into a load, an add and a store on the processor, which can be split the same way.
+</Callout>
+
+## <span class="sec-tag">The code</span>Threads at work
+
+Most programs below print the same thing every time, because each one waits with `join()` before printing anything that depends on another thread. That's a habit worth copying: print results after the threads finish, not while they run.
+
+<Run title="1. Your first extra threads">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        System.out.println("main runs on thread: " + Thread.currentThread().getName());
+
+        Runnable grind = () ->
+                System.out.println("grinding beans on: " + Thread.currentThread().getName());
+        Thread grinder = new Thread(grind, "grinder");
+        System.out.println("before start, alive? " + grinder.isAlive());
+        grinder.start();
+        grinder.join();
+        System.out.println("after join, alive? " + grinder.isAlive());
+
+        Thread steamer = Thread.ofPlatform().name("steamer").start(() ->
+                System.out.println("steaming milk on: " + Thread.currentThread().getName()));
+        steamer.join();
+
+        Kettle kettle = new Kettle();
+        kettle.start();
+        kettle.join();
+        System.out.println("main finishes last");
+    }
+}
+
+class Kettle extends Thread {
+    Kettle() {
+        super("kettle");
+    }
+
+    @Override
+    public void run() {
+        System.out.println("boiling water on: " + getName());
+    }
+}
+```
+
+```text
+main runs on thread: main
+before start, alive? false
+grinding beans on: grinder
+after join, alive? false
+steaming milk on: steamer
+boiling water on: kettle
+main finishes last
+```
+
+</Run>
+
+Three ways to make a thread, one result. `isAlive()` is `false` before `start()` and again after the thread has finished. Each thread names itself correctly because `Thread.currentThread()` always returns the thread running that line.
+
+Now the trap. The same `Thread` object, once with `run()` and once with `start()`:
+
+<Run title="2. start() is not run()">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Thread helper = new Thread(() ->
+                System.out.println("  job runs on: " + Thread.currentThread().getName()), "helper");
+
+        System.out.println("calling helper.run():");
+        helper.run();                       // a plain method call on main
+        System.out.println("state after run(): " + helper.getState());
+
+        System.out.println("calling helper.start():");
+        helper.start();                     // a new thread calls run()
+        helper.join();
+        System.out.println("state after start() and join(): " + helper.getState());
+
+        try {
+            helper.start();                 // threads are single-use
+        } catch (IllegalThreadStateException e) {
+            System.out.println("starting it again: " + e.getClass().getSimpleName());
+        }
+    }
+}
+```
+
+```text
+calling helper.run():
+  job runs on: main
+state after run(): NEW
+calling helper.start():
+  job runs on: helper
+state after start() and join(): TERMINATED
+starting it again: IllegalThreadStateException
+```
+
+</Run>
+
+After `run()` the thread is still `NEW`: no thread was ever created. A program with this bug works, prints the right answers, and is exactly as slow as one without threads, which is why it can survive for months.
+
+Here is threading used properly: split a big sum into four ranges, give each thread its own slot in an array to write to, join them all, then add up. No two threads ever write the same variable, so there's no race.
+
+<Run title="3. Split the work, then join">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        final int n = 2_000_000;
+        final int parts = 4;
+        long[] partial = new long[parts];          // one slot per thread: nothing shared
+        Thread[] workers = new Thread[parts];
+
+        for (int p = 0; p < parts; p++) {
+            final int part = p;                    // a lambda needs an effectively final copy
+            int from = part * (n / parts) + 1;
+            int to = (part + 1) * (n / parts);
+            workers[p] = new Thread(() -> {
+                long sum = 0;                      // a local: lives on this thread's stack
+                for (long i = from; i <= to; i++) sum += i * i % 7;
+                partial[part] = sum;
+            }, "worker-" + p);
+            workers[p].start();
+        }
+
+        long total = 0;
+        for (int p = 0; p < parts; p++) {
+            workers[p].join();                     // wait, then read: always safe
+            System.out.printf("%s summed %,d%n", workers[p].getName(), partial[p]);
+            total += partial[p];
+        }
+
+        long check = 0;
+        for (long i = 1; i <= n; i++) check += i * i % 7;
+        System.out.printf("total %,d, one thread gets %,d, equal? %b%n", total, check, total == check);
+    }
+}
+```
+
+```text
+worker-0 summed 1,000,001
+worker-1 summed 999,998
+worker-2 summed 1,000,004
+worker-3 summed 999,998
+total 4,000,001, one thread gets 4,000,001, equal? true
+```
+
+</Run>
+
+The loop variable `p` changes, so the lambda can't capture it; `final int part = p` makes a fresh copy for each thread. `from` and `to` are effectively final already. Each worker adds into a local `sum` and writes `partial[part]` once at the end: local variables are free from races because no other thread can see them.
+
+`sleep` and `interrupt` together. The first worker is asleep when the interrupt arrives; the second is busy and has to check the flag itself:
+
+<Run title="4. Asking a thread to stop">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Thread napper = new Thread(() -> {
+            System.out.println("napper: going to sleep for 10 seconds");
+            try {
+                Thread.sleep(10_000);
+                System.out.println("napper: slept the whole time");
+            } catch (InterruptedException e) {
+                System.out.println("napper: woken early by an interrupt");
+                System.out.println("napper: flag after the exception = "
+                        + Thread.currentThread().isInterrupted());
+            }
+        }, "napper");
+        napper.start();
+        napper.interrupt();            // even if it hasn't reached sleep yet, sleep throws at once
+        napper.join();
+
+        Thread counter = new Thread(() -> {
+            long beans = 0;
+            while (!Thread.currentThread().isInterrupted()) {
+                beans++;               // busy work: no sleep, so it must check the flag
+            }
+            System.out.println("counter: saw the flag and stopped cleanly");
+        }, "counter");
+        counter.start();
+        Thread.sleep(50);
+        counter.interrupt();
+        counter.join();
+        System.out.println("main: both workers stopped");
+    }
+}
+```
+
+```text
+napper: going to sleep for 10 seconds
+napper: woken early by an interrupt
+napper: flag after the exception = false
+counter: saw the flag and stopped cleanly
+main: both workers stopped
+```
+
+</Run>
+
+Notice the flag reads `false` inside the `catch`: throwing `InterruptedException` clears it. If the napper were a library method, the polite thing would be `Thread.currentThread().interrupt()` in that `catch` so its caller still knows. The counter shows the other half: a thread that never blocks only stops if it looks.
+
+To see the states, this program parks threads in each one and polls `getState()` until it changes. `Thread.onSpinWait()` is a hint to the processor that we're in a polling loop.
+
+<Run title="5. Thread states, one by one">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Thread runner = new Thread(() ->
+                System.out.println("running:  " + Thread.currentThread().getState()));
+        System.out.println("new:      " + runner.getState());
+        runner.start();
+        runner.join();
+        System.out.println("finished: " + runner.getState());
+
+        Thread sleeper = new Thread(() -> {
+            try {
+                Thread.sleep(10_000);
+            } catch (InterruptedException e) {
+                // told to stop: fall off the end of run()
+            }
+        }, "sleeper");
+        sleeper.start();
+        waitUntil(sleeper, Thread.State.TIMED_WAITING);
+        System.out.println("sleeping: " + sleeper.getState());
+
+        Thread waiter = new Thread(() -> {
+            try {
+                sleeper.join();                     // no time limit
+            } catch (InterruptedException e) {
+                // nothing to tidy up
+            }
+        }, "waiter");
+        waiter.start();
+        waitUntil(waiter, Thread.State.WAITING);
+        System.out.println("joining:  " + waiter.getState());
+
+        Object till = new Object();
+        Thread queuer;
+        synchronized (till) {                       // main holds the till's lock
+            queuer = new Thread(() -> {
+                synchronized (till) {
+                    System.out.println("queuer got the lock at last");
+                }
+            }, "queuer");
+            queuer.start();
+            waitUntil(queuer, Thread.State.BLOCKED);
+            System.out.println("at lock:  " + queuer.getState());
+        }                                           // main lets go here
+        queuer.join();
+
+        sleeper.interrupt();
+        waiter.join();
+        System.out.println("sleeper " + sleeper.getState() + ", waiter " + waiter.getState());
+    }
+
+    static void waitUntil(Thread t, Thread.State wanted) {
+        while (t.getState() != wanted) {
+            Thread.onSpinWait();
+        }
+    }
+}
+```
+
+```text
+new:      NEW
+running:  RUNNABLE
+finished: TERMINATED
+sleeping: TIMED_WAITING
+joining:  WAITING
+at lock:  BLOCKED
+queuer got the lock at last
+sleeper TERMINATED, waiter TERMINATED
+```
+
+</Run>
+
+Every state but one appears. The `BLOCKED` thread is waiting for a `synchronized` lock that `main` holds, the subject of the next lesson. In real programs you rarely call `getState()`; it's for debugging, and a thread dump (`jcmd <pid> Thread.print`, or the debugger) shows the same names for every thread at once.
+
+Last, daemon threads. The JVM doesn't wait for the ticker, so this program ends even though the ticker's loop never does:
+
+<Run title="6. Daemon threads">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Thread ticker = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(1_000);           // tick once a second, forever
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }, "clock-ticker");
+        ticker.setDaemon(true);                    // must be set before start()
+        ticker.start();
+
+        boolean[] childIsDaemon = new boolean[1];
+        Thread parent = Thread.ofPlatform().daemon().name("tidy-up").start(() -> {
+            Thread child = new Thread(() -> { });
+            childIsDaemon[0] = child.isDaemon();   // copied from the thread that made it
+        });
+        parent.join();
+
+        System.out.println("main is daemon?          " + Thread.currentThread().isDaemon());
+        System.out.println("clock-ticker is daemon?  " + ticker.isDaemon());
+        System.out.println("child of tidy-up daemon? " + childIsDaemon[0]);
+        System.out.println("new thread from main?    " + new Thread(() -> { }).isDaemon());
+        System.out.println("main ends now, and the JVM exits without waiting for the ticker");
+    }
+}
+```
+
+```text
+main is daemon?          false
+clock-ticker is daemon?  true
+child of tidy-up daemon? true
+new thread from main?    false
+main ends now, and the JVM exits without waiting for the ticker
+```
+
+</Run>
+
+Take out `ticker.setDaemon(true)` and run it on your own machine: the program prints the same lines and then never exits, because a non-daemon thread is still sleeping in its loop. Press Ctrl+C to stop it.
+
+<Callout kind="warn">
+Calling <code>setDaemon</code> after <code>start()</code> throws <code>IllegalThreadStateException</code>. And a daemon is stopped mid-step when the JVM exits: its <code>finally</code> blocks don't run, so files it was writing can be left half-written.
+</Callout>
+
+## <span class="sec-tag">The project</span>Race two threads and lose updates
+
+Now break things on purpose. Two threads each add one to a shared counter a million times; then two café tills sell from one shelf of 100,000 croissants with check-then-act. Last comes the safe version using only what this lesson taught: each thread keeps its own tally.
+
+This program can't be checked automatically, because the whole point is that the numbers change every run. The output below is from one run on a 4-core machine. Run it yourself: your numbers will differ, and on a different run so will ours.
+
+<Run title="7. The race lab" check="skip">
+
+```java
+public class Main {
+    // volatile stops the JIT from folding each loop into one big add, which would hide the bug.
+    // It does NOT make count++ safe. Lesson 2 explains why.
+    static volatile int count;
+    static volatile int croissants;
+    static volatile int sold;
+
+    public static void main(String[] args) throws InterruptedException {
+        System.out.println("Race 1: two threads, a million count++ each");
+        for (int round = 1; round <= 5; round++) {
+            count = 0;
+            runTogether(() -> {
+                for (int i = 0; i < 1_000_000; i++) count++;
+            });
+            System.out.printf("  round %d: expected 2000000, got %7d, lost %7d%n",
+                    round, count, 2_000_000 - count);
+        }
+
+        System.out.println("Race 2: two tills selling 100000 croissants");
+        for (int round = 1; round <= 5; round++) {
+            croissants = 100_000;
+            sold = 0;
+            runTogether(Main::sellUntilGone);
+            System.out.printf("  round %d: sold %6d, shelf shows %d%n", round, sold, croissants);
+        }
+
+        System.out.println("Safe for now: don't share. Each thread keeps its own tally.");
+        long[] tally = new long[2];
+        Thread rafi = new Thread(() -> { for (int i = 0; i < 1_000_000; i++) tally[0]++; });
+        Thread ana = new Thread(() -> { for (int i = 0; i < 1_000_000; i++) tally[1]++; });
+        rafi.start();
+        ana.start();
+        rafi.join();
+        ana.join();
+        System.out.println("  " + tally[0] + " + " + tally[1] + " = " + (tally[0] + tally[1]));
+    }
+
+    static void sellUntilGone() {
+        while (croissants > 0) {    // check...
+            croissants--;           // ...then act: the other till may have sold it in between
+            sold++;
+        }
+    }
+
+    static void runTogether(Runnable job) throws InterruptedException {
+        Thread a = new Thread(job, "rafi");
+        Thread b = new Thread(job, "ana");
+        a.start();
+        b.start();
+        a.join();
+        b.join();
+    }
+}
+```
+
+```text
+Race 1: two threads, a million count++ each
+  round 1: expected 2000000, got 1129731, lost  870269
+  round 2: expected 2000000, got 1049743, lost  950257
+  round 3: expected 2000000, got 1038102, lost  961898
+  round 4: expected 2000000, got 1104202, lost  895798
+  round 5: expected 2000000, got 1126311, lost  873689
+Race 2: two tills selling 100000 croissants
+  round 1: sold  99016, shelf shows -1
+  round 2: sold 103788, shelf shows 0
+  round 3: sold  98613, shelf shows 0
+  round 4: sold  86278, shelf shows 0
+  round 5: sold 107055, shelf shows 0
+Safe for now: don't share. Each thread keeps its own tally.
+  1000000 + 1000000 = 2000000
+```
+
+</Run>
+
+Read the numbers carefully, because each one tells a story:
+
+- **Race 1 lost nearly half the increments.** Two threads hammering one field collide constantly. Each collision is the figure's picture: both read the same value, both write value plus one. Occasionally a round loses nothing at all, when one thread happens to finish before the other gets going. That is the cruel part: a race can pass a test and fail the next run.
+- **Race 2 got both directions wrong.** Sometimes the tills "sold" more than 100,000 croissants: `croissants--` lost updates, so the shelf emptied slower than it should and the loops ran extra times. Sometimes they sold fewer: `sold++` lost updates too. And round 1 left the shelf at `-1`: both tills checked when one croissant was left, and both sold it. That's check-then-act.
+- **The tally version is right every time.** `tally[0]` and `tally[1]` are separate variables. Each is written by one thread only, and `main` reads them after `join()`, which guarantees it sees their final values.
+
+Try two changes yourself. Remove `volatile` from `count` and run again: on a typical JVM the first round or two lose updates, and later rounds suddenly show exactly 2,000,000, because the JIT has compiled the loop into a single add. The bug hasn't gone; it has gone into hiding. Then change the loop to 1,000 iterations: losses become rare, since each thread may finish before the other even starts. Small tests miss races. That's why the next lesson fixes them by design, with locks, rather than by hoping.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You write Thread t = new Thread(job); t.run(); What happens?", o:["A new thread runs job in parallel","job runs on the current thread, like any method call, and no new thread is created","It throws IllegalThreadStateException","Nothing until you call join()"], a:1, w:"run() is an ordinary method. Only start() asks the JVM for a new thread, which then calls run() for you."},
+{q:"Which of these is shared by all threads in a JVM?", o:["Local variables","Method parameters","Objects and static fields on the heap","The program counter"], a:2, w:"Each thread has its own stack (locals, parameters) and its own place in the code. The heap, with every object and static field, is shared, which is where races happen."},
+{q:"A thread is asleep in Thread.sleep(10_000) and another thread calls interrupt() on it. What happens?", o:["Nothing until the 10 seconds are up","The thread is killed at once","sleep throws InterruptedException and the interrupted flag is cleared","The JVM exits"], a:2, w:"Blocking calls like sleep, join and wait respond to an interrupt by throwing InterruptedException, and clear the flag as they do. The thread then decides how to stop."},
+{q:"main starts one daemon thread that loops forever, then main returns. What happens?", o:["The JVM waits forever for the daemon","The JVM exits, stopping the daemon wherever it is","An exception is thrown","main restarts"], a:1, w:"The JVM exits when the last non-daemon thread ends. Daemon threads are stopped without running their finally blocks."},
+{q:"Two threads each run count++ on a shared int field 1,000 times, starting at 0. Which results are possible?", o:["Only 2000","Any value from 1000 to 2000, and other surprising values","Only 1000 or 2000","It always throws an exception"], a:1, w:"count++ is read, add, write. Interleaved, increments are lost, so you can see anything up to 2000 (and in theory even less than 1000 with unlucky interleavings). No exception warns you."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Count primes on four threads
+
+Count the prime numbers below 400,000 using four threads, each checking a quarter of the range with a simple `isPrime` method. Store each thread's count in its own array slot, join them all, print each part's count and the total, and check the total against a single-threaded count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Primes on four threads">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        final int limit = 400_000;
+        final int parts = 4;
+        int[] counts = new int[parts];
+        Thread[] threads = new Thread[parts];
+        for (int p = 0; p < parts; p++) {
+            final int part = p;
+            final int from = part * limit / parts;
+            final int to = (part + 1) * limit / parts;
+            threads[p] = new Thread(() -> {
+                int c = 0;
+                for (int i = from; i < to; i++) {
+                    if (isPrime(i)) c++;
+                }
+                counts[part] = c;
+            });
+            threads[p].start();
+        }
+        int total = 0;
+        for (int p = 0; p < parts; p++) {
+            threads[p].join();
+            System.out.println("part " + p + ": " + counts[p] + " primes");
+            total += counts[p];
+        }
+        int single = 0;
+        for (int i = 0; i < limit; i++) {
+            if (isPrime(i)) single++;
+        }
+        System.out.println("total " + total + ", single thread " + single);
+    }
+
+    static boolean isPrime(int n) {
+        if (n < 2) return false;
+        for (int d = 2; (long) d * d <= n; d++) {
+            if (n % d == 0) return false;
+        }
+        return true;
+    }
+}
+```
+
+```text
+part 0: 9592 primes
+part 1: 8392 primes
+part 2: 8013 primes
+part 3: 7863 primes
+total 33860, single thread 33860
+```
+
+</Run>
+
+The parts don't take equal time (bigger numbers need more checks), so in a real program you'd split the range into more, smaller pieces. Lesson 3's thread pools make that easy.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The forgetful main
+
+This program sometimes prints `Orders ready: 0` and sometimes a different number. Explain why, then fix it so it always prints all five orders in the order they were made.
+
+```java
+List<String> ready = new ArrayList<>();
+Thread barista = new Thread(() -> {
+    for (int i = 1; i <= 5; i++) ready.add("latte #" + i);
+});
+barista.start();
+System.out.println("Orders ready: " + ready.size());
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`main` reads `ready` straight after `start()`, while the barista may not have begun, or may be half-way through. Worse, without `join()` there's no guarantee `main` sees the barista's writes at all, and an `ArrayList` read while it's being changed can even throw. Waiting with `join()` fixes both.
+
+<Run title="Join before you read">
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        List<String> ready = new ArrayList<>();
+        Thread barista = new Thread(() -> {
+            for (int i = 1; i <= 5; i++) ready.add("latte #" + i);
+        }, "barista");
+        barista.start();
+        barista.join();                        // the missing line
+        System.out.println("Orders ready: " + ready.size());
+        System.out.println(ready);
+    }
+}
+```
+
+```text
+Orders ready: 5
+[latte #1, latte #2, latte #3, latte #4, latte #5]
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A relay race
+
+Make four runner threads, `Mahin`, `Rafi`, `Ana` and `Nadia`. Start them all at once, but each runner except the first must `join()` the previous runner before running its leg, so the legs always happen in order. Each leg sleeps 20 ms and adds its runner's name to a shared `StringBuilder`. Main joins the last runner and prints the baton's route.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Relay race">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        String[] names = {"Mahin", "Rafi", "Ana", "Nadia"};
+        StringBuilder route = new StringBuilder("start");
+        Thread[] runners = new Thread[names.length];
+        for (int i = 0; i < names.length; i++) {
+            final Thread previous = (i == 0) ? null : runners[i - 1];
+            final String name = names[i];
+            runners[i] = new Thread(() -> {
+                try {
+                    if (previous != null) previous.join();   // wait for the baton
+                    Thread.sleep(20);                         // run the leg
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                route.append(" -> ").append(name);
+            }, name);
+        }
+        for (Thread r : runners) r.start();                   // all start at once
+        runners[runners.length - 1].join();
+        System.out.println(route.append(" -> finish"));
+    }
+}
+```
+
+```text
+start -> Mahin -> Rafi -> Ana -> Nadia -> finish
+```
+
+</Run>
+
+All four threads are running at once, but three are in the `WAITING` state inside `join()`. Only one touches `route` at a time, and each `join()` guarantees the next runner sees what the previous one wrote, so a plain `StringBuilder` is safe here.
+
+</details>
+</div>

@@ -1,0 +1,860 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Concurrent collections and atomics"
+track: a
+module: a5
+meta: about 70 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Locks work, but writing them by hand for every shared map and counter is slow going and easy to get wrong. java.util.concurrent already holds collections, counters and coordinators built for many threads at once. You'll learn ConcurrentHashMap and its atomic update methods, CopyOnWriteArrayList, BlockingQueue and the producer and consumer pattern, AtomicInteger and LongAdder, CountDownLatch and Semaphore, and finish with a café pipeline where tills, baristas and a runner hand orders along without a single synchronized block."
+next:
+  href: lessons/what-the-jvm-is/
+  label: "Next: What the JVM actually is"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Threads meet at safe places
+
+<Fig name="a5-pipeline" wide caption="Two tills <b>put</b> orders into a bounded <b>BlockingQueue</b>, three baristas <b>take</b> them out, and the results land in a <b>ConcurrentHashMap</b>. No thread touches another thread's data directly: they only meet at collections that were built to be shared." />
+
+Three ideas carry this lesson:
+
+1. **Make the shared thing safe, not every caller careful.** In lesson 2 every piece of code that touched shared data had to remember the lock. A concurrent collection keeps its own safety inside, so the threads using it can be ordinary code.
+2. **Single calls are atomic; sequences of calls are not.** `map.get` then `map.put` is two calls, and another thread can slip in between. The concurrent classes give you compound operations, like `merge`, `compute` and `incrementAndGet`, that do the whole read-change-write as one step.
+3. **A bounded queue is the simplest way to connect threads.** Producers `put`, consumers `take`, and the queue makes each side wait when the other falls behind. That pacing, called *backpressure*, is what stops a fast producer from filling memory.
+
+## <span class="sec-tag">The theory</span>The java.util.concurrent toolbox
+
+### Why a synchronized wrapper is not enough
+
+You already know two ways to share a map: a plain `HashMap` (broken under threads) and `Collections.synchronizedMap(new HashMap<>())`, which wraps every method in one lock. The wrapper makes each single call safe, but real code rarely makes single calls. Counting orders looks like this:
+
+```java
+Integer old = counts.get(drink);              // call 1
+counts.put(drink, old == null ? 1 : old + 1); // call 2
+```
+
+Two tills can both read 41, both write 42, and one latte vanishes. This is the **check-then-act** race from lesson 1, and a lock per call can't stop it because the lock is released between the two calls. To fix it with a wrapper you'd hold the map's lock yourself around both lines. A single lock for the whole map also means only one thread can use it at a time, even when they want different keys.
+
+`java.util.concurrent` fixes both problems: its maps let many threads in at once, and they offer the compound operations as single atomic methods.
+
+### ConcurrentHashMap
+
+`ConcurrentHashMap` is a hash table like `HashMap`, built so that threads rarely wait for each other:
+
+- **Reads never lock.** `get` reads the table through volatile reads, so it sees the latest completed write without blocking.
+- **Writes lock one bin, not the map.** Putting into an empty bin uses a compare-and-set (more on CAS below); a busy bin is locked on its first node only. Two threads writing different keys almost never meet.
+- **No `null` keys or values.** In a shared map, `get` returning `null` must mean "absent". If `null` were a legal value you couldn't tell "absent" from "present and null" without a second call, and the second call is a race. So `put(k, null)` throws `NullPointerException`.
+- **Iterators are weakly consistent.** They never throw `ConcurrentModificationException`. They show the map as it was at some point during the walk, and may or may not show changes made while you iterate.
+- **`size()` is a snapshot estimate** while other threads are writing. It's exact once they stop. Use `mappingCount()` for maps that might pass two billion entries.
+
+The methods that matter are the atomic compound ones. Each runs as one indivisible step for its key:
+
+| Method | Does, atomically |
+|---|---|
+| `putIfAbsent(k, v)` | put only if `k` has no value; returns the old value or `null` |
+| `merge(k, v, f)` | absent: store `v`; present: store `f(old, v)`; `f` returning `null` removes |
+| `compute(k, (k, old) -> new)` | store whatever the function returns (`old` may be `null`); `null` removes |
+| `computeIfAbsent(k, k -> v)` | make a value only if absent, the classic lazy cache |
+| `computeIfPresent(k, (k, old) -> new)` | change an existing value; `null` removes |
+| `replace(k, old, new)`, `remove(k, v)` | change or remove only if the current value is still the one you expected |
+
+So the latte counter becomes one line that can't lose updates:
+
+```java
+counts.merge(drink, 1, Integer::sum);
+```
+
+The function you pass to `compute` or `merge` runs while that bin is locked. Keep it short, and never touch the same map from inside it: updating another key of the same map inside `computeIfAbsent` can deadlock or throw `IllegalStateException: Recursive update`.
+
+`ConcurrentHashMap` also has bulk operations that can split work across the common fork-join pool: `forEach`, `search` and `reduce`, each taking a *parallelism threshold*. A threshold of `1` means "go parallel whenever you can"; `Long.MAX_VALUE` means "do it on this thread".
+
+For a thread-safe set, use `ConcurrentHashMap.newKeySet()`. For a sorted map or set shared between threads, use `ConcurrentSkipListMap` and `ConcurrentSkipListSet`: the concurrent cousins of `TreeMap` and `TreeSet`.
+
+### CopyOnWriteArrayList
+
+`CopyOnWriteArrayList` takes a blunt approach: every write (`add`, `set`, `remove`) copies the whole internal array, changes the copy, and swaps it in. Reads and iteration use whichever array was current when they started, with no lock at all.
+
+That makes it terrible for a list that changes often (every add costs O(n)) and excellent for a list that is read far more than it's changed. The classic case is a list of **listeners**: you add a few at start-up and then iterate over them on every event, from many threads.
+
+Its iterator is a **snapshot**. It never throws `ConcurrentModificationException`, never sees changes made after it was created, and doesn't support `remove` (it throws `UnsupportedOperationException`). `addIfAbsent(e)` is the atomic "add unless it's already there". `CopyOnWriteArraySet` is the set version.
+
+### BlockingQueue: handing work between threads
+
+A `BlockingQueue` is a queue with methods that **wait**. Every operation comes in four flavours, and choosing the right one is most of the skill:
+
+| | Throws | Returns a special value | Blocks | Times out |
+|---|---|---|---|---|
+| Insert | `add(e)` | `offer(e)` gives `false` | `put(e)` | `offer(e, time, unit)` |
+| Remove | `remove()` | `poll()` gives `null` | `take()` | `poll(time, unit)` |
+| Look | `element()` | `peek()` gives `null` | | |
+
+`put` waits while the queue is full; `take` waits while it's empty. The blocking and timed methods throw `InterruptedException`, so a thread waiting in `take` can be told to stop. A `BlockingQueue` refuses `null`, because `poll` uses `null` to say "nothing there".
+
+| Class | Shape | Use it for |
+|---|---|---|
+| `ArrayBlockingQueue` | fixed capacity, one array | the default bounded queue |
+| `LinkedBlockingQueue` | optional capacity (default is effectively unbounded) | separate locks for head and tail, good throughput |
+| `PriorityBlockingQueue` | unbounded heap | take the most urgent first |
+| `DelayQueue` | unbounded, elements become available after a delay | timers, retries |
+| `SynchronousQueue` | capacity zero: each `put` waits for a `take` | direct hand-offs |
+| `LinkedTransferQueue` | unbounded, with `transfer` that waits for a consumer | message passing |
+
+Prefer **bounded** queues. An unbounded queue between a fast producer and a slow consumer only grows, until the program runs out of memory. A bounded queue turns "the consumer is slow" into "the producer waits", which is usually what you want.
+
+### Producer and consumer
+
+Most programs that use threads for work end up in the same shape: some threads **produce** items (orders arrive, files are found, requests come in), some **consume** them (brew, parse, answer), and a queue sits in between. The two sides never call each other, so you can change how many of each you run without changing their code.
+
+The part people forget is **stopping**. A consumer sitting in `take()` waits forever unless something arrives. The usual ways out:
+
+- **A poison pill**: a special item, like `Order STOP`, that means "no more work". Put one pill per consumer after the producers finish; each consumer exits when it takes one.
+- **Interrupt**: `thread.interrupt()` makes a waiting `take` throw `InterruptedException`. Executors' `shutdownNow` does this for you.
+- **A timed poll**: `poll(1, SECONDS)` in a loop that also checks a "done" flag.
+
+With a pill, compare by identity (`o == STOP`), so a real order that happens to look the same can never stop a consumer.
+
+### Atomic variables and compare-and-set
+
+`java.util.concurrent.atomic` holds single variables that update safely without a lock: `AtomicInteger`, `AtomicLong`, `AtomicBoolean`, `AtomicReference<V>` and array versions. They're built on one processor instruction, **compare-and-set** (CAS): "if this memory still holds the value I expect, replace it with my new value, and tell me whether that worked". It's one indivisible hardware step.
+
+Every higher-level method is a CAS loop underneath. Here is `incrementAndGet`, written by hand:
+
+```java
+int old, next;
+do {
+    old = value.get();
+    next = old + 1;
+} while (!value.compareAndSet(old, next));   // someone beat me: read again and retry
+```
+
+If another thread changed the value between the read and the CAS, the CAS fails and the loop tries again with the fresh value. No thread ever waits for a lock; at worst one retries. You rarely write the loop yourself, because these methods do it for you:
+
+| Method | Returns |
+|---|---|
+| `incrementAndGet()`, `getAndIncrement()` | the new value, or the old value |
+| `addAndGet(n)`, `getAndAdd(n)` | the same, adding `n` |
+| `compareAndSet(expect, update)` | `true` if it swapped |
+| `updateAndGet(v -> ...)`, `getAndUpdate(...)` | applies your function in a CAS loop |
+| `accumulateAndGet(x, (v, x) -> ...)` | combines the current value with `x`, for example `Math::max` |
+
+The function you pass to `updateAndGet` may run more than once if there's a retry, so it must have no side effects: no printing, no adding to lists.
+
+An atomic variable is perfect for **one** value. Two atomics updated one after the other are not atomic together. When several fields must change as a unit, put them in one immutable record and hold it in an `AtomicReference`, swapping the whole record with `updateAndGet`, or go back to a lock.
+
+### LongAdder: counting under heavy traffic
+
+When dozens of threads hammer one `AtomicLong`, they all fight over one memory location, and CAS retries pile up. `LongAdder` spreads the count over several cells: under contention each thread adds to its own cell, and `sum()` adds the cells up when you ask.
+
+| | `AtomicLong` | `LongAdder` |
+|---|---|---|
+| `increment` under heavy contention | slower, retries pile up | fast, threads use separate cells |
+| reading the value | `get()`, exact and cheap | `sum()`, adds every cell; not a snapshot while writes go on |
+| `compareAndSet`, "give me the new value" | yes | no |
+| best for | ids, sequence numbers, values you test | statistics: hits, cups sold, bytes sent |
+
+Use `AtomicLong` when you need the value back from the same call (a ticket number). Use `LongAdder` when many threads count and someone reads the total now and then. `ConcurrentHashMap<String, LongAdder>` with `computeIfAbsent(k, x -> new LongAdder()).increment()` is the standard high-traffic counter per key.
+
+<Callout kind="core">
+On x86 processors, <code>compareAndSet</code> compiles to one <code>lock cmpxchg</code> instruction, and on ARM to a load-exclusive and store-exclusive pair or a single CAS instruction. The atomic classes reach it through <code>VarHandle</code>, the same mechanism that lets you do CAS on your own fields. A CAS also acts like a volatile read and write, so everything a thread wrote before a successful CAS is visible to the thread that next reads that value.
+</Callout>
+
+### CountDownLatch: wait until N things happen
+
+A `CountDownLatch` starts with a count. `countDown()` subtracts one; `await()` waits until the count reaches zero. Once at zero it stays open for good: a latch is **one-shot**.
+
+Two classic uses:
+
+- **A starting gate.** A latch of 1 that every worker `await`s. Main calls `countDown()` once and they all start together. Handy in tests that want threads to collide.
+- **A finish line.** A latch of N; each worker calls `countDown()` in a `finally` block when it's done. Main `await`s, then reads the results. The latch also gives you *happens-before*: everything a worker did before `countDown` is visible to the thread that returns from `await`.
+
+`await(5, SECONDS)` gives up after a time and returns `false`, which beats a test that hangs forever. If you need a gate that resets for the next round, use `CyclicBarrier`; for a count of parties that changes as you go, use `Phaser`.
+
+### Semaphore: at most N at once
+
+A `Semaphore` holds a number of **permits**. `acquire()` takes one, waiting if none are left; `release()` gives one back. With two permits, at most two threads can be between `acquire` and `release` at the same time: two coffee machines, ten database connections, three calls to a slow service.
+
+```java
+machines.acquire();
+try {
+    brew();
+} finally {
+    machines.release();      // always, or the permit is lost for good
+}
+```
+
+`tryAcquire()` takes a permit only if one is free right now and returns `false` otherwise, which is how you turn customers away instead of making them queue. Unlike a lock, a permit isn't owned by a thread: any thread may release, which is flexible and also easy to get wrong. `new Semaphore(n, true)` is *fair*: waiting threads get permits in the order they asked.
+
+<Callout kind="tip">
+Before you reach for <code>synchronized</code>, check this list. A map shared by threads: <code>ConcurrentHashMap</code>. A counter: <code>AtomicInteger</code> or <code>LongAdder</code>. Passing work along: a <code>BlockingQueue</code> or an executor. Waiting for workers: a latch or <code>invokeAll</code>. Code that uses these is shorter, faster and much easier to get right than hand-written locking.
+</Callout>
+
+## <span class="sec-tag">The code</span>The toolbox at work
+
+Four tills each ring up 60,000 drinks into one `ConcurrentHashMap` with `merge`. The totals come out exact every time. The rest of the program tries the other atomic methods, and removes keys while iterating, which a `HashMap` would punish with an exception.
+
+<Run title="1. ConcurrentHashMap">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        List<String> orders = List.of("latte", "tea", "mocha", "latte", "tea", "latte");
+        ConcurrentHashMap<String, Integer> counts = new ConcurrentHashMap<>();
+
+        Thread[] tills = new Thread[4];
+        for (int t = 0; t < tills.length; t++) {
+            tills[t] = new Thread(() -> {
+                for (int round = 0; round < 10_000; round++) {
+                    for (String drink : orders) counts.merge(drink, 1, Integer::sum);
+                }
+            });
+            tills[t].start();
+        }
+        for (Thread t : tills) t.join();
+        System.out.println("counts " + new TreeMap<>(counts));     // TreeMap only to sort
+
+        counts.putIfAbsent("chai", 0);
+        counts.putIfAbsent("tea", 0);                                // already there: no change
+        counts.compute("mocha", (k, v) -> v == null ? 1 : v * 2);
+        System.out.println("after updates " + new TreeMap<>(counts));
+        counts.computeIfPresent("chai", (k, v) -> v == 0 ? null : v); // null removes the key
+        System.out.println("chai gone? " + !counts.containsKey("chai"));
+
+        Map<String, List<String>> byLetter = new ConcurrentHashMap<>();
+        for (String d : List.of("latte", "lemonade", "tea", "toast")) {
+            byLetter.computeIfAbsent(d.substring(0, 1), k -> new CopyOnWriteArrayList<>()).add(d);
+        }
+        System.out.println("grouped " + new TreeMap<>(byLetter));
+
+        for (String k : counts.keySet()) {                           // no exception here
+            if (k.startsWith("m")) counts.remove(k);
+        }
+        System.out.println("without mocha " + new TreeMap<>(counts));
+
+        try {
+            counts.put("water", null);
+        } catch (NullPointerException e) {
+            System.out.println("null values are refused");
+        }
+        long total = counts.reduceValuesToLong(1, Integer::longValue, 0L, Long::sum);
+        System.out.println("total cups " + total);
+    }
+}
+```
+
+```text
+counts {latte=120000, mocha=40000, tea=80000}
+after updates {chai=0, latte=120000, mocha=80000, tea=80000}
+chai gone? true
+grouped {l=[latte, lemonade], t=[tea, toast]}
+without mocha {latte=120000, tea=80000}
+null values are refused
+total cups 200000
+```
+
+</Run>
+
+Each till added 30,000 lattes, 20,000 teas and 10,000 mochas, and four tills gave exactly four times that. `computeIfPresent` returning `null` deleted the key, the same rule `compute` and `merge` follow. `reduceValuesToLong` with a threshold of 1 was allowed to split the sum across threads; for a map this small it didn't bother.
+
+Now the same counting job done the two wrong ways and the right way, side by side. The broken versions lose updates at random, so this program can't be checked automatically: the output below is from one of our runs, and your numbers for the first two lines will be different each time, but almost never 400,000.
+
+<Run title="2. Lost updates, and the fix" check="skip">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static final int THREADS = 4, EACH = 100_000;
+
+    public static void main(String[] args) throws InterruptedException {
+        Map<String, Integer> plain = new HashMap<>();
+        run(() -> plain.put("latte", plain.getOrDefault("latte", 0) + 1));
+        System.out.println("HashMap, get then put:       " + plain.get("latte"));
+
+        Map<String, Integer> wrapped = Collections.synchronizedMap(new HashMap<>());
+        run(() -> wrapped.put("latte", wrapped.getOrDefault("latte", 0) + 1));
+        System.out.println("synchronizedMap, get then put: " + wrapped.get("latte"));
+
+        Map<String, Integer> safe = new ConcurrentHashMap<>();
+        run(() -> safe.merge("latte", 1, Integer::sum));
+        System.out.println("ConcurrentHashMap, merge:     " + safe.get("latte"));
+    }
+
+    static void run(Runnable oneOrder) throws InterruptedException {
+        List<Thread> threads = new ArrayList<>();
+        for (int t = 0; t < THREADS; t++) {
+            threads.add(Thread.ofPlatform().start(() -> {
+                for (int i = 0; i < EACH; i++) oneOrder.run();
+            }));
+        }
+        for (Thread t : threads) t.join();
+    }
+}
+```
+
+```text
+HashMap, get then put:       109842
+synchronizedMap, get then put: 117301
+ConcurrentHashMap, merge:     400000
+```
+
+</Run>
+
+The synchronized wrapper made each call safe and still lost most of the updates, because the lock was released between `getOrDefault` and `put`. Only the single atomic `merge` got every order.
+
+Atomic variables, one method at a time, then eight threads counting into an `AtomicLong` and a `LongAdder`. Notice that `compareAndSet` refuses to swap when the value isn't what you expected, and that the hand-written CAS loop in `takeSeat` never sells more seats than there are.
+
+<Run title="3. AtomicInteger, AtomicReference and LongAdder">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    static final AtomicInteger seatsLeft = new AtomicInteger(3);
+
+    public static void main(String[] args) {
+        AtomicInteger ticket = new AtomicInteger();
+        System.out.println(ticket.incrementAndGet() + " " + ticket.getAndIncrement() + " " + ticket.get());
+        System.out.println("CAS 2 -> 10: " + ticket.compareAndSet(2, 10) + ", now " + ticket.get());
+        System.out.println("CAS 2 -> 20: " + ticket.compareAndSet(2, 20) + ", now " + ticket.get());
+        System.out.println("updateAndGet times 3: " + ticket.updateAndGet(v -> v * 3));
+        System.out.println("accumulateAndGet max with 45: " + ticket.accumulateAndGet(45, Math::max));
+
+        AtomicReference<String> special = new AtomicReference<>("flat white");
+        String old = special.getAndSet("cortado");
+        System.out.println("special was " + old + ", now " + special.get());
+
+        for (String who : new String[] {"Mahin", "Rafi", "Ana", "Nadia", "Tom"}) {
+            System.out.println(who + (takeSeat() ? " gets a seat" : " is turned away"));
+        }
+
+        AtomicLong atomic = new AtomicLong();
+        LongAdder adder = new LongAdder();
+        try (ExecutorService pool = Executors.newFixedThreadPool(8)) {
+            for (int t = 0; t < 8; t++) {
+                pool.submit(() -> {
+                    for (int i = 0; i < 250_000; i++) {
+                        atomic.incrementAndGet();
+                        adder.increment();
+                    }
+                });
+            }
+        }                                            // close() waits for every task
+        System.out.println("AtomicLong " + atomic.get() + ", LongAdder " + adder.sum());
+    }
+
+    static boolean takeSeat() {
+        while (true) {
+            int left = seatsLeft.get();
+            if (left == 0) return false;
+            if (seatsLeft.compareAndSet(left, left - 1)) return true;   // else retry
+        }
+    }
+}
+```
+
+```text
+1 1 2
+CAS 2 -> 10: true, now 10
+CAS 2 -> 20: false, now 10
+updateAndGet times 3: 30
+accumulateAndGet max with 45: 45
+special was flat white, now cortado
+Mahin gets a seat
+Rafi gets a seat
+Ana gets a seat
+Nadia is turned away
+Tom is turned away
+AtomicLong 2000000, LongAdder 2000000
+```
+
+</Run>
+
+`incrementAndGet` returned the new value (1) and `getAndIncrement` the old one (also 1, leaving 2 behind). `takeSeat` is the shape you'd use for any "only if still possible" update: read, decide, CAS, and go round again if another thread got there first.
+
+`CopyOnWriteArrayList` hands every iterator a snapshot. Adding to the list in the middle of a loop is allowed and the loop doesn't see the new item; the same thing on an `ArrayList` throws.
+
+<Run title="4. CopyOnWriteArrayList">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> regulars = new CopyOnWriteArrayList<>(List.of("Mahin", "Rafi"));
+        for (String name : regulars) {
+            System.out.println("greeting " + name);
+            regulars.add(name + " jr");                   // the loop's snapshot doesn't change
+        }
+        System.out.println("after the loop " + regulars);
+
+        CopyOnWriteArrayList<String> cow = new CopyOnWriteArrayList<>(regulars);
+        System.out.println("addIfAbsent Ana: " + cow.addIfAbsent("Ana")
+                + ", again: " + cow.addIfAbsent("Ana"));
+        try {
+            Iterator<String> it = cow.iterator();
+            it.next();
+            it.remove();
+        } catch (UnsupportedOperationException e) {
+            System.out.println("snapshot iterators can't remove");
+        }
+
+        List<String> plain = new ArrayList<>(List.of("Mahin", "Rafi"));
+        try {
+            for (String name : plain) plain.add(name + " jr");
+        } catch (ConcurrentModificationException e) {
+            System.out.println("ArrayList: ConcurrentModificationException");
+        }
+
+        List<Consumer<String>> listeners = new CopyOnWriteArrayList<>();
+        listeners.add(msg -> System.out.println("screen shows: " + msg));
+        listeners.add(msg -> System.out.println("printer prints: " + msg));
+        for (Consumer<String> l : listeners) l.accept("order 17 ready");
+    }
+}
+```
+
+```text
+greeting Mahin
+greeting Rafi
+after the loop [Mahin, Rafi, Mahin jr, Rafi jr]
+addIfAbsent Ana: true, again: false
+snapshot iterators can't remove
+ArrayList: ConcurrentModificationException
+screen shows: order 17 ready
+printer prints: order 17 ready
+```
+
+</Run>
+
+The listener list at the end is the job `CopyOnWriteArrayList` was made for: set up once, read on every event. Any thread can add a listener while another thread is notifying, and neither needs a lock.
+
+A queue with room for two. `offer` reports failure instead of waiting, `add` throws, and `put` really does wait: here until the barista thread takes a drink 200 milliseconds later. Only `main` prints, so the order of the lines is fixed.
+
+<Run title="5. BlockingQueue: offer, put, take and poll">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        BlockingQueue<String> counter = new ArrayBlockingQueue<>(2);
+        System.out.println(counter.offer("latte") + " " + counter.offer("tea") + " " + counter.offer("chai"));
+        System.out.println("room left " + counter.remainingCapacity() + ", queue " + counter);
+        try {
+            counter.add("chai");
+        } catch (IllegalStateException e) {
+            System.out.println("add throws: " + e.getMessage());
+        }
+        System.out.println("offer, waiting 100 ms: " + counter.offer("chai", 100, TimeUnit.MILLISECONDS));
+
+        AtomicReference<String> taken = new AtomicReference<>();
+        Thread barista = Thread.ofPlatform().start(() -> {
+            try {
+                Thread.sleep(200);
+                taken.set(counter.take());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        long start = System.nanoTime();
+        counter.put("mocha");                         // full: waits for the barista
+        long waitedMs = (System.nanoTime() - start) / 1_000_000;
+        barista.join();
+        System.out.println("put waited " + (waitedMs >= 150 ? "until the barista took one" : "no time"));
+        System.out.println("barista took " + taken.get() + ", queue " + counter);
+
+        System.out.println(counter.take() + ", " + counter.poll() + ", " + counter.poll()
+                + ", " + counter.poll(50, TimeUnit.MILLISECONDS));
+        try {
+            counter.put(null);
+        } catch (NullPointerException e) {
+            System.out.println("no nulls in a BlockingQueue");
+        }
+    }
+}
+```
+
+```text
+true true false
+room left 0, queue [latte, tea]
+add throws: Queue full
+offer, waiting 100 ms: false
+put waited until the barista took one
+barista took latte, queue [tea, mocha]
+tea, mocha, null, null
+no nulls in a BlockingQueue
+```
+
+</Run>
+
+The last line of polls shows the difference between the flavours: `take` returned "tea" because something was there, `poll` returned "mocha", then `null` at once, and the timed `poll` waited 50 milliseconds before returning `null` too.
+
+A starting gate, a finish line and two coffee machines. Six virtual threads wait at the gate, rush the machines together, and the semaphore keeps them to two at a time. An `AtomicInteger` records the most that were ever brewing at once.
+
+<Run title="6. CountDownLatch and Semaphore">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        CountDownLatch startGate = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(6);
+        Semaphore machines = new Semaphore(2);
+        AtomicInteger brewing = new AtomicInteger();
+        AtomicInteger most = new AtomicInteger();
+
+        for (int i = 1; i <= 6; i++) {
+            Thread.ofVirtual().start(() -> {
+                try {
+                    startGate.await();
+                    machines.acquire();
+                    try {
+                        most.accumulateAndGet(brewing.incrementAndGet(), Math::max);
+                        Thread.sleep(50);                       // brewing
+                        brewing.decrementAndGet();
+                    } finally {
+                        machines.release();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    finished.countDown();
+                }
+            });
+        }
+
+        System.out.println("waiting at the gate, count " + finished.getCount());
+        startGate.countDown();                                  // go!
+        boolean allDone = finished.await(5, TimeUnit.SECONDS);
+        System.out.println("all done: " + allDone + ", count " + finished.getCount());
+        System.out.println("most brewing at once: " + most.get());
+
+        System.out.println("permits free: " + machines.availablePermits());
+        System.out.println("tryAcquire 1: " + machines.tryAcquire());
+        System.out.println("tryAcquire 2 more: " + machines.tryAcquire(2));
+        machines.release();
+        System.out.println("after release, free: " + machines.availablePermits());
+    }
+}
+```
+
+```text
+waiting at the gate, count 6
+all done: true, count 0
+most brewing at once: 2
+permits free: 2
+tryAcquire 1: true
+tryAcquire 2 more: false
+after release, free: 2
+```
+
+</Run>
+
+The six cups took about 150 milliseconds in three waves of two. `tryAcquire(2)` failed because only one permit was free, and it took none: a semaphore never hands out part of a request. The `finally` blocks matter: a worker that threw before `countDown` would leave `main` waiting the full five seconds.
+
+## <span class="sec-tag">The project</span>A café pipeline
+
+Two tills take orders, three baristas brew them, and one runner hands drinks to customers and keeps the takings. Each stage is its own thread, and stages talk only through two bounded queues. Poison pills shut the line down in order: tills finish, then baristas, then the runner.
+
+<Run title="7. The café pipeline">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    static final Order STOP = new Order(0, "stop", 0);
+    static final Map<String, Integer> PRICE = Map.of(
+            "latte", 320, "tea", 180, "mocha", 350, "flat white", 330, "espresso", 240);
+
+    public static void main(String[] args) throws InterruptedException {
+        BlockingQueue<Order> orders = new ArrayBlockingQueue<>(4);
+        BlockingQueue<Order> ready = new ArrayBlockingQueue<>(4);
+        ConcurrentHashMap<String, LongAdder> cups = new ConcurrentHashMap<>();
+        AtomicInteger nextId = new AtomicInteger(1);
+        AtomicInteger mostWaiting = new AtomicInteger();
+        CountDownLatch tillsDone = new CountDownLatch(2);
+        CountDownLatch baristasDone = new CountDownLatch(3);
+        long[] takings = new long[2];          // written by the runner only: [orders, pennies]
+
+        List<List<String>> shifts = List.of(
+                List.of("latte", "tea", "mocha", "latte", "flat white", "tea", "latte"),
+                List.of("tea", "latte", "mocha", "espresso", "tea", "latte", "espresso", "mocha"));
+        for (List<String> shift : shifts) {
+            Thread.ofPlatform().start(() -> {
+                try {
+                    for (String drink : shift) {
+                        orders.put(new Order(nextId.getAndIncrement(), drink, PRICE.get(drink)));
+                        mostWaiting.accumulateAndGet(orders.size(), Math::max);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    tillsDone.countDown();
+                }
+            });
+        }
+
+        for (int b = 0; b < 3; b++) {
+            Thread.ofPlatform().start(() -> {
+                try {
+                    for (Order o = orders.take(); o != STOP; o = orders.take()) {
+                        Thread.sleep(3);                                // brewing
+                        cups.computeIfAbsent(o.drink(), k -> new LongAdder()).increment();
+                        ready.put(o);
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    baristasDone.countDown();
+                }
+            });
+        }
+
+        Thread runner = Thread.ofPlatform().start(() -> {
+            try {
+                for (Order o = ready.take(); o != STOP; o = ready.take()) {
+                    takings[0]++;
+                    takings[1] += o.pennies();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        tillsDone.await();                                // every order is in the queue
+        for (int b = 0; b < 3; b++) orders.put(STOP);     // one pill per barista
+        baristasDone.await();                             // every drink is on the counter
+        ready.put(STOP);                                  // one pill for the runner
+        runner.join();
+
+        System.out.println("cups by drink:");
+        new TreeMap<>(cups).forEach((drink, n) -> System.out.printf("  %-11s %2d%n", drink, n.sum()));
+        System.out.printf("handed over %d orders, takings %d.%02d%n",
+                takings[0], takings[1] / 100, takings[1] % 100);
+        System.out.println("order numbers used: 1 to " + (nextId.get() - 1));
+        System.out.println("orders queue never above 4: " + (mostWaiting.get() <= 4));
+        System.out.println("both queues empty: " + (orders.isEmpty() && ready.isEmpty()));
+    }
+}
+
+record Order(int id, String drink, int pennies) {}
+```
+
+```text
+cups by drink:
+  espresso     2
+  flat white   1
+  latte        5
+  mocha        3
+  tea          4
+handed over 15 orders, takings 41.80
+order numbers used: 1 to 15
+orders queue never above 4: true
+both queues empty: true
+```
+
+</Run>
+
+The interesting parts:
+
+- **No locks anywhere.** Order numbers come from `AtomicInteger.getAndIncrement`, so two tills can never hand out the same number. Cup counts go into `ConcurrentHashMap<String, LongAdder>`, the standard high-traffic counter. The queues do all the waiting.
+- **The runner owns its own data.** `takings` is a plain array because only the runner thread ever writes it, and `main` reads it after `runner.join()`, which guarantees it sees every write. Giving one thread sole ownership of some data is a perfectly good way to be thread-safe.
+- **Shutdown is ordered by latches.** Pills go into the orders queue only after `tillsDone` reaches zero, so no order can arrive behind a pill. The runner's pill goes in only after every barista has stopped, so no drink can arrive behind it. Comparing with `o != STOP` checks identity, so a real order can never be mistaken for the pill.
+- **Backpressure is visible.** The tills create orders far faster than baristas brew them, so the orders queue fills to 4 and the tills wait in `put`. Memory use stays flat however long the shift is.
+- **The output is deterministic** even though which barista made which drink changes every run: the program only prints totals, which don't depend on scheduling.
+
+<Callout kind="note">
+This pipeline uses platform threads to make the stages easy to see, but each stage could equally be a task in an executor, and with virtual threads (lesson 4) you could run a thousand tills. The pattern stays the same: stages that only meet at queues.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Two threads run map.put(k, map.get(k) + 1) on a Collections.synchronizedMap. Can they lose an update?", o:["No, every method is synchronized","Yes: the lock is released between get and put, so both can read the same old value","Only if the map is resized","No, but it is slow"], a:1, w:"Each call is atomic on its own, but the read-change-write is two calls. Use ConcurrentHashMap.merge or compute, which do the whole thing as one atomic step."},
+{q:"Why does ConcurrentHashMap refuse null values?", o:["To save memory","Because hashCode of null throws","So that get returning null always means the key is absent; otherwise checking would need a second, racy call","Because of a bug kept for compatibility"], a:2, w:"In a shared map you can't safely call containsKey and then get, because another thread may change the map between them. Banning null makes one get call enough."},
+{q:"Which collection suits a list of event listeners that is set up once and then iterated on every event from many threads?", o:["ArrayList with synchronized blocks","LinkedList","ConcurrentLinkedQueue","CopyOnWriteArrayList"], a:3, w:"Reads and iteration take no lock and see a stable snapshot. The cost, copying the array on every write, doesn't matter when writes are rare."},
+{q:"A queue is full. Which call waits until there is room?", o:["put(e)","offer(e)","add(e)","peek()"], a:0, w:"put blocks. offer returns false at once (or after its timeout, in the timed version), add throws IllegalStateException, and peek only looks at the head."},
+{q:"Twenty threads count page views that are read once a minute for a dashboard. What is the best choice?", o:["A volatile long","LongAdder","An int field in a synchronized method","AtomicReference of Long"], a:1, w:"LongAdder spreads heavy contention across cells, so increments stay fast, and sum() is fine for an occasional read. A volatile long's ++ is not atomic and loses counts."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Word count on four threads
+
+Split a list of review lines among four threads (thread `t` takes lines `t`, `t + 4`, `t + 8` and so on). Each thread lower-cases its lines, splits them into words and counts each word into one shared `ConcurrentHashMap<String, Integer>` with `merge`. When all threads finish, print the three most common words with their counts, ties broken alphabetically.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Word count">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        List<String> reviews = List.of(
+                "Great coffee and great cake", "The coffee was cold", "Cake was great",
+                "Friendly staff and good coffee", "Cold tea", "Good cake, good coffee",
+                "The staff were great", "Coffee coffee coffee");
+        ConcurrentHashMap<String, Integer> words = new ConcurrentHashMap<>();
+        List<Thread> threads = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            int first = t;
+            threads.add(Thread.ofPlatform().start(() -> {
+                for (int i = first; i < reviews.size(); i += 4) {
+                    for (String w : reviews.get(i).toLowerCase().split("[^a-z]+")) {
+                        if (!w.isEmpty()) words.merge(w, 1, Integer::sum);
+                    }
+                }
+            }));
+        }
+        for (Thread t : threads) t.join();
+
+        words.entrySet().stream()
+                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed()
+                        .thenComparing(Map.Entry.comparingByKey()))
+                .limit(3)
+                .forEach(e -> System.out.println(e.getKey() + " " + e.getValue()));
+    }
+}
+```
+
+```text
+coffee 7
+great 4
+cake 3
+```
+
+</Run>
+
+The local `first` copies the loop variable `t`, because a lambda can only capture variables that never change.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Three tables, five groups
+
+A café has three tables, modelled by a `Semaphore` with three permits. Five groups arrive at the same moment (use a starting-gate latch and five virtual threads). Each group calls `tryAcquire()`: with a table it stays seated until everyone has tried; without one it leaves at once. Count the seated and turned-away groups with `AtomicInteger`s and print both counts.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tables">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Semaphore tables = new Semaphore(3);
+        CountDownLatch gate = new CountDownLatch(1);
+        CountDownLatch everyoneTried = new CountDownLatch(5);
+        CountDownLatch gone = new CountDownLatch(5);
+        AtomicInteger seated = new AtomicInteger(), turnedAway = new AtomicInteger();
+
+        for (int g = 0; g < 5; g++) {
+            Thread.ofVirtual().start(() -> {
+                try {
+                    gate.await();
+                    boolean got = tables.tryAcquire();
+                    (got ? seated : turnedAway).incrementAndGet();
+                    everyoneTried.countDown();
+                    if (got) {
+                        everyoneTried.await();          // hold the table until all have tried
+                        tables.release();
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    gone.countDown();
+                }
+            });
+        }
+        gate.countDown();
+        gone.await();
+        System.out.println("seated " + seated.get() + ", turned away " + turnedAway.get());
+        System.out.println("tables free again: " + tables.availablePermits());
+    }
+}
+```
+
+```text
+seated 3, turned away 2
+tables free again: 3
+```
+
+</Run>
+
+Which groups got tables changes from run to run, but the counts can't: three permits, five tries, and nobody gives a table back until every group has tried.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A take-a-number machine
+
+Ten threads each take 1,000 tickets from one shared `AtomicInteger` with `incrementAndGet`, adding every ticket to a set made by `ConcurrentHashMap.newKeySet()`. Use an `ExecutorService` in try-with-resources so closing it waits for the work. Print how many tickets were handed out, how many distinct ones the set holds, and the smallest and largest.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tickets">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    public static void main(String[] args) {
+        AtomicInteger machine = new AtomicInteger();
+        Set<Integer> tickets = ConcurrentHashMap.newKeySet();
+        try (ExecutorService pool = Executors.newFixedThreadPool(10)) {
+            for (int t = 0; t < 10; t++) {
+                pool.submit(() -> {
+                    for (int i = 0; i < 1_000; i++) tickets.add(machine.incrementAndGet());
+                });
+            }
+        }
+        System.out.println("handed out " + machine.get());
+        System.out.println("distinct " + tickets.size());
+        System.out.println("smallest " + Collections.min(tickets) + ", largest " + Collections.max(tickets));
+    }
+}
+```
+
+```text
+handed out 10000
+distinct 10000
+smallest 1, largest 10000
+```
+
+</Run>
+
+If you replace the `AtomicInteger` with a plain `int` field and `++`, the distinct count drops below 10,000: two threads read the same number and hand it out twice.
+
+</details>
+</div>

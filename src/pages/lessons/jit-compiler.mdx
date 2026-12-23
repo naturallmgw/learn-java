@@ -1,0 +1,823 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "The JIT compiler"
+track: k
+module: k6
+meta: about 75 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Your bytecode starts life in an interpreter and only becomes fast machine code once the JVM has watched it run. You'll follow a method through tiered compilation (interpreter, C1, C2), see what inlining, escape analysis, deoptimisation and on-stack replacement do, measure warm-up yourself, and learn why a timing loop in main usually lies. The project runs a program under -XX:+PrintCompilation and explains every line the JIT prints about it."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Watch first, compile later
+
+<Fig name="k6-tiers" wide caption="A method starts in the <b>interpreter</b>, which counts how often it runs. After about 200 calls <b>C1</b> compiles it with profiling, and after about 5,000 <b>C2</b> recompiles it using what the profile saw. If one of C2's guesses later proves wrong, the code is thrown away and the method drops back to the interpreter to learn again. The bars are a real run of the warm-up program below." />
+
+Three ideas carry this lesson:
+
+1. **HotSpot compiles what is hot, not everything.** Most code in a program runs a handful of times, so compiling it would waste time. The JVM interprets everything first, counts calls and loop turns, and spends compiler time only on the methods that earn it.
+2. **The fast code is built on guesses.** C2 looks at the profile ("this call always sees an `Espresso`", "this branch is never taken") and compiles as if that will stay true, with a cheap check in case it doesn't. That is why JIT-compiled Java can beat code compiled ahead of time: it is optimised for what your program actually does.
+3. **A guess that breaks costs a deoptimisation, not a wrong answer.** When a check fails, the JVM rebuilds the interpreter's view of the running method and carries on, slower but correct, then compiles again with the new facts. Your program never sees it, except in timings.
+
+## <span class="sec-tag">The theory</span>How HotSpot turns bytecode into machine code
+
+### Why not compile everything up front?
+
+In Core 2 you saw that `javac` produces bytecode, not machine code. Something has to turn it into instructions for your actual processor, and there are two moments to do it: before the program runs (ahead of time, like C or Go) or while it runs (just in time). HotSpot, the JVM inside every OpenJDK build, does it while it runs, for three reasons:
+
+- **Start-up.** Compiling every method of every library class before `main` would take seconds. The interpreter can start running bytecode at once.
+- **Information.** While the program runs, the JVM can see which branches are taken, which classes really arrive at a call site and which methods are called millions of times. An ahead-of-time compiler has to guess all of that.
+- **Late loading.** Java loads classes as it needs them, even classes that didn't exist when your code was compiled (plugins, generated proxies, lambdas). Compiled code has to be able to adapt when a new subclass turns up.
+
+The price is **warm-up**: for its first fraction of a second, or first few seconds in a big server, a Java program runs slower than it will later. Lesson 9 of this section shows how Java 25 shortens that.
+
+### The interpreter, C1 and C2
+
+HotSpot has three ways to run a method:
+
+| Engine | What it does | Speed of the code | Speed of compiling |
+|---|---|---|---|
+| **Interpreter** | reads bytecode one instruction at a time and does what it says, using the operand stack from Core 2 | slow, often 10 to 50 times slower than compiled code | none: it starts at once |
+| **C1**, the client compiler | a fast compiler with simple optimisations: inlining of small methods, constant folding, removing some checks | good | very quick, a fraction of a millisecond for a small method |
+| **C2**, the server compiler | a heavy optimiser: aggressive inlining, escape analysis, loop unrolling and vectorising, using the profile to speculate | best | slower, and it uses more memory |
+
+The compilers run on their own background threads (three on this four-core machine: `CICompilerCount = 3`). While a method is being compiled, your thread keeps running the old version, so compiling never stops your program; the new code is swapped in when it's ready.
+
+Compiled code lives in the **code cache**, a separate area of native memory, outside the heap. `-XX:+PrintCodeCache` shows it at exit:
+
+```shell
+$ java -XX:+PrintCodeCache Hot
+6567000000
+CodeHeap 'non-profiled nmethods': size=120032Kb used=5Kb max_used=5Kb free=120026Kb
+CodeHeap 'profiled nmethods': size=120032Kb used=8Kb max_used=8Kb free=120023Kb
+CodeHeap 'non-nmethods': size=5700Kb used=1267Kb max_used=1280Kb free=4433Kb
+CodeCache: size=245764Kb, used=1280Kb, max_used=1293Kb, free=244482Kb
+ total_blobs=316, nmethods=16, adapters=206, full_count=0
+```
+
+An *nmethod* is one compiled method. "Profiled" holds C1 code that still records a profile, "non-profiled" holds C2 code. If the code cache ever fills up in a huge application, the JVM stops compiling and prints a warning; `-XX:ReservedCodeCacheSize` raises the limit.
+
+### Tiered compilation: five levels
+
+Since Java 8 the default is **tiered compilation**, which uses the interpreter, C1 and C2 together. Each compiled method has a *tier*, and you'll see these numbers in every log:
+
+| Tier | Meaning |
+|---|---|
+| 0 | interpreter |
+| 1 | C1 with no profiling: for trivial methods (getters, `price()` returning a constant) that C2 couldn't improve |
+| 2 | C1 with light profiling (call and loop counters only); used when C2's queue is long |
+| 3 | C1 with full profiling: counters plus the types seen at each call and the branches taken |
+| 4 | C2, optimised using the profile tier 3 collected |
+
+The usual path is **0 → 3 → 4**. The thresholds are VM flags; on JDK 25 a method moves to tier 3 after about 200 calls (`Tier3InvocationThreshold`) and to tier 4 after about 5,000 (`Tier4InvocationThreshold`). Loops count too: each jump back to the top of a loop is a *back edge*, and enough back edges make even a method that was called once hot. The real rule mixes calls, back edges and how busy the compiler queues are, so treat the numbers as rough.
+
+Two flags are worth knowing because they turn the tiers off:
+
+```shell
+$ java -Xint Main                       # interpreter only, nothing is compiled
+$ java -XX:TieredStopAtLevel=1 Main     # C1 only: fast start, slower peak
+```
+
+`TieredStopAtLevel=1` is sometimes used for short command-line tools and in IDEs for quick test runs, because it skips C2's compile time. `-Xint` is only for experiments.
+
+### Inlining: the optimisation that unlocks the others
+
+Calling a method costs a little: save registers, jump, set up a frame, jump back. Much more important, a call is a wall: the compiler can't optimise across it, because it doesn't know what the other side does. **Inlining** copies the called method's body into the caller, so
+
+```java
+static int square(int x) { return x * x; }
+static long sumSquares(int n) {
+    long total = 0;
+    for (int i = 0; i < n; i++) total += square(i);
+    return total;
+}
+```
+
+is compiled as if you had written `total += i * i` in the loop. Now C2 can see the whole loop, keep everything in registers, unroll it and maybe vectorise it. Getters, setters, small helper methods, lambdas and most of the collections library vanish into their callers this way, which is why good Java style (many small methods) costs nothing at run time.
+
+The JIT decides by size and heat, measured in **bytecode bytes**, not lines:
+
+| Flag (JDK 25 default) | Rule |
+|---|---|
+| `MaxInlineSize = 35` | a method of up to 35 bytes of bytecode is inlined even if it's rarely called |
+| `FreqInlineSize = 325` | a hot method is inlined if it's up to 325 bytes |
+| `MaxInlineLevel = 15` | at most 15 calls deep |
+| `InlineSmallCode = 2500` | a method already compiled to more than this much machine code isn't inlined again |
+
+`-XX:+PrintInlining` (a diagnostic flag, so it needs `-XX:+UnlockDiagnosticVMOptions`) prints each decision. Here a 476-byte method is refused and a 4-byte one accepted:
+
+```shell
+$ java -XX:+UnlockDiagnosticVMOptions -XX:+PrintCompilation -XX:+PrintInlining Big
+17   12       3       Big::caller (10 bytes)
+                              @ 1   Big::big (476 bytes)   failed to inline: callee is too large
+                              @ 5   Big::small (4 bytes)   inline
+18   16       4       Big::caller (10 bytes)
+                              @ 1   Big::big (476 bytes)   failed to inline: hot method too big
+                              @ 5   Big::small (4 bytes)   inline (hot)
+```
+
+The `@ 1` and `@ 5` are bytecode offsets of the call instructions in `caller`, the same numbers `javap -c` prints. C1's message is "callee is too large" (over 35 bytes) and C2's is "hot method too big" (over 325).
+
+### Virtual calls and the type profile
+
+Most Java calls are `invokevirtual` or `invokeinterface`: which method runs depends on the object's class. In the interpreter that means a lookup in a method table on every call. The profile changes everything. If tier 3 saw only `Espresso` objects at a call site, C2 compiles:
+
+```java
+// what C2 effectively generates for d.price() at a call site that only saw Espresso
+if (d.getClass() == Espresso.class) {
+    sum += 250;                     // Espresso.price() inlined
+} else {
+    uncommonTrap();                 // "this never happened": deoptimise
+}
+```
+
+That is a **monomorphic** call site: one type, one cheap comparison, the body inlined. With two types C2 inlines both behind two checks (**bimorphic**). With three or more it gives up on inlining and makes a real virtual call through the table (**megamorphic**). Program 5 measures the difference: the same loop runs about ten times slower when four drink types share one call site.
+
+C2 also uses **class hierarchy analysis**: if an interface or class has only one implementation loaded so far, calls through it can be compiled as direct calls with no check at all. If a second implementation is loaded later, the JVM finds every compiled method that relied on "only one" and deoptimises it.
+
+### Escape analysis
+
+Escape analysis asks, for each `new`: can this object be seen outside the method (after inlining) that made it? If it's stored in a field, returned, passed to code that wasn't inlined or handed to another thread, it **escapes**. If not, C2 can use **scalar replacement**: it doesn't create the object at all, and keeps its fields in registers instead.
+
+```java
+static double distance(double x1, double y1, double x2, double y2) {
+    Point d = new Point(x2 - x1, y2 - y1);      // never leaves this method
+    return Math.sqrt(d.x() * d.x() + d.y() * d.y());
+}
+// after scalar replacement this is just: dx = x2 - x1; dy = y2 - y1; sqrt(dx*dx + dy*dy)
+```
+
+No allocation means no garbage and no GC work (Core 5). It is why small records and iterators often cost nothing in hot code. Two limits are worth knowing, and program 4 and exercise 2 show both: C2 can't always remove an object that's carried round a loop, and an object that escapes on *any* path, even a rare one, is allocated on *every* path. (GraalVM's compiler does *partial* escape analysis, which handles the rare path better.) Escape analysis can also remove locks on objects no other thread can see (lock elision).
+
+### Speculation and deoptimisation
+
+C2 compiles for the program it has seen. It assumes things that the profile says are true, places a cheap guard in front of each assumption, and if a guard fails it jumps to an **uncommon trap**. The trap **deoptimises**: it takes the compiled frame apart, rebuilds the interpreter frame the bytecode expects (locals, operand stack, even objects that scalar replacement had removed), and continues in the interpreter at the exact bytecode where the guard failed. The compiled method is marked **made not entrant**, so no new calls use it, and later the method is profiled and compiled again with the new knowledge.
+
+Typical reasons, as `-Xlog:deoptimization=debug` names them:
+
+| Reason | What happened |
+|---|---|
+| `class_check` | a call site that only ever saw one type now sees another |
+| `unstable_if` | a branch the profile said was never taken was taken |
+| `null_check` | a value that was never `null` was `null` |
+| `range_check` | an array index went out of bounds after the check was optimised away |
+| class loading | a new subclass broke a class hierarchy assumption |
+
+Here is a real one. `total` summed only `Espresso` prices for 50,000 calls, then got an array of `Latte`s:
+
+```shell
+$ java -XX:+PrintCompilation Deopt | grep -E "Deopt|phase"
+18   13       1       Deopt$Espresso::price (4 bytes)
+18   14       3       Deopt::total (40 bytes)
+18   15 %     4       Deopt::total @ 10 (40 bytes)
+22   16       4       Deopt::total (40 bytes)
+24   14       3       Deopt::total (40 bytes)   made not entrant: not used
+phase 1 done
+28   16       4       Deopt::total (40 bytes)   made not entrant: uncommon trap
+28   18       1       Deopt$Latte::price (4 bytes)
+28   19       4       Deopt::total (40 bytes)
+28   15 %     4       Deopt::total @ 10 (40 bytes)   made not entrant: uncommon trap
+
+$ java -Xlog:deoptimization=debug Deopt
+phase 1 done
+[0.026s][debug][deoptimization] cid=  16     level=4 Deopt.total([LDeopt$Drink;)I trap_bci=25 class_check maybe_recompile ...
+```
+
+Compile 16 (C2's version of `total`) hit a `class_check` trap at bytecode 25, the `invokeinterface` for `price()`, and was thrown away. Compile 19 replaced it, now knowing about two types. Deoptimisation is normal; a few in a log are healthy. Hundreds of them for the same method mean the code keeps changing shape, which is worth investigating.
+
+### On-stack replacement
+
+Counting calls works for methods called often. But what about `main` with one long loop? It's called once, so a normal compile would only help the *next* call, which never comes. **On-stack replacement (OSR)** solves this: when a loop's back-edge counter gets high, the JIT compiles a special version of the method that starts *in the middle*, at the loop header, and the JVM jumps from the interpreted loop straight into it, carrying the local variables across.
+
+In `-XX:+PrintCompilation` an OSR compile has a `%` and the bytecode offset of the loop it enters at: `Deopt::total @ 10` above is an OSR compile entering at offset 10. OSR is why a long loop in `main` gets fast during its first run. It's also one reason such loops make poor benchmarks: OSR code is often less well optimised than a normal compile.
+
+### Reading -XX:+PrintCompilation
+
+Every line is one compile event:
+
+```shell
+18   15 %     4       Deopt::total @ 10 (40 bytes)   made not entrant: uncommon trap
+│    │  │     │       │              │     │          └ a later event for compile 15
+│    │  │     │       │              │     └ size of the method's bytecode
+│    │  │     │       │              └ OSR entry point (bytecode offset)
+│    │  │     │       └ class::method
+│    │  │     └ tier 0 to 4
+│    │  └ flags: % OSR, s synchronized, ! has exception handlers, b blocking, n native wrapper
+│    └ compile id
+└ milliseconds since the JVM started
+```
+
+"made not entrant: not used" is the friendly version: a tier 3 copy retired because the tier 4 copy has replaced it. "made not entrant: uncommon trap" is a deoptimisation. `-XX:+PrintCompilation` prints to standard output, mixed with your program's own output, so pipe it through `grep`.
+
+### Warm-up and why microbenchmarks lie
+
+Put these together and you can see why the obvious way to time code goes wrong:
+
+```java
+long start = System.nanoTime();
+for (int i = 0; i < 1_000_000; i++) compute(i);
+System.out.println(System.nanoTime() - start);   // what did this measure?
+```
+
+- **Warm-up.** The first calls are interpreted, later ones C1, later still C2. A short measurement is mostly interpreter and compile time.
+- **Dead code elimination.** `compute(i)`'s result is thrown away. If C2 inlines it and sees no side effects, it deletes the call. Program 3 times a loop of `Math.log` at 0.0 ms.
+- **Constant folding.** If the inputs are constants, C2 may compute the answer at compile time.
+- **OSR.** The loop in `main` runs as an OSR compile, not the code your real program would use.
+- **Profile pollution.** Benchmark A runs first and teaches a shared call site one type; benchmark B, run second, then pays for the deoptimisation. Swap the order and the "winner" changes.
+- **Noise.** GC pauses, other processes, CPU frequency scaling and the timer's own resolution all add error.
+
+The fix is a benchmark harness that knows about all of this: **JMH**, the Java Microbenchmark Harness, written by the HotSpot engineers themselves. Lesson 8 of this section builds a JMH project; for now, remember that a number from a hand-written timing loop is a rumour, not a measurement.
+
+<Callout kind="core">
+Two more compilers exist. <b>Graal</b> is a JIT compiler written in Java; it ships in Oracle GraalVM, where it replaces C2, and its partial escape analysis removes more allocations. And with <code>-XX:+PrintAssembly</code> HotSpot can print the machine code it generates, but only if you install the separate <code>hsdis</code> disassembler library, which no standard JDK build includes. The JITWatch tool turns compilation logs into a browsable view of the same information.
+</Callout>
+
+## <span class="sec-tag">The code</span>Measure the JIT for yourself
+
+The JIT's settings are VM flags, and a program can read its own. These are the JDK 25 defaults behind the tier table above.
+
+<Run title="1. Ask the JVM about its JIT">
+
+```java
+import com.sun.management.HotSpotDiagnosticMXBean;
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    public static void main(String[] args) {
+        var vm = ManagementFactory.getPlatformMXBean(HotSpotDiagnosticMXBean.class);
+        String[] flags = {
+            "TieredCompilation", "TieredStopAtLevel",
+            "Tier3InvocationThreshold", "Tier4InvocationThreshold",
+            "Tier3BackEdgeThreshold", "Tier4BackEdgeThreshold",
+            "UseOnStackReplacement", "MaxInlineSize", "FreqInlineSize",
+            "MaxInlineLevel", "DoEscapeAnalysis"
+        };
+        for (String f : flags) {
+            System.out.printf("%-26s %s%n", f, vm.getVMOption(f).getValue());
+        }
+        var jit = ManagementFactory.getCompilationMXBean();
+        System.out.println("JIT: " + jit.getName());
+    }
+}
+```
+
+```text
+TieredCompilation          true
+TieredStopAtLevel          4
+Tier3InvocationThreshold   200
+Tier4InvocationThreshold   5000
+Tier3BackEdgeThreshold     60000
+Tier4BackEdgeThreshold     40000
+UseOnStackReplacement      true
+MaxInlineSize              35
+FreqInlineSize             325
+MaxInlineLevel             15
+DoEscapeAnalysis           true
+JIT: HotSpot 64-Bit Tiered Compilers
+```
+
+</Run>
+
+`HotSpotDiagnosticMXBean` is in the `com.sun.management` package, which is part of the JDK (module `jdk.management`), not a private API. Run the same program with `java -XX:MaxInlineSize=50 Main` and the line changes.
+
+Now warm-up. The same 100 calls of `brew` are timed ten times in a row. Timings depend on the machine, so this block shows a real run of ours; yours will differ in the numbers but not in the shape.
+
+<Run title="2. Warm-up, batch by batch" check="skip">
+
+```java
+public class Main {
+    static double brew(int beans) {
+        double strength = 0;
+        for (int i = 1; i <= beans; i++) {
+            strength += Math.sqrt(i) / i;
+        }
+        return strength;
+    }
+
+    public static void main(String[] args) {
+        double keep = 0;
+        for (int batch = 1; batch <= 10; batch++) {
+            long start = System.nanoTime();
+            for (int cup = 0; cup < 100; cup++) {
+                keep += brew(1_000);
+            }
+            long micros = (System.nanoTime() - start) / 1_000;
+            System.out.printf("batch %2d: %,7d us%n", batch, micros);
+        }
+        System.out.println("checksum " + (long) keep);
+    }
+}
+```
+
+```text
+batch  1:   1,383 us
+batch  2:   1,023 us
+batch  3:   1,005 us
+batch  4:     256 us
+batch  5:     258 us
+batch  6:     264 us
+batch  7:     272 us
+batch  8:     257 us
+batch  9:     260 us
+batch 10:     257 us
+checksum 61801
+```
+
+</Run>
+
+Batch 1 is mostly interpreted, batches 2 and 3 run C1's code, and from batch 4 C2's code is in place: more than five times faster than the start. Forcing each engine with flags shows the three speeds separately:
+
+```shell
+$ java -Xint Main | head -3                          # interpreter only
+batch  1:   1,417 us
+batch  2:   1,423 us
+batch  3:   1,472 us
+$ java -XX:TieredStopAtLevel=1 Main | tail -3        # C1 only
+batch  9:     920 us
+batch 10:     940 us
+checksum 61801
+```
+
+Here is dead code elimination at work. Both loops call `Math.log` ten million times, but only the second uses the answer.
+
+<Run title="3. The loop that takes no time" check="skip">
+
+```java
+public class Main {
+    static double used;
+
+    static long timeIgnored() {
+        long start = System.nanoTime();
+        for (int i = 1; i < 10_000_000; i++) {
+            Math.log(i);                     // result thrown away
+        }
+        return System.nanoTime() - start;
+    }
+
+    static long timeUsed() {
+        long start = System.nanoTime();
+        double sum = 0;
+        for (int i = 1; i < 10_000_000; i++) {
+            sum += Math.log(i);              // result kept
+        }
+        used = sum;
+        return System.nanoTime() - start;
+    }
+
+    public static void main(String[] args) {
+        for (int round = 1; round <= 5; round++) {
+            long a = timeIgnored(), b = timeUsed();
+            System.out.printf("round %d: ignored %6.1f ms, used %6.1f ms%n",
+                    round, a / 1e6, b / 1e6);
+        }
+        System.out.println("sum of logs = " + (long) used);
+    }
+}
+```
+
+```text
+round 1: ignored    1.8 ms, used   60.1 ms
+round 2: ignored    0.8 ms, used   59.4 ms
+round 3: ignored    0.0 ms, used   55.5 ms
+round 4: ignored    0.0 ms, used   55.5 ms
+round 5: ignored    0.0 ms, used   55.4 ms
+sum of logs = 151180949
+```
+
+</Run>
+
+`Math.log` is an *intrinsic*: the JIT knows it has no side effects, so once the loop is compiled and the result is unused, the whole loop disappears. Writing the result to a field (`used`) is the hand-made version of what JMH calls a *blackhole*.
+
+Escape analysis can be measured too. `ThreadMXBean.getThreadAllocatedBytes` reports how many bytes the current thread has allocated on the heap, so we can count what each method really allocates.
+
+<Run title="4. Objects that are never created" check="skip">
+
+```java
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    record Point(double x, double y) {
+        Point plus(Point o) { return new Point(x + o.x, y + o.y); }
+    }
+
+    // One temporary Point per call; it never leaves the method.
+    static double distance(double x1, double y1, double x2, double y2) {
+        Point d = new Point(x2 - x1, y2 - y1);
+        return Math.sqrt(d.x() * d.x() + d.y() * d.y());
+    }
+
+    // Two Points per step; pos is carried round the loop.
+    static double walk(int steps) {
+        Point pos = new Point(0, 0);
+        for (int i = 0; i < steps; i++) {
+            pos = pos.plus(new Point(1, 0.5));
+        }
+        return pos.x() + pos.y();
+    }
+
+    public static void main(String[] args) {
+        var threads = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long id = Thread.currentThread().threadId();
+        double keep = 0;
+        for (int round = 1; round <= 5; round++) {
+            long t0 = threads.getThreadAllocatedBytes(id);
+            for (int i = 0; i < 1_000_000; i++) keep += distance(i, 0, 0, i);
+            long t1 = threads.getThreadAllocatedBytes(id);
+            for (int i = 0; i < 1_000; i++) keep += walk(1_000);
+            long t2 = threads.getThreadAllocatedBytes(id);
+            System.out.printf("round %d: distance %,11d bytes   walk %,11d bytes%n",
+                    round, t1 - t0, t2 - t1);
+        }
+        System.out.println("each round makes 1,000,000 (distance) and 2,000,000 (walk) Points");
+        System.out.println("keep = " + (long) keep);
+    }
+}
+```
+
+```text
+round 1: distance     798,928 bytes   walk  49,791,536 bytes
+round 2: distance           0 bytes   walk  32,032,000 bytes
+round 3: distance           0 bytes   walk  32,032,000 bytes
+round 4: distance           0 bytes   walk  32,032,000 bytes
+round 5: distance           0 bytes   walk  32,032,000 bytes
+each round makes 1,000,000 (distance) and 2,000,000 (walk) Points
+keep = 3535537870398
+```
+
+</Run>
+
+A `Point` is 32 bytes (a 12-byte header, two 8-byte doubles, padded to a multiple of 8, as Core 4 showed). Once C2 has compiled `distance`, its million Points cost **0 bytes**: they were scalar-replaced. `walk` allocates exactly half of its two million: the `new Point(1, 0.5)` argument is gone, but `pos`, which is carried from one turn of the loop to the next, still exists. Turn the optimisation off to see the full price:
+
+```shell
+$ java -XX:-DoEscapeAnalysis Main
+round 2: distance  32,000,000 bytes   walk  64,032,000 bytes
+```
+
+Finally, call-site types. The same `total` method sums a thousand-drink order, first with one drink type, then two, then four, then one again.
+
+<Run title="5. One type, two types, many types" check="skip">
+
+```java
+public class Main {
+    interface Drink { int price(); }
+    record Espresso() implements Drink { public int price() { return 250; } }
+    record Latte() implements Drink { public int price() { return 320; } }
+    record Mocha() implements Drink { public int price() { return 360; } }
+    record Tea() implements Drink { public int price() { return 180; } }
+
+    static int total(Drink[] order) {
+        int sum = 0;
+        for (Drink d : order) sum += d.price();   // one call site, watched by the JIT
+        return sum;
+    }
+
+    static void phase(String name, Drink... kinds) {
+        Drink[] order = new Drink[1_000];
+        for (int i = 0; i < order.length; i++) order[i] = kinds[i % kinds.length];
+        long best = Long.MAX_VALUE, keep = 0;
+        for (int round = 0; round < 200; round++) {
+            long start = System.nanoTime();
+            for (int i = 0; i < 1_000; i++) keep += total(order);
+            best = Math.min(best, System.nanoTime() - start);
+        }
+        System.out.printf("%-24s best %5.2f ns per drink (keep %d)%n",
+                name, best / 1e6, keep % 7);
+    }
+
+    public static void main(String[] args) {
+        phase("1 type  (monomorphic)", new Espresso());
+        phase("2 types (bimorphic)", new Espresso(), new Latte());
+        phase("4 types (megamorphic)", new Espresso(), new Latte(), new Mocha(), new Tea());
+        phase("1 type again", new Espresso());
+    }
+}
+```
+
+```text
+1 type  (monomorphic)    best  0.20 ns per drink (keep 6)
+2 types (bimorphic)      best  0.29 ns per drink (keep 6)
+4 types (megamorphic)    best  2.56 ns per drink (keep 4)
+1 type again             best  0.33 ns per drink (keep 6)
+```
+
+</Run>
+
+Each round sums a million drinks, so the best round's time in milliseconds is also the time per drink in nanoseconds. With one or two types, `price()` is inlined behind a type check and the loop is tiny. With four, C2 falls back to a real interface call: about ten times slower. Each change of phase also deoptimised `total` (you can watch that with `-XX:+PrintCompilation`), and the "again" phase never quite returns to the first speed because the profile still remembers the other types. This is the "profile pollution" trap from the theory, and it's why the order of hand-written benchmarks matters.
+
+## <span class="sec-tag">The project</span>Watch a hot method get compiled
+
+`-XX:+PrintCompilation` is a JVM flag, so the program has to be started with it. The project does that for you: it starts a second JVM running its own `work()` method with `-XX:+PrintCompilation -XX:+PrintInlining`, reads that JVM's output line by line, keeps only the lines about class `Main`, and prints each with the tier spelled out. Halfway through, the work changes (the first catering order arrives) so you can see a deoptimisation too.
+
+The program starts another process, so it runs on your own machine, not on the site; the output below is a real run of ours, and compile ids and the exact order of lines will differ on yours.
+
+<Run title="6. A JIT log explained" check="skip local">
+
+```java
+import java.io.*;
+import java.nio.file.Path;
+import java.util.*;
+
+public class Main {
+    static int price(int cups) {
+        if (cups > 20) return cups * 200;           // catering order: never seen at first
+        return cups * 250 - (cups / 5) * 100;
+    }
+
+    static long till(int customers, int maxCups) {
+        long total = 0;
+        for (int c = 0; c < customers; c++) total += price(c % maxCups);
+        return total;
+    }
+
+    static void work() {
+        long sum = 0;
+        for (int day = 0; day < 3_000; day++) sum += till(500, 12);
+        sum += till(500, 40);                       // the first catering day
+        System.out.println("takings " + sum);
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("child")) { work(); return; }
+
+        String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        var cmd = List.of(java, "-XX:+UnlockDiagnosticVMOptions", "-XX:+PrintCompilation",
+                "-XX:+PrintInlining", "-cp", System.getProperty("java.class.path"),
+                "Main", "child");
+        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        Map<String, String> tiers = Map.of("0", "interpreter", "1", "C1 full speed",
+                "2", "C1 counting", "3", "C1 profiling", "4", "C2 optimised");
+        try (var in = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (!line.contains("Main::") && !line.startsWith("takings")) continue;
+                String t = line.trim();
+                if (t.startsWith("@")) { System.out.println("      inlined: " + t); continue; }
+                if (t.startsWith("takings")) { System.out.println("child printed: " + t); continue; }
+                String[] f = t.split("\\s+");          // time, id, flags, tier, method...
+                int i = 2;
+                String flags = "";
+                while (!f[i].matches("\\d")) flags += f[i++];
+                String rest = String.join(" ", Arrays.copyOfRange(f, i + 1, f.length));
+                String note = "";
+                if (rest.contains("made not entrant")) {
+                    note = "  <- old copy thrown away (" + rest.replaceAll(".*entrant: ", "") + ")";
+                    rest = rest.substring(0, rest.indexOf("made not entrant")).trim();
+                }
+                String osr = flags.contains("%") ? "OSR " : "";
+                System.out.printf("id %-3s tier %s %-13s %s%s%s%n",
+                        f[1], f[i], tiers.get(f[i]), osr, rest, note);
+            }
+        }
+        System.out.println("child exit code " + p.waitFor());
+    }
+}
+```
+
+```text
+id 11  tier 3 C1 profiling  Main::price (25 bytes)
+id 12  tier 4 C2 optimised  Main::price (25 bytes)
+id 11  tier 3 C1 profiling  Main::price (25 bytes)  <- old copy thrown away (not used)
+id 13  tier 3 C1 profiling  Main::till (30 bytes)
+      inlined: @ 16   Main::price (25 bytes)   inline
+id 14  tier 4 C2 optimised  OSR Main::till @ 5 (30 bytes)
+      inlined: @ 16   Main::price (25 bytes)   inline (hot)
+id 15  tier 4 C2 optimised  Main::till (30 bytes)
+id 13  tier 3 C1 profiling  Main::till (30 bytes)  <- old copy thrown away (not used)
+      inlined: @ 16   Main::price (25 bytes)   inline (hot)
+id 15  tier 4 C2 optimised  Main::till (30 bytes)  <- old copy thrown away (uncommon trap)
+id 12  tier 4 C2 optimised  Main::price (25 bytes)  <- old copy thrown away (uncommon trap)
+id 16  tier 3 C1 profiling  Main::price (25 bytes)
+child printed: takings 1940901700
+child exit code 0
+```
+
+</Run>
+
+Read it top to bottom and you have the whole lesson:
+
+- **`price` climbs the tiers.** It's called 1.5 million times, so it goes to tier 3 (compile 11) and very soon to tier 4 (compile 12). The tier 3 copy is then retired: "not used" means "replaced", not "wrong".
+- **`till` gets an OSR compile first.** Its loop runs 500 times per call, so the back-edge counter fills before the call counter does. Compile 14 is marked OSR and enters `till` at bytecode 5, the loop's header; a normal tier 4 compile (15) follows for later calls.
+- **Inlining is reported per compile.** Each compile of `till` prints the decision for the call to `price` at bytecode 16: inlined by C1 because it's small, and by C2 as "inline (hot)". So in compile 15, `price` doesn't exist as a separate call at all. The inline lines are printed when each compile finishes, so one can appear after a line about a different compile.
+- **The catering day breaks a guess.** For 3,000 days `cups > 20` was never true, so C2 compiled `price` and the inlined copy inside `till` without that branch, leaving an uncommon trap in its place. On the first big order the trap fires and both compiles are "made not entrant: uncommon trap". The method drops back to the interpreter and starts again at tier 3 (compile 16), now with a profile that includes the branch. The answer, `takings`, is still exactly right.
+
+Run it with the `if` line removed and the deoptimisation lines disappear. Swap `-XX:+PrintInlining` for `-Xlog:deoptimization=debug` in the command to see the trap's reason (`unstable_if`) and bytecode index.
+
+<Callout kind="tip">
+In real applications you don't read <code>-XX:+PrintCompilation</code> by hand for long. Java Flight Recorder (lesson 8) records compilations and deoptimisations as events with timestamps and stack traces, and JDK Mission Control shows them in a table. Reach for the flag when you want to answer one sharp question, like "is this method being compiled at all?".
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"With tiered compilation on JDK 25, what is the usual path for a method that becomes very hot?", o:["Interpreter, then C2 only","Tier 0 (interpreter), then tier 3 (C1 with profiling), then tier 4 (C2)","C2 first, then C1 if C2 is busy","It is compiled by javac into machine code, so no path is needed"], a:1, w:"The interpreter counts calls, C1 at tier 3 compiles quickly and records a profile, and C2 at tier 4 uses that profile to produce optimised code."},
+{q:"A PrintCompilation line reads: 28   16   4   Deopt::total (40 bytes)   made not entrant: uncommon trap. What happened?", o:["C2 failed to compile total","total threw an exception","A guess in C2's compiled total turned out wrong, so that code was discarded and total went back to the interpreter","The code cache is full"], a:2, w:"An uncommon trap is a failed speculation guard. The JVM deoptimises: it rebuilds the interpreter frame, marks the compiled code not entrant, and recompiles later with the new profile."},
+{q:"Why does the JIT compile a special OSR version of a method?", o:["To compile methods that are only ever called once but contain a long-running loop","To compile synchronized methods","To compile native methods","To make the method use less memory"], a:0, w:"On-stack replacement lets a loop that is already running jump from interpreted code into compiled code at the loop header, carrying its local variables across."},
+{q:"In a hot method, new Point(x, y) is created, read, and never stored anywhere or returned. What can escape analysis do?", o:["Move the Point to the old generation","Nothing: every new must allocate","Scalar-replace it: keep its fields in registers and never allocate the object","Turn Point into a primitive type everywhere in the program"], a:2, w:"If an object cannot be seen outside the compiled code, C2 can remove the allocation and treat its fields as local variables. Program 4 measured 0 bytes allocated."},
+{q:"A hand-written timing loop calls compute(i) a million times and reports 0.0 ms. What is the most likely explanation?", o:["The machine is very fast","The result was never used, so the JIT removed the calls as dead code","The JVM caches method results","System.nanoTime is broken"], a:1, w:"Once compute is inlined and its result unused, C2 can delete the work entirely. Use the result (or JMH's Blackhole), warm up, and repeat, or better, use JMH."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A fairer stopwatch
+
+Write a small `measure(String name, LongSupplier work)` method that avoids the traps from this lesson as well as a hand-made harness can: run the work 20 times untimed to warm it up, then time 15 runs, add every result to a static field so nothing is dead code, and print the best and median times. Use it to compare a plain `for` loop with an `IntStream` that computes the same sum. (This is still not JMH, but it's honest about what it can't do.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A warm-up-aware timer" check="skip">
+
+```java
+import java.util.Arrays;
+import java.util.function.LongSupplier;
+
+public class Main {
+    static long sink;                       // results land here so the JIT can't drop them
+
+    static void measure(String name, LongSupplier work) {
+        for (int i = 0; i < 20; i++) sink += work.getAsLong();          // warm-up, not timed
+        long[] runs = new long[15];
+        for (int r = 0; r < runs.length; r++) {
+            long start = System.nanoTime();
+            sink += work.getAsLong();
+            runs[r] = System.nanoTime() - start;
+        }
+        Arrays.sort(runs);
+        System.out.printf("%-12s best %8.1f us   median %8.1f us%n",
+                name, runs[0] / 1e3, runs[runs.length / 2] / 1e3);
+    }
+
+    static long loopSum() {
+        long s = 0;
+        for (int i = 0; i < 1_000_000; i++) s += i % 7;
+        return s;
+    }
+
+    static long streamSum() {
+        return java.util.stream.IntStream.range(0, 1_000_000).mapToLong(i -> i % 7).sum();
+    }
+
+    public static void main(String[] args) {
+        measure("loop", Main::loopSum);
+        measure("stream", Main::streamSum);
+        System.out.println("sink " + (sink != 0));
+    }
+}
+```
+
+```text
+loop         best    838.0 us   median    856.0 us
+stream       best    947.7 us   median    956.4 us
+sink true
+```
+
+</Run>
+
+The median is the number to quote; the best shows what's possible. Both share one `LongSupplier` call site inside `measure`, which is exactly the profile pollution from program 5, so the second benchmark may be slightly penalised. JMH avoids that by running each benchmark in a fresh JVM (a *fork*).
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Make it escape
+
+Take the `distance` idea from program 4: a method that makes a `Point`, uses its fields and returns a number. Write a second version that, once in every thousand calls, stores the `Point` in a static field `last`. Measure both with `getThreadAllocatedBytes`. Predict first: does the rare store cost one allocation in a thousand, or every one?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="One rare escape" check="skip">
+
+```java
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    record Point(double x, double y) {}
+    static Point last;                     // a static field: anything stored here escapes
+
+    static double stays(int i) {
+        Point p = new Point(i, i + 1);
+        return p.x() * p.y();
+    }
+
+    static double escapes(int i) {
+        Point p = new Point(i, i + 1);
+        if (i % 1_000 == 0) last = p;      // only one call in a thousand, but the JIT must allow it
+        return p.x() * p.y();
+    }
+
+    public static void main(String[] args) {
+        var mx = (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+        long id = Thread.currentThread().threadId();
+        double keep = 0;
+        for (int round = 1; round <= 4; round++) {
+            long a = mx.getThreadAllocatedBytes(id);
+            for (int i = 0; i < 1_000_000; i++) keep += stays(i);
+            long b = mx.getThreadAllocatedBytes(id);
+            for (int i = 0; i < 1_000_000; i++) keep += escapes(i);
+            long c = mx.getThreadAllocatedBytes(id);
+            System.out.printf("round %d: stays %,11d bytes   escapes %,11d bytes%n",
+                    round, b - a, c - b);
+        }
+        System.out.println(keep > 0 && last != null);
+    }
+}
+```
+
+```text
+round 1: stays     672,232 bytes   escapes  32,000,048 bytes
+round 2: stays           0 bytes   escapes  32,000,000 bytes
+round 3: stays           0 bytes   escapes  32,000,000 bytes
+round 4: stays           0 bytes   escapes  32,000,000 bytes
+true
+```
+
+</Run>
+
+Every one. C2's escape analysis decides per allocation, not per path: because the object *can* escape, it is created on every call, 32 MB per million calls. If you need the rare store, create the object inside the `if` (`last = new Point(i, i + 1)`) and the common path allocates nothing again.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix the megamorphic call
+
+Program 5 showed four drink types at one `price()` call site costing about ten times as much as one. Try two fixes and time them in the same style: **A**, make `Drink` a sealed interface of four empty records and compute the price with a pattern-matching `switch`; **B**, make the price data instead of behaviour: one `record MenuItem(String name, int price)` for every drink.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Two ways out" check="skip">
+
+```java
+public class Main {
+    sealed interface Drink permits Espresso, Latte, Mocha, Tea {}
+    record Espresso() implements Drink {}
+    record Latte() implements Drink {}
+    record Mocha() implements Drink {}
+    record Tea() implements Drink {}
+
+    // Fix A: a switch over the sealed types instead of a virtual call
+    static int priceOf(Drink d) {
+        return switch (d) {
+            case Espresso e -> 250;
+            case Latte l -> 320;
+            case Mocha m -> 360;
+            case Tea t -> 180;
+        };
+    }
+
+    // Fix B: make the price data, so every drink is the same class
+    record MenuItem(String name, int price) {}
+
+    static long best(Runnable work) {
+        long best = Long.MAX_VALUE;
+        for (int round = 0; round < 200; round++) {
+            long start = System.nanoTime();
+            work.run();
+            best = Math.min(best, System.nanoTime() - start);
+        }
+        return best;
+    }
+
+    static long keep;
+
+    public static void main(String[] args) {
+        Drink[] kinds = {new Espresso(), new Latte(), new Mocha(), new Tea()};
+        MenuItem[] menu = {new MenuItem("espresso", 250), new MenuItem("latte", 320),
+                new MenuItem("mocha", 360), new MenuItem("tea", 180)};
+        Drink[] order = new Drink[1_000];
+        MenuItem[] order2 = new MenuItem[1_000];
+        for (int i = 0; i < 1_000; i++) { order[i] = kinds[i % 4]; order2[i] = menu[i % 4]; }
+
+        long a = best(() -> {
+            for (int i = 0; i < 1_000; i++) for (Drink d : order) keep += priceOf(d);
+        });
+        long b = best(() -> {
+            for (int i = 0; i < 1_000; i++) for (MenuItem m : order2) keep += m.price();
+        });
+        System.out.printf("A, sealed switch: %.2f ns per drink%n", a / 1e6);
+        System.out.printf("B, price as data: %.2f ns per drink%n", b / 1e6);
+        System.out.println(keep > 0);
+    }
+}
+```
+
+```text
+A, sealed switch: 1.88 ns per drink
+B, price as data: 0.26 ns per drink
+true
+```
+
+</Run>
+
+The switch helps a little (a pattern switch is compiled to an `invokedynamic` type test, which you'll meet in lesson 7), but making the price a field wins by far: every element is the same class, so there's nothing to dispatch on and the loop is one load and one add. Don't contort a design for this in ordinary code; do remember it for the one loop a profiler says is hot.
+
+</details>
+</div>

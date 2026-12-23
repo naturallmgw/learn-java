@@ -29,7 +29,7 @@ document.addEventListener('click',e=>{
    We drop the word public from top-level types before sending; nothing else changes, so line numbers stay the same. */
 const CE={id:'java2502',lang:'java'};
 const prep=src=>src.replace(/^public\s+((?:final\s+|abstract\s+|sealed\s+|non-sealed\s+|strictfp\s+)*(?:class|interface|enum|record|@interface)\s)/gm,'$1');
-const fixOut=t=>t.replace(/\/app\/example\.java/g,'Main.java').replace(/example\.java/g,'Main.java').replace(/\/app\//g,'');
+const fixOut=t=>t.replace(/<source>/g,'Main.java').replace(/\/app\/example\.java/g,'Main.java').replace(/example\.java/g,'Main.java').replace(/\/app\//g,'');
 function runner(el){
   const blocks=$$('.cb',el);if(!blocks.length)return;
   const codeEl=$('code',blocks[0]),orig=codeEl.textContent;

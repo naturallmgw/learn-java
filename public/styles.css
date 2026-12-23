@@ -367,3 +367,4 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
 .fine{font:400 30px/1 var(--ff-h)!important}
 .run-l{color:var(--tc)}
 @media (max-width:720px){.lh{grid-template-columns:1fr}}
+.label .beans{border-left:0;padding:0}

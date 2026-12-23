@@ -1,0 +1,817 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Dates and times"
+track: l
+module: l9
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Dates look easy until a friend in London misses your call because the clocks changed. You'll learn the java.time types and what each one knows, add days, months and hours the right way, move one moment between Asia/Dhaka, Europe/London and America/New_York, format and parse text safely, make code that asks for the time testable, and see why java.util.Date is legacy. The project is a countdown and timetable for a study call across four time zones."
+next:
+  href: lessons/threads/
+  label: "Next: Threads"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>What a value knows
+
+<Fig name="l9-types" wide caption="Left: each <b>java.time</b> type holds a different amount of information. A <code>LocalDate</code> is only a date on a calendar; a <code>ZonedDateTime</code> knows the date, the time, the offset and the zone's rules. Right: one <b>Instant</b> is shown as three different wall-clock times, and two weeks later London's clocks have gone back while Dhaka's and New York's have not." />
+
+Three ideas carry this lesson:
+
+1. **Pick the type by what the value really is.** A birthday is a `LocalDate`: it has no time and no zone. A café's opening time is a `LocalTime`. The moment a payment happened is an `Instant`. Using a type that knows too little loses information; using one that knows too much invents it.
+2. **Everything in java.time is immutable.** `date.plusDays(1)` returns a *new* date and leaves `date` alone, exactly like `String`. That makes the values safe to share and to use as map keys, and it means you must keep the result.
+3. **Store moments, show local times.** Save and compare `Instant`s (or UTC times). Turn them into a `ZonedDateTime` for a particular place only when a person needs to read them, because that place's clocks may jump forward or back.
+
+## <span class="sec-tag">The theory</span>The java.time types and how to use them
+
+### Why there are two date libraries
+
+Java 1.0 shipped `java.util.Date` in 1996, and Java 1.1 added `Calendar` to fix it. Both are hard to use correctly: they are mutable, months start at 0, `Date` is really a moment in time but prints itself in your computer's zone, and the formatter `SimpleDateFormat` breaks if two threads share it. Programmers moved to a library called Joda-Time, and its author, Stephen Colebourne, led the design of **java.time** (JSR 310), added in Java 8. Every new program should use java.time. You'll still meet `Date` in old code and old libraries, so the last part of this lesson shows how to convert.
+
+### The types
+
+| Type | Example `toString()` | Use it for |
+|---|---|---|
+| `LocalDate` | `2026-12-23` | birthdays, exam days, holidays |
+| `LocalTime` | `07:30` | opening hours, an alarm |
+| `LocalDateTime` | `2026-12-23T09:00` | a time on a calendar with no place attached |
+| `ZonedDateTime` | `2026-10-17T20:00+06:00[Asia/Dhaka]` | a meeting in a real place, with its clock-change rules |
+| `OffsetDateTime` | `2026-10-17T20:00+06:00` | a time with a fixed offset from UTC, common in APIs and databases |
+| `Instant` | `2026-10-17T14:00:00Z` | timestamps: when something happened, logs, ordering events |
+| `Duration` | `PT1H30M` | an amount of time in seconds and nanoseconds |
+| `Period` | `P1M10D` | an amount of calendar time in years, months and days |
+
+There are smaller helpers too: `Year`, `YearMonth` (a credit card's expiry), `MonthDay` (a birthday without the year), and the enums `Month` and `DayOfWeek`. They all live in `java.time`, with formatting in `java.time.format` and adjusters and units in `java.time.temporal`.
+
+"Local" means *no zone*: a `LocalDateTime` of 20:00 on 17 October happens at a different moment in Dhaka and in London. It does not mean "my computer's zone".
+
+### Making and changing values
+
+java.time uses the same method names on every type, so once you know one you can guess the rest:
+
+| Prefix | Does | Example |
+|---|---|---|
+| `of` | make from parts | `LocalDate.of(2026, 12, 23)` |
+| `parse` | make from text | `LocalTime.parse("07:30")` |
+| `now` | read the clock | `LocalDate.now(clock)` |
+| `get`, `is` | read a part, ask a question | `getDayOfWeek()`, `isLeapYear()` |
+| `plus`, `minus` | add or take away an amount | `plusWeeks(3)`, `minus(Period.ofDays(2))` |
+| `with` | replace a part | `withDayOfMonth(1)`, `with(TemporalAdjusters.lastDayOfMonth())` |
+| `at` | add information | `date.atTime(9, 0)`, `dateTime.atZone(zone)` |
+| `to` | drop information or convert | `toLocalDate()`, `toInstant()` |
+
+Bad values are refused at once: `LocalDate.of(2026, 2, 30)` throws `DateTimeException`. Months are numbered 1 to 12, as on paper (or use the `Month` enum). Adding months clamps to the end of the month: 31 January plus one month is 28 February, not 3 March.
+
+`TemporalAdjusters` holds ready-made "with" rules: `next(DayOfWeek.FRIDAY)`, `nextOrSame(...)`, `firstInMonth(DayOfWeek.MONDAY)`, `lastDayOfMonth()`. And `start.datesUntil(end)` gives a stream of every date between two dates.
+
+### Duration, Period and ChronoUnit
+
+Two different "amounts of time" exist because days are not always the same length:
+
+| | `Duration` | `Period` |
+|---|---|---|
+| Measures | exact seconds and nanoseconds | years, months and days on a calendar |
+| Made with | `Duration.ofMinutes(90)`, `Duration.between(t1, t2)` | `Period.ofMonths(1)`, `Period.between(d1, d2)` |
+| Works between | times and instants | dates only |
+| One day is | exactly 24 hours | the same clock time tomorrow (23, 24 or 25 hours) |
+| Parts | `toHours()`, `toMinutesPart()`, `toSecondsPart()` | `getYears()`, `getMonths()`, `getDays()` |
+
+`Period.between(born, today)` gives an age as "17 years, 9 months, 9 days". If you want one number instead, use `ChronoUnit`: `ChronoUnit.DAYS.between(d1, d2)` counts whole days, and `ChronoUnit.MINUTES.between(t1, t2)` counts minutes. `Duration.between` on two `LocalDate`s throws an exception, because a date has no seconds to count.
+
+### Time zones
+
+A **zone offset** such as `+06:00` is a fixed difference from UTC. A **zone** such as `Asia/Dhaka` is a region with a *history* of offsets: the rules of when its clocks changed and will change. The JDK carries a copy of the IANA time-zone database (tzdata) and updates it with each release, because countries change their rules every year.
+
+| Zone | Offset from UTC | Clock changes |
+|---|---|---|
+| `Asia/Dhaka` | +06:00 | none today (Bangladesh tried daylight saving once, in 2009) |
+| `Europe/London` | +00:00 GMT in winter, +01:00 BST in summer | last Sunday of March forward, last Sunday of October back, at 01:00 UTC |
+| `America/New_York` | -05:00 EST in winter, -04:00 EDT in summer | second Sunday of March, first Sunday of November, at 02:00 local time |
+| `Asia/Kolkata` | +05:30 | none |
+| `Australia/Sydney` | +10:00 in winter, +11:00 in summer | first Sunday of October forward, first Sunday of April back |
+
+Always use region names like `Europe/London`, never three-letter abbreviations: `BST` means British Summer Time to some people and Bangladesh Standard Time to others. `ZoneId.of("Asia/Dhaka")` gives the zone; `ZoneOffset.ofHours(6)` gives a bare offset.
+
+Clock changes cause two awkward cases, and `ZonedDateTime` handles both:
+
+- **A gap.** On 29 March 2026 London's clocks jump from 01:00 to 02:00, so 01:30 never happens there. Asking for it gives 02:30 BST, moved forward by the length of the gap.
+- **An overlap.** On 1 November 2026 New York's clocks go from 02:00 back to 01:00, so 01:30 happens twice. Java picks the earlier one (EDT) and lets you ask for the later one with `withLaterOffsetAtOverlap()`.
+
+To move between zones, use `withZoneSameInstant(zone)`: the same moment, a different wall clock. `withZoneSameLocal(zone)` keeps the wall clock and changes the moment, which is almost never what you want.
+
+### Formatting and parsing
+
+`toString()` gives ISO 8601 text (`2026-12-23T18:05:09`), and `parse` reads it back. That format is the right one for files, logs and APIs. For people, use a `DateTimeFormatter`:
+
+```java
+DateTimeFormatter receipt = DateTimeFormatter.ofPattern("EEE d MMM uuuu, HH:mm", Locale.UK);
+String text = time.format(receipt);                       // Wed 23 Dec 2026, 18:05
+LocalDate d = LocalDate.parse("23/12/2026", DateTimeFormatter.ofPattern("dd/MM/uuuu"));
+DateTimeFormatter longUk = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(Locale.UK);
+```
+
+| Letters | Means | Example |
+|---|---|---|
+| `uuuu` | year | 2026 |
+| `MM`, `MMM`, `MMMM` | month as number, short name, full name | 12, Dec, December |
+| `dd`, `d` | day of month, two digits or as few as needed | 05, 5 |
+| `EEE`, `EEEE` | day of week | Wed, Wednesday |
+| `HH`, `hh`, `a` | hour 0-23, hour 1-12, AM or PM | 18, 06, PM |
+| `mm`, `ss` | minutes, seconds | 05, 09 |
+| `VV`, `zzz`, `xxx` | zone id, zone name, offset | Asia/Dhaka, BST, +06:00 |
+
+Three traps catch almost everyone. `MM` is month but `mm` is minutes. `YYYY` is the *week-based* year, which differs from the real year for a few days around New Year. And `yyyy` means year-of-era, which needs an era when parsing strictly; `uuuu` is the plain year, so prefer it. Month and day names depend on the `Locale`, so always pass one; otherwise your program prints German on a German laptop.
+
+A `DateTimeFormatter` is immutable and safe to share between threads, so keep formatters in `static final` fields. Parsing bad text throws `DateTimeParseException`, which tells you the text and the position where it failed.
+
+<Callout kind="warn">
+By default a formatter parses in <b>smart</b> mode, which quietly turns 31/02/2026 into 28 February. For user input, add <code>.withResolverStyle(ResolverStyle.STRICT)</code> so impossible dates are rejected, and use <code>uuuu</code> in the pattern, because strict mode cannot resolve <code>yyyy</code> without an era.
+</Callout>
+
+### Asking for "now", and Clock
+
+`LocalDate.now()`, `Instant.now()` and friends read the system clock, and the `Local` ones also use the computer's default zone. That makes code that calls them hard to test: the answer changes every second, and it changes when the program runs on a server in another country. The fix is to pass in a `java.time.Clock`:
+
+```java
+class Shop {
+    private final Clock clock;
+    Shop(Clock clock) { this.clock = clock; }
+    boolean isOpen() { LocalTime t = LocalTime.now(clock); ... }
+}
+new Shop(Clock.system(ZoneId.of("Asia/Dhaka")));                          // real use
+new Shop(Clock.fixed(Instant.parse("2026-12-23T03:30:00Z"), ZoneId.of("Asia/Dhaka"))); // tests
+```
+
+`Clock.fixed` always answers the same instant, and `Clock.offset(clock, duration)` moves another clock forward or back. Every program in this lesson uses fixed dates and clocks, so the output you see is the output you get.
+
+### Why java.util.Date is legacy
+
+| Problem | `Date` and `Calendar` | java.time |
+|---|---|---|
+| Changing values | `setTime`, `set(...)`: anyone holding a reference sees the change | immutable |
+| Months | `Calendar.DECEMBER` is 11 | `Month.DECEMBER` is 12 |
+| What it is | `Date` is an instant, but `toString()` shows the default zone | separate types for each meaning |
+| Formatting | `SimpleDateFormat` is not thread-safe | `DateTimeFormatter` is |
+| Date-only values | none: a "date" is midnight in some zone | `LocalDate` |
+
+Convert at the boundary with old code: `date.toInstant()`, `Date.from(instant)`, `gregorianCalendar.toZonedDateTime()` and `GregorianCalendar.from(zonedDateTime)`. Then work in java.time inside your program.
+
+<Callout kind="cs">
+C# has <code>DateTime</code>, <code>DateTimeOffset</code>, <code>DateOnly</code> and <code>TimeOnly</code>, and many C# developers add the NodaTime library to get clean zones and periods. java.time is close to NodaTime and is built in: <code>LocalDate</code> is <code>DateOnly</code>, <code>Instant</code> is a UTC <code>DateTimeOffset</code>, and <code>ZoneId</code> covers what <code>TimeZoneInfo</code> does.
+</Callout>
+
+## <span class="sec-tag">The code</span>Dates and times at work
+
+Dates, times and both together. Watch the line that calls `plusDays(1)` and throws the result away: `exam` doesn't change.
+
+<Run title="1. LocalDate, LocalTime and LocalDateTime">
+
+```java
+import java.time.*;
+import java.time.temporal.TemporalAdjusters;
+
+public class Main {
+    public static void main(String[] args) {
+        LocalDate exam = LocalDate.of(2026, Month.DECEMBER, 23);
+        System.out.println("exam " + exam + " is a " + exam.getDayOfWeek());
+        System.out.println("day " + exam.getDayOfYear() + " of " + exam.lengthOfYear()
+                + ", leap year? " + exam.isLeapYear());
+
+        exam.plusDays(1);                                  // result thrown away
+        LocalDate results = exam.plusWeeks(3);
+        System.out.println("results " + results + ", exam still " + exam);
+
+        System.out.println("month end " + exam.with(TemporalAdjusters.lastDayOfMonth()));
+        System.out.println("next Friday " + exam.with(TemporalAdjusters.next(DayOfWeek.FRIDAY)));
+        System.out.println("first Monday of next month " + exam.plusMonths(1)
+                .with(TemporalAdjusters.firstInMonth(DayOfWeek.MONDAY)));
+
+        LocalDate jan31 = LocalDate.of(2027, 1, 31);
+        System.out.println(jan31 + " plus a month = " + jan31.plusMonths(1));
+        System.out.println("February 2028 has " + YearMonth.of(2028, 2).lengthOfMonth() + " days");
+        try {
+            LocalDate.of(2026, 2, 30);
+        } catch (DateTimeException e) {
+            System.out.println("refused: " + e.getMessage());
+        }
+
+        LocalTime open = LocalTime.of(7, 30);
+        LocalTime close = open.plusHours(17);              // wraps past midnight
+        System.out.println("open " + open + ", close " + close
+                + ", close is before open? " + close.isBefore(open));
+
+        LocalDateTime shift = exam.atTime(9, 0);
+        System.out.println("shift " + shift + ", ends at " + shift.plusHours(8).toLocalTime());
+
+        StringBuilder week = new StringBuilder("exam week:");
+        exam.datesUntil(exam.plusDays(5))
+            .forEach(d -> week.append(' ').append(d.getDayOfWeek().toString(), 0, 3));
+        System.out.println(week);
+    }
+}
+```
+
+```text
+exam 2026-12-23 is a WEDNESDAY
+day 357 of 365, leap year? false
+results 2027-01-13, exam still 2026-12-23
+month end 2026-12-31
+next Friday 2026-12-25
+first Monday of next month 2027-01-04
+2027-01-31 plus a month = 2027-02-28
+February 2028 has 29 days
+refused: Invalid date 'FEBRUARY 30'
+open 07:30, close 00:30, close is before open? true
+shift 2026-12-23T09:00, ends at 17:00
+exam week: WED THU FRI SAT SUN
+```
+
+</Run>
+
+A `LocalTime` has no date, so 07:30 plus 17 hours wraps round to 00:30, which is "before" opening. If closing time can pass midnight, you need a `LocalDateTime`, or a `Duration` from opening. Notice too that 31 January plus a month stopped at the end of February instead of spilling into March.
+
+Now the two kinds of amount. `Period` counts calendar parts, `Duration` counts exact time, and `ChronoUnit` gives one number.
+
+<Run title="2. Period, Duration and ChronoUnit">
+
+```java
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+
+public class Main {
+    public static void main(String[] args) {
+        LocalDate born = LocalDate.of(2009, 3, 14);
+        LocalDate today = LocalDate.of(2026, 12, 23);
+        Period age = Period.between(born, today);
+        System.out.println("age " + age + ": " + age.getYears() + " years, "
+                + age.getMonths() + " months, " + age.getDays() + " days");
+        System.out.println("days alive " + ChronoUnit.DAYS.between(born, today));
+        System.out.println("whole months " + ChronoUnit.MONTHS.between(born, today));
+
+        Period loan = Period.ofMonths(1).plusDays(10);
+        System.out.println("library loan " + loan + ", due " + today.plus(loan));
+        System.out.println("31 Jan to 1 Mar: " + Period.between(
+                LocalDate.of(2026, 1, 31), LocalDate.of(2026, 3, 1)));
+
+        Duration film = Duration.ofMinutes(135);
+        System.out.println("film " + film + " = " + film.toHours() + " h "
+                + film.toMinutesPart() + " min");
+
+        LocalTime start = LocalTime.of(22, 15);
+        LocalTime end = LocalTime.of(1, 40);
+        Duration night = Duration.between(start, end);
+        System.out.println("22:15 to 01:40 as LocalTimes: " + night + ", negative? " + night.isNegative());
+        if (night.isNegative()) night = night.plusDays(1);
+        System.out.println("fixed: " + night.toMinutes() + " minutes");
+
+        Duration lap = Duration.ofSeconds(83, 450_000_000);
+        System.out.println("lap " + lap + ", three laps " + lap.multipliedBy(3)
+                + ", longer than a minute? " + (lap.compareTo(Duration.ofMinutes(1)) > 0));
+
+        try {
+            Duration.between(born, today);
+        } catch (DateTimeException e) {
+            System.out.println("Duration between dates: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+age P17Y9M9D: 17 years, 9 months, 9 days
+days alive 6493
+whole months 213
+library loan P1M10D, due 2027-02-02
+31 Jan to 1 Mar: P1M1D
+film PT2H15M = 2 h 15 min
+22:15 to 01:40 as LocalTimes: PT-20H-35M, negative? true
+fixed: 205 minutes
+lap PT1M23.45S, three laps PT4M10.35S, longer than a minute? true
+Duration between dates: Unsupported unit: Seconds
+```
+
+</Run>
+
+`toString()` of both uses the ISO 8601 duration format: `P` for period, `T` before the time part, so `PT2H15M` is two hours fifteen minutes. A night shift written as two `LocalTime`s comes out negative, because 01:40 is earlier in the day than 22:15; the program adds a day to fix it. And `Duration.between` refuses two dates, because it needs seconds and a date has none.
+
+One instant in four places, then the clock changes. This is the program to come back to when a meeting time goes wrong.
+
+<Run title="3. Instants, zones and clock changes">
+
+```java
+import java.time.*;
+import java.util.List;
+
+public class Main {
+    static final ZoneId DHAKA = ZoneId.of("Asia/Dhaka");
+    static final ZoneId LONDON = ZoneId.of("Europe/London");
+    static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
+
+    public static void main(String[] args) {
+        Instant call = Instant.parse("2026-10-17T14:00:00Z");
+        System.out.println(call + " is " + call.getEpochSecond() + " seconds after " + Instant.EPOCH);
+        for (ZoneId zone : List.of(DHAKA, LONDON, NEW_YORK, ZoneId.of("Australia/Sydney"))) {
+            System.out.printf("%-17s %s%n", zone, call.atZone(zone));
+        }
+
+        ZonedDateTime inDhaka = ZonedDateTime.of(2026, 10, 17, 20, 0, 0, 0, DHAKA);
+        System.out.println("same instant: " + inDhaka.withZoneSameInstant(LONDON));
+        System.out.println("same local:   " + inDhaka.withZoneSameLocal(LONDON) + " (a different moment)");
+        System.out.println("as an offset: " + inDhaka.toOffsetDateTime()
+                + ", offset " + inDhaka.getOffset().getTotalSeconds() / 3600 + " h");
+
+        LocalDateTime missing = LocalDateTime.of(2026, 3, 29, 1, 30);
+        System.out.println("gap:     " + missing + " in London -> " + missing.atZone(LONDON));
+
+        LocalDateTime twice = LocalDateTime.of(2026, 11, 1, 1, 30);
+        ZonedDateTime first = twice.atZone(NEW_YORK);
+        System.out.println("overlap: " + first + " or " + first.withLaterOffsetAtOverlap());
+
+        ZonedDateTime noon = ZonedDateTime.of(2026, 10, 24, 12, 0, 0, 0, LONDON);
+        System.out.println("noon + Period 1 day   " + noon.plus(Period.ofDays(1)));
+        System.out.println("noon + Duration 24 h  " + noon.plus(Duration.ofHours(24)));
+        System.out.println("that Saturday to Sunday noon is "
+                + Duration.between(noon, noon.plusDays(1)).toHours() + " hours");
+        System.out.println("Dhaka changes in 2026? " + DHAKA.getRules().nextTransition(call));
+    }
+}
+```
+
+```text
+2026-10-17T14:00:00Z is 1792245600 seconds after 1970-01-01T00:00:00Z
+Asia/Dhaka        2026-10-17T20:00+06:00[Asia/Dhaka]
+Europe/London     2026-10-17T15:00+01:00[Europe/London]
+America/New_York  2026-10-17T10:00-04:00[America/New_York]
+Australia/Sydney  2026-10-18T01:00+11:00[Australia/Sydney]
+same instant: 2026-10-17T15:00+01:00[Europe/London]
+same local:   2026-10-17T20:00+01:00[Europe/London] (a different moment)
+as an offset: 2026-10-17T20:00+06:00, offset 6 h
+gap:     2026-03-29T01:30 in London -> 2026-03-29T02:30+01:00[Europe/London]
+overlap: 2026-11-01T01:30-04:00[America/New_York] or 2026-11-01T01:30-05:00[America/New_York]
+noon + Period 1 day   2026-10-25T12:00Z[Europe/London]
+noon + Duration 24 h  2026-10-25T11:00Z[Europe/London]
+that Saturday to Sunday noon is 25 hours
+Dhaka changes in 2026? null
+```
+
+</Run>
+
+Read the gap line: 01:30 doesn't exist in London on 29 March, so Java moved it forward an hour to 02:30 BST. The overlap line shows both readings of New York's repeated 01:30. The last block is the subtle one: on 25 October London's day lasts 25 hours, so "one day later" (a `Period`) is noon again, while "24 hours later" (a `Duration`) is 11:00. Dhaka's rules have no next transition, so `nextTransition` returns `null`.
+
+Formatting for people, parsing what they type, and the three classic pattern mistakes.
+
+<Run title="4. Formatting and parsing">
+
+```java
+import java.time.*;
+import java.time.format.*;
+import java.util.Locale;
+
+public class Main {
+    static final DateTimeFormatter RECEIPT =
+            DateTimeFormatter.ofPattern("EEE d MMM uuuu, HH:mm", Locale.UK);
+    static final DateTimeFormatter US_STYLE =
+            DateTimeFormatter.ofPattern("MM/dd/uuuu h:mm a", Locale.US);
+    static final DateTimeFormatter INPUT =
+            DateTimeFormatter.ofPattern("dd/MM/uuuu").withResolverStyle(ResolverStyle.STRICT);
+
+    public static void main(String[] args) {
+        LocalDateTime order = LocalDateTime.of(2026, 12, 23, 18, 5, 9);
+        System.out.println("ISO      " + order);
+        System.out.println("receipt  " + order.format(RECEIPT));
+        System.out.println("US       " + order.format(US_STYLE));
+        System.out.println("BASIC    " + order.toLocalDate().format(DateTimeFormatter.BASIC_ISO_DATE));
+
+        for (Locale loc : new Locale[] {Locale.UK, Locale.US, Locale.GERMANY}) {
+            DateTimeFormatter full = DateTimeFormatter.ofLocalizedDate(FormatStyle.FULL).withLocale(loc);
+            System.out.printf("%-6s %s%n", loc, order.format(full));
+        }
+
+        ZonedDateTime call = ZonedDateTime.of(order, ZoneId.of("Asia/Dhaka"));
+        System.out.println(call.format(DateTimeFormatter.ofPattern("HH:mm xxx '['VV']'", Locale.UK)));
+
+        System.out.println("parsed   " + LocalDate.parse("05/01/2027", INPUT));
+        for (String typed : new String[] {"31/02/2026", "2026-12-23"}) {
+            try {
+                LocalDate.parse(typed, INPUT);
+            } catch (DateTimeParseException e) {
+                System.out.println("rejected " + e.getMessage());
+            }
+        }
+        System.out.println("smart mode turns 31/02 into "
+                + LocalDate.parse("31/02/2026", DateTimeFormatter.ofPattern("dd/MM/uuuu")));
+
+        LocalDate newYearsEve = LocalDate.of(2024, 12, 30);
+        System.out.println("uuuu " + newYearsEve.format(DateTimeFormatter.ofPattern("uuuu-MM-dd", Locale.UK))
+                + ", YYYY " + newYearsEve.format(DateTimeFormatter.ofPattern("YYYY-MM-dd", Locale.UK)));
+        try {
+            newYearsEve.format(DateTimeFormatter.ofPattern("uuuu-mm-dd"));
+        } catch (DateTimeException e) {
+            System.out.println("mm on a date: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+ISO      2026-12-23T18:05:09
+receipt  Wed 23 Dec 2026, 18:05
+US       12/23/2026 6:05 PM
+BASIC    20261223
+en_GB  Wednesday, 23 December 2026
+en_US  Wednesday, December 23, 2026
+de_DE  Mittwoch, 23. Dezember 2026
+18:05 +06:00 [Asia/Dhaka]
+parsed   2027-01-05
+rejected Text '31/02/2026' could not be parsed: Invalid date 'FEBRUARY 31'
+rejected Text '2026-12-23' could not be parsed at index 2
+smart mode turns 31/02 into 2026-02-28
+uuuu 2024-12-30, YYYY 2025-12-30
+mm on a date: Unsupported field: MinuteOfHour
+```
+
+</Run>
+
+The same date comes out three ways in three locales, which is why every formatter that prints names is given a `Locale`. Strict parsing rejected both the impossible date and the wrong layout, while smart mode quietly changed 31 February into the 28th. The `YYYY` line is the bug that has shipped in real apps: 30 December 2024 belongs to week 1 of 2025, so the week-based year prints 2025. And `mm` asks a date for its minutes, which it doesn't have.
+
+Code that asks for the time should be given a `Clock`. Here one `Shop` class is checked at three moments without waiting for any of them.
+
+<Run title="5. A Clock you control">
+
+```java
+import java.time.*;
+
+public class Main {
+    public static void main(String[] args) {
+        ZoneId dhaka = ZoneId.of("Asia/Dhaka");
+        Clock morning = Clock.fixed(Instant.parse("2026-12-23T03:30:00Z"), dhaka);
+        System.out.println("Instant.now      " + Instant.now(morning));
+        System.out.println("LocalDate.now    " + LocalDate.now(morning));
+        System.out.println("LocalTime.now    " + LocalTime.now(morning));
+        System.out.println("ZonedDateTime    " + ZonedDateTime.now(morning));
+        System.out.println("in London        " + ZonedDateTime.now(morning.withZone(ZoneId.of("Europe/London"))));
+
+        Shop cafe = new Shop("Bean Bar", LocalTime.of(8, 0), LocalTime.of(22, 0));
+        Clock[] clocks = {
+            morning,
+            Clock.offset(morning, Duration.ofHours(-2)),
+            Clock.offset(morning, Duration.ofHours(13))
+        };
+        for (Clock c : clocks) {
+            System.out.println(cafe.status(c));
+        }
+    }
+}
+
+record Shop(String name, LocalTime opens, LocalTime closes) {
+    String status(Clock clock) {
+        LocalDateTime now = LocalDateTime.now(clock);
+        LocalTime t = now.toLocalTime();
+        boolean open = !t.isBefore(opens) && t.isBefore(closes);
+        String verdict = open ? "open, closes in " + Duration.between(t, closes).toMinutes() + " min"
+                              : "closed";
+        return now.toLocalDate() + " " + t + " " + name + " is " + verdict;
+    }
+}
+```
+
+```text
+Instant.now      2026-12-23T03:30:00Z
+LocalDate.now    2026-12-23
+LocalTime.now    09:30
+ZonedDateTime    2026-12-23T09:30+06:00[Asia/Dhaka]
+in London        2026-12-23T03:30Z[Europe/London]
+2026-12-23 09:30 Bean Bar is open, closes in 750 min
+2026-12-23 07:30 Bean Bar is closed
+2026-12-23 22:30 Bean Bar is closed
+```
+
+</Run>
+
+`Shop` never calls `now()` without a clock, so a test can put it at 07:30, 09:30 or 22:30 in one run. In a real app you pass `Clock.system(zone)` once at start-up. `withZone` keeps the instant and changes how the `Local` methods read it, so the London line shows the same moment as 03:30.
+
+Last, the old classes, so you recognise them and can convert. The program sets the default zone itself so the output can't depend on your computer.
+
+<Run title="6. Date and Calendar, and converting">
+
+```java
+import java.text.SimpleDateFormat;
+import java.time.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Dhaka"));
+        Date paid = Date.from(Instant.parse("2026-12-23T03:30:00Z"));
+        System.out.println("Date in Dhaka:  " + paid);
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/London"));
+        System.out.println("same Date now:  " + paid + "  (only the default zone changed)");
+        System.out.println("millis " + paid.getTime() + ", instant " + paid.toInstant());
+
+        Date shared = paid;
+        shared.setTime(0);                                   // mutable: paid changed too
+        System.out.println("after setTime(0) on another reference: " + paid.toInstant());
+
+        Calendar cal = new GregorianCalendar(2026, Calendar.DECEMBER, 23);
+        System.out.println("Calendar.DECEMBER = " + Calendar.DECEMBER
+                + ", MONTH field = " + cal.get(Calendar.MONTH));
+        cal.add(Calendar.DAY_OF_MONTH, 10);
+        ZonedDateTime converted = ((GregorianCalendar) cal).toZonedDateTime();
+        System.out.println("plus 10 days, as java.time: " + converted.toLocalDate());
+
+        SimpleDateFormat old = new SimpleDateFormat("EEE d MMM yyyy HH:mm zzz", Locale.UK);
+        old.setTimeZone(TimeZone.getTimeZone("Asia/Dhaka"));
+        System.out.println("SimpleDateFormat: " + old.format(Date.from(Instant.parse("2026-12-23T03:30:00Z"))));
+
+        @SuppressWarnings("deprecation")
+        Date legacy = new Date(126, 11, 23);                 // year 1900 + 126, month 11 = December
+        System.out.println("new Date(126, 11, 23) is " + legacy.toInstant().atZone(ZoneId.of("Europe/London")).toLocalDate());
+    }
+}
+```
+
+```text
+Date in Dhaka:  Wed Dec 23 09:30:00 GMT+06:00 2026
+same Date now:  Wed Dec 23 03:30:00 GMT 2026  (only the default zone changed)
+millis 1797996600000, instant 2026-12-23T03:30:00Z
+after setTime(0) on another reference: 1970-01-01T00:00:00Z
+Calendar.DECEMBER = 11, MONTH field = 11
+plus 10 days, as java.time: 2027-01-02
+SimpleDateFormat: Wed 23 Dec 2026 09:30 GMT+06:00
+new Date(126, 11, 23) is 2026-12-23
+```
+
+</Run>
+
+Every problem in the table shows up here: the same `Date` prints two different times because `toString()` uses whatever the default zone is; changing it through one reference changes it for everyone; December is month 11; and the deprecated constructor counts years from 1900. `toInstant()` and `toZonedDateTime()` get you out of the old world in one call.
+
+## <span class="sec-tag">The project</span>A countdown and timetable across time zones
+
+Mahin runs a Java study call every Saturday at 20:00 Dhaka time. Ana is in London, Tom in New York and Rafi in Sydney. The program works out the next five calls from a fixed "now", prints a timetable in everyone's own time, warns when someone's local time is different from the week before (because their clocks changed), and counts down to the next call and to the end of term.
+
+<Run title="7. Study-call timetable">
+
+```java
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.time.format.TextStyle;
+import java.time.temporal.ChronoUnit;
+import java.time.temporal.TemporalAdjusters;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Clock clock = Clock.fixed(Instant.parse("2026-10-08T06:15:30Z"), ZoneOffset.UTC);
+        StudyCall call = new StudyCall("Java study call", ZoneId.of("Asia/Dhaka"),
+                DayOfWeek.SATURDAY, LocalTime.of(20, 0), Duration.ofMinutes(90));
+        List<Member> members = List.of(
+                new Member("Mahin", ZoneId.of("Asia/Dhaka")),
+                new Member("Ana", ZoneId.of("Europe/London")),
+                new Member("Tom", ZoneId.of("America/New_York")),
+                new Member("Rafi", ZoneId.of("Australia/Sydney")));
+
+        List<Instant> sessions = call.next(clock, 5);
+        Timetable.print(call, members, sessions);
+
+        Instant now = clock.instant();
+        System.out.println();
+        System.out.println("Countdown " + Timetable.countdown(Duration.between(now, sessions.get(0))));
+        LocalDate today = LocalDate.now(clock.withZone(call.home()));
+        LocalDate termEnds = LocalDate.of(2026, 12, 18);
+        System.out.println("Term ends " + termEnds + ": " + Period.between(today, termEnds)
+                + ", " + ChronoUnit.DAYS.between(today, termEnds) + " days");
+    }
+}
+
+record Member(String name, ZoneId zone) {}
+
+record StudyCall(String title, ZoneId home, DayOfWeek day, LocalTime start, Duration length) {
+    List<Instant> next(Clock clock, int count) {
+        ZonedDateTime now = ZonedDateTime.now(clock.withZone(home));
+        ZonedDateTime first = now.with(TemporalAdjusters.nextOrSame(day)).with(start);
+        if (first.isBefore(now)) first = first.plusWeeks(1);
+        List<Instant> list = new ArrayList<>();
+        for (int i = 0; i < count; i++) list.add(first.plusWeeks(i).toInstant());
+        return list;
+    }
+}
+
+class Timetable {
+    static final DateTimeFormatter DAY = DateTimeFormatter.ofPattern("EEE d MMM", Locale.US);
+    static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("EEE HH:mm zzz", Locale.US);
+
+    static void print(StudyCall call, List<Member> members, List<Instant> sessions) {
+        String days = call.day().getDisplayName(TextStyle.FULL, Locale.US) + "s";
+        System.out.println(call.title() + ": " + days + " " + call.start() + " " + call.home()
+                + ", " + call.length().toMinutes() + " minutes");
+        List<String> head = new ArrayList<>(List.of(String.format("%-10s", "Session")));
+        for (Member m : members) head.add(String.format("%-19s", m.name()));
+        System.out.println(String.join(" | ", head).stripTrailing());
+        Map<String, LocalTime> lastWeek = new HashMap<>();
+        for (Instant s : sessions) {
+            List<String> row = new ArrayList<>(List.of(String.format("%-10s", s.atZone(call.home()).format(DAY))));
+            List<String> notes = new ArrayList<>();
+            for (Member m : members) {
+                ZonedDateTime local = s.atZone(m.zone());
+                row.add(String.format("%-19s", local.format(CLOCK)));
+                LocalTime before = lastWeek.put(m.name(), local.toLocalTime());
+                if (before != null && !before.equals(local.toLocalTime())) {
+                    notes.add(m.name() + " now " + local.toLocalTime() + ", was " + before);
+                }
+            }
+            System.out.println(String.join(" | ", row).stripTrailing());
+            for (String note : notes) System.out.println("             ^ " + note);
+        }
+    }
+
+    static String countdown(Duration d) {
+        return String.format("%d days %02d:%02d:%02d", d.toDaysPart(), d.toHoursPart(),
+                d.toMinutesPart(), d.toSecondsPart());
+    }
+}
+```
+
+```text
+Java study call: Saturdays 20:00 Asia/Dhaka, 90 minutes
+Session    | Mahin               | Ana                 | Tom                 | Rafi
+Sat 10 Oct | Sat 20:00 GMT+06:00 | Sat 15:00 BST       | Sat 10:00 EDT       | Sun 01:00 AEDT
+Sat 17 Oct | Sat 20:00 GMT+06:00 | Sat 15:00 BST       | Sat 10:00 EDT       | Sun 01:00 AEDT
+Sat 24 Oct | Sat 20:00 GMT+06:00 | Sat 15:00 BST       | Sat 10:00 EDT       | Sun 01:00 AEDT
+Sat 31 Oct | Sat 20:00 GMT+06:00 | Sat 14:00 GMT       | Sat 10:00 EDT       | Sun 01:00 AEDT
+             ^ Ana now 14:00, was 15:00
+Sat 7 Nov  | Sat 20:00 GMT+06:00 | Sat 14:00 GMT       | Sat 09:00 EST       | Sun 01:00 AEDT
+             ^ Tom now 09:00, was 10:00
+
+Countdown 2 days 07:44:30
+Term ends 2026-12-18: P2M10D, 71 days
+```
+
+</Run>
+
+The interesting parts:
+
+- **The schedule lives in the home zone.** `StudyCall.next` finds "this Saturday or the next" at 20:00 *in Dhaka*, then adds weeks with `plusWeeks`, a calendar amount. Because Dhaka never changes its clocks, every call is at 14:00 UTC; if the home zone were London, `plusWeeks` would keep 20:00 London time across the clock change, which is what a human organiser expects.
+- **Sessions are stored as `Instant`s.** A moment means the same thing everywhere. Each member's column converts it with `atZone` only when printing.
+- **The warnings fall out of the data.** The program remembers each member's local start time from the week before; when it differs, someone's clocks changed. London went back on 25 October, New York on 1 November, and in the rows between the two, London and New York were four hours apart instead of five.
+- **Rafi's column is a day ahead.** 14:00 UTC is 01:00 on Sunday in Sydney, and the `EEE` in the pattern makes that visible. Showing the day next to a time is cheap and saves a lot of confusion.
+- **Two kinds of countdown.** To the next call, a `Duration` split with `toDaysPart` and `toHoursPart`; to the end of term, a `Period` for people plus `ChronoUnit.DAYS` for a single number.
+
+<Callout kind="core">
+The zone rules come from the <code>tzdb.dat</code> file inside the JDK, generated from the IANA database. When a country changes its rules at short notice, the JDK's copy can be out of date: Oracle ships a <b>TZUpdater</b> tool, and each JDK update release carries a newer tzdata. This is one more reason to store instants: an instant stays correct even if the rules used to display it change later.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You need to store the moment a payment was made, to sort payments from all over the world. Which type fits best?", o:["LocalDateTime","LocalDate","Instant","LocalTime"], a:2, w:"An Instant is a single point on the UTC timeline, so payments from any zone compare correctly. A LocalDateTime has no zone, so 20:00 in Dhaka and 20:00 in London would look the same."},
+{q:"What does this print? LocalDate d = LocalDate.of(2026, 1, 31); d.plusDays(1); System.out.println(d);", o:["2026-02-01","2026-01-31","2026-01-32","It does not compile"], a:1, w:"LocalDate is immutable. plusDays returns a new date, and this code throws it away, so d is unchanged."},
+{q:"London's clocks go back on 25 October 2026. You add something to Saturday 24 October 12:00 in Europe/London and get Sunday 12:00. What did you add?", o:["Duration.ofHours(24)","Period.ofDays(1)","Duration.ofDays(1)","Either: they always give the same answer"], a:1, w:"A Period of one day keeps the same wall-clock time on the next date. That Sunday lasts 25 hours, so any Duration of 24 hours lands at 11:00."},
+{q:"A formatter with the pattern YYYY-MM-dd prints 2025-12-30 for the date 30 December 2024. Why?", o:["A bug in Java","YYYY is the week-based year; that day is in week 1 of 2025","MM is minutes","The locale was missing"], a:1, w:"YYYY is the year of the week the date belongs to. Use uuuu (or yyyy) for the calendar year."},
+{q:"Why does the lesson pass a Clock into Shop instead of calling LocalTime.now() inside it?", o:["Clock is faster","LocalTime.now() does not exist","So tests can fix the time and the zone, and get the same result every run","Because LocalTime cannot be compared"], a:2, w:"now() with no clock reads the real time in the computer's default zone, which changes every run and on every server. A fixed or offset Clock makes the code testable."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Days until a birthday
+
+Write `static long daysUntilBirthday(LocalDate birthday, LocalDate today)` that returns how many days until the next birthday (0 if it's today). Use `MonthDay` or `withYear`, and think about 29 February. Test it with a few dates around the turn of the year.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Birthday countdown">
+
+```java
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+
+public class Main {
+    public static void main(String[] args) {
+        LocalDate today = LocalDate.of(2026, 12, 23);
+        System.out.println("Mahin " + daysUntilBirthday(LocalDate.of(2008, 12, 23), today));
+        System.out.println("Ana   " + daysUntilBirthday(LocalDate.of(2007, 12, 25), today));
+        System.out.println("Tom   " + daysUntilBirthday(LocalDate.of(2009, 1, 2), today));
+        System.out.println("Rafi  " + daysUntilBirthday(LocalDate.of(2008, 2, 29), today));
+    }
+
+    static long daysUntilBirthday(LocalDate birthday, LocalDate today) {
+        MonthDay md = MonthDay.from(birthday);
+        LocalDate next = md.atYear(today.getYear());       // 29 Feb becomes 28 Feb in other years
+        if (next.isBefore(today)) next = md.atYear(today.getYear() + 1);
+        return ChronoUnit.DAYS.between(today, next);
+    }
+}
+```
+
+```text
+Mahin 0
+Ana   2
+Tom   10
+Rafi  67
+```
+
+</Run>
+
+`MonthDay.atYear` turns 29 February into 28 February in a year that isn't a leap year, so Rafi still gets a birthday in 2027.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A flight's arrival time
+
+A flight leaves Dhaka at 23:50 local time on 24 October 2026 and takes 11 hours 25 minutes to reach London. Print the departure and arrival in each city's own time, and the difference between the two clocks at arrival. (Watch out: London changes its clocks that night.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Dhaka to London">
+
+```java
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+
+public class Main {
+    public static void main(String[] args) {
+        DateTimeFormatter f = DateTimeFormatter.ofPattern("EEE d MMM HH:mm zzz", Locale.UK);
+        ZonedDateTime departs = ZonedDateTime.of(2026, 10, 24, 23, 50, 0, 0, ZoneId.of("Asia/Dhaka"));
+        Duration flight = Duration.ofHours(11).plusMinutes(25);
+        ZonedDateTime arrives = departs.plus(flight).withZoneSameInstant(ZoneId.of("Europe/London"));
+        System.out.println("departs " + departs.format(f));
+        System.out.println("arrives " + arrives.format(f));
+        int gap = departs.getOffset().getTotalSeconds() - arrives.getOffset().getTotalSeconds();
+        System.out.println("Dhaka is " + gap / 3600 + " hours ahead of London on arrival");
+    }
+}
+```
+
+```text
+departs Sat 24 Oct 23:50 GMT+06:00
+arrives Sun 25 Oct 05:15 GMT
+Dhaka is 6 hours ahead of London on arrival
+```
+
+</Run>
+
+A flight time is an exact amount, so it's a `Duration`. Adding it to the Dhaka time and only then switching zone gets the clock change right without any special code.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Parse a booking safely
+
+Write `static Optional<LocalDateTime> parseBooking(String text)` that accepts `"23/12/2026 18:30"` and returns an empty `Optional` for anything else, including impossible dates like 31/04. Try it on five strings.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Strict booking parser">
+
+```java
+import java.time.*;
+import java.time.format.*;
+import java.util.Optional;
+
+public class Main {
+    static final DateTimeFormatter BOOKING =
+            DateTimeFormatter.ofPattern("dd/MM/uuuu HH:mm").withResolverStyle(ResolverStyle.STRICT);
+
+    public static void main(String[] args) {
+        String[] typed = {"23/12/2026 18:30", "31/04/2026 10:00", "23/12/2026 6:30", "29/02/2028 09:15", "tomorrow"};
+        for (String t : typed) {
+            System.out.printf("%-18s -> %s%n", t, parseBooking(t).map(Object::toString).orElse("not valid"));
+        }
+    }
+
+    static Optional<LocalDateTime> parseBooking(String text) {
+        try {
+            return Optional.of(LocalDateTime.parse(text.strip(), BOOKING));
+        } catch (DateTimeParseException e) {
+            return Optional.empty();
+        }
+    }
+}
+```
+
+```text
+23/12/2026 18:30   -> 2026-12-23T18:30
+31/04/2026 10:00   -> not valid
+23/12/2026 6:30    -> not valid
+29/02/2028 09:15   -> 2028-02-29T09:15
+tomorrow           -> not valid
+```
+
+</Run>
+
+`HH` demands two digits, so `6:30` is rejected; use `H` if you want to accept it. 29 February 2028 is accepted because 2028 is a leap year.
+
+</details>
+</div>

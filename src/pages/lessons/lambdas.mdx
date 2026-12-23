@@ -1,0 +1,902 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Lambdas and functional interfaces"
+track: l
+module: l5
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A lambda is a small piece of behaviour you can store in a variable, pass to a method or return from one. You'll learn what a functional interface is, write lambdas in every shape, meet the ready-made interfaces in java.util.function, shorten lambdas to method references, find out why captured variables must be effectively final, and glue small functions into bigger ones with andThen and compose. The project is a tiny rules engine for a café till, built entirely from lambdas."
+next:
+  href: lessons/dates-and-times/
+  label: "Next: Dates and times"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Behaviour you can hold in a variable
+
+<Fig name="l5-lambdas" wide caption="A <b>functional interface</b> has exactly one abstract method: one empty slot. A <b>lambda</b> fills that slot, and the variable's type tells javac what the parameters and result are. The six shapes in <code>java.util.function</code> cover most needs, and their default methods such as <code>andThen</code> and <code>compose</code> join small functions into bigger ones." />
+
+Three ideas carry this lesson:
+
+1. **A lambda is an object that implements a one-method interface.** `o -> o.total() > 1000` is shorthand for an anonymous class with a single method. You can store it, pass it to a method, put it in a list and call it later, as many times as you like.
+2. **The target type gives a lambda its meaning.** The same text can be a `Predicate<Order>` in one place and a `Function<Order, Boolean>` in another. javac reads the type the lambda is being assigned or passed to, and checks the parameters and body against that interface's one method.
+3. **Small functions compose into big ones.** Because behaviour is now a value, you can build it from parts: `isStudent.and(isMorning)`, `trim.andThen(toLowerCase)`. Most of the standard library, from `Comparator` to the streams of the next lesson, is designed around this.
+
+## <span class="sec-tag">The theory</span>Functional interfaces, lambdas and method references
+
+### From anonymous class to lambda
+
+In Objects 11 you sorted with an anonymous class. Here it is again, sorting drinks by name length:
+
+```java
+drinks.sort(new Comparator<String>() {
+    @Override
+    public int compare(String a, String b) {
+        return Integer.compare(a.length(), b.length());
+    }
+});
+```
+
+Six lines, and only one of them says anything: compare the lengths. Everything else is ceremony that javac could work out by itself. It knows `sort` wants a `Comparator<String>`, it knows a `Comparator` has one method that needs implementing, and it knows that method takes two strings and returns an `int`. Java 8 (2014) added **lambda expressions** so you can write only the part that matters:
+
+```java
+drinks.sort((a, b) -> Integer.compare(a.length(), b.length()));
+```
+
+Read the arrow as "given `a` and `b`, answer this". Left of the arrow are the parameters; right of it is the body. The types of `a` and `b` come from the target, `Comparator<String>`, so you don't write them.
+
+### Functional interfaces
+
+A lambda can only be used where Java expects a **functional interface**: an interface with exactly one abstract method. That method is the slot the lambda fills. The interface may have any number of `default` and `static` methods, because those already have bodies. Methods that match public methods of `Object`, such as `equals`, don't count either, because every object already has them. That's why `Comparator`, which declares both `compare` and `equals`, is still functional.
+
+```java
+@FunctionalInterface
+interface PriceRule {
+    int apply(int pence);                       // the one abstract method
+
+    default PriceRule then(PriceRule next) {    // defaults don't count
+        return p -> next.apply(apply(p));
+    }
+}
+
+PriceRule half = p -> p / 2;
+System.out.println(half.apply(450));            // 225
+```
+
+`@FunctionalInterface` is optional, like `@Override`. It asks javac to check that the interface really has one abstract method, and to refuse to compile if someone later adds a second one. Put it on every interface you design for lambdas.
+
+Interfaces you already know are functional: `Runnable` (`run`), `Comparator<T>` (`compare`), `Comparable<T>` (`compareTo`), `Iterable<T>` (`iterator`) and `AutoCloseable` (`close`). Not every functional interface is *meant* for lambdas, but a lambda will fit any of them.
+
+### Lambda syntax
+
+| You write | Means |
+|---|---|
+| `() -> 42` | no parameters; the empty brackets are required |
+| `x -> x * 2` | one parameter; brackets optional |
+| `(x, y) -> x + y` | two or more parameters need brackets |
+| `(int x, int y) -> x + y` | explicit types: all of them or none |
+| `(var x, var y) -> x + y` | `var`, useful when you want an annotation on a parameter |
+| `(s, _) -> s.strip()` | `_` names a parameter you don't use (Java 22 and later) |
+| `(a, b) -> { int t = a + b; return t * 2; }` | a block body: statements in braces, and `return` for the result |
+| `s -> System.out.println(s)` | an expression body whose value is ignored, for a `void` method |
+
+An **expression body** is one expression and its value is the result: no `return`, no semicolon. A **block body** is an ordinary method body in braces. If the interface's method returns something, every path through the block must `return` a value.
+
+A lambda has no type of its own. `x -> x * 2` means nothing until it lands somewhere with a type, so `var f = x -> x * 2;` doesn't compile: javac has no target to read. The place a lambda lands is its **target type**, and it can be a variable, a method parameter, a return value or a cast.
+
+### The ready-made interfaces in java.util.function
+
+You could declare a new interface every time you want to pass behaviour around, but the JDK already ships 43 of them in `java.util.function`. Learn the six main shapes and the rest follow a pattern.
+
+| Interface | Abstract method | Shape | Typical use |
+|---|---|---|---|
+| `Function<T, R>` | `R apply(T t)` | T to R | turn an order into its total |
+| `BiFunction<T, U, R>` | `R apply(T t, U u)` | (T, U) to R | combine a price and a quantity |
+| `Predicate<T>` | `boolean test(T t)` | T to boolean | is this order big? |
+| `Supplier<T>` | `T get()` | nothing to T | make a fresh, empty list on demand |
+| `Consumer<T>` | `void accept(T t)` | T to nothing | print, log, save |
+| `UnaryOperator<T>` | `T apply(T t)` | T to T | add milk to a drink |
+| `BinaryOperator<T>` | `T apply(T a, T b)` | (T, T) to T | the bigger of two scores |
+
+`UnaryOperator<T>` *is* a `Function<T, T>` (it extends it) and `BinaryOperator<T>` is a `BiFunction<T, T, T>`. There are also `BiPredicate` and `BiConsumer` for two arguments. From `java.lang` and `java.util.concurrent` you'll meet `Runnable` (nothing in, nothing out) and `Callable<V>` (nothing in, a value out, may throw).
+
+**Primitive versions.** `Function<Integer, Integer>` boxes every `int` into an `Integer` object and unboxes it again. For hot code that's wasteful, so there are versions for `int`, `long` and `double`, and their names follow a pattern:
+
+| Name pattern | Example | Method |
+|---|---|---|
+| `IntXxx`: takes an `int` | `IntPredicate`, `IntUnaryOperator`, `IntFunction<R>` | `test(int)`, `applyAsInt(int)`, `apply(int)` |
+| `ToIntXxx`: gives an `int` | `ToIntFunction<T>`, `ToIntBiFunction<T, U>` | `applyAsInt(T)` |
+| `IntToXxx`: `int` to another primitive | `IntToLongFunction`, `IntToDoubleFunction` | `applyAsLong(int)` |
+| `ObjIntConsumer<T>` | an object and an `int` | `accept(T, int)` |
+
+You've already used one without knowing: `Comparator.comparingInt(Song::seconds)` takes a `ToIntFunction<Song>`.
+
+### Method references
+
+When a lambda does nothing but call one existing method, you can name the method instead. `s -> s.length()` becomes `String::length`. There are four kinds:
+
+| Kind | Method reference | The same lambda |
+|---|---|---|
+| a static method | `Integer::parseInt` | `s -> Integer.parseInt(s)` |
+| an instance method of a particular object | `System.out::println`, `greeting::concat` | `x -> System.out.println(x)` |
+| an instance method of whatever object comes in first | `String::toUpperCase`, `String::startsWith` | `s -> s.toUpperCase()`, `(s, p) -> s.startsWith(p)` |
+| a constructor | `Cup::new`, `ArrayList::new`, `String[]::new` | `(d, ml) -> new Cup(d, ml)`, `n -> new String[n]` |
+
+The second and third kinds look alike and mean different things. `greeting::concat` is **bound**: the object, `greeting`, is fixed when the reference is made, and the argument goes to the method. `String::toUpperCase` is **unbound**: no object yet, so the first argument *becomes* the object. That's how `String::startsWith` can fit a `BiFunction<String, String, Boolean>`: the first string is the one asked, the second is the prefix.
+
+Use a method reference when it's clearer, which it usually is when the method already has a good name. Keep the lambda when you need to do anything more than one call, or when the reference would be hard to read.
+
+### Capturing variables: effectively final
+
+A lambda can use variables from the method around it. That's called **capturing** them:
+
+```java
+String shop = "Bean Bar";
+Supplier<String> sign = () -> "Welcome to " + shop;    // captures shop
+```
+
+There's one rule: a captured local variable must be **final or effectively final**. *Effectively final* means it's never assigned again after it gets its first value, even though you didn't write `final`. This doesn't compile:
+
+```java
+int served = 0;
+orders.forEach(o -> served++);    // error: local variables referenced from a lambda
+                                  // expression must be final or effectively final
+```
+
+Why so strict? A lambda can outlive the method that made it: you can return it, store it in a field or hand it to another thread. Local variables live in the method's stack frame, which disappears when the method returns. So Java gives the lambda a **copy** of each captured value, taken when the lambda is created. If the variable could change afterwards, the copy and the original would quietly disagree, and with threads you'd also have a data race. Requiring the variable never to change makes the copy indistinguishable from the original.
+
+What the rule does *not* forbid:
+
+- **Fields.** A lambda in an instance method captures `this`, and through it can read and change fields freely. (This is fine on one thread; Section 4 is about what goes wrong on several.)
+- **Changing an object a final variable points to.** `List<String> log = new ArrayList<>(); orders.forEach(o -> log.add(o.name()));` is legal: `log` always points at the same list, and it's the list that changes.
+- **A fresh variable per loop pass.** Inside `for (int i = ...)`, `i` changes, so copy it first: `int table = i;` is a new effectively final variable each time round.
+
+You'll see people dodge the rule with a one-element array, `int[] served = {0};`, or an `AtomicInteger`. It works, but it usually means you're fighting the design. Count with a loop, or (next lesson) with a stream's `count()`.
+
+<Callout kind="warn">
+Inside a lambda, <code>this</code> means the object whose method created the lambda, exactly as it does in the code around it. Inside an anonymous class, <code>this</code> means the anonymous object itself. If you convert an anonymous class that uses <code>this</code> or <code>toString()</code> into a lambda, its behaviour changes. Program 5 shows both side by side.
+</Callout>
+
+### Composing functions
+
+The interfaces come with `default` methods that build new functions out of old ones. Nothing runs when you compose: you get back a new lambda that will call the parts later.
+
+| Method | Gives you |
+|---|---|
+| `f.andThen(g)` | a function that runs `f`, then feeds its result to `g` |
+| `f.compose(g)` | a function that runs `g` first, then `f`: the reverse |
+| `Function.identity()` | a function that returns its argument unchanged |
+| `p.and(q)`, `p.or(q)` | a predicate true when both, or either, are true (short-circuiting, like `&&` and `\|\|`) |
+| `p.negate()`, `Predicate.not(p)` | the opposite; `not` reads well inside a method call |
+| `Predicate.isEqual(x)` | a predicate that tests `Objects.equals(x, it)` |
+| `c.andThen(d)` | a consumer that does `c`, then `d`, with the same argument |
+| `BinaryOperator.minBy(cmp)`, `maxBy(cmp)` | picks the smaller or bigger of two by a comparator |
+
+`andThen` reads in the order things happen, so most people prefer it. One small trap: `UnaryOperator.andThen` returns a plain `Function<T, V>`, not a `UnaryOperator`, because the second step might change the type. Store the result in a `Function`.
+
+### Lambdas and checked exceptions
+
+None of the `java.util.function` methods declares `throws`, so a lambda body can't throw a checked exception such as `IOException`:
+
+```java
+Function<Path, String> read = Files::readString;   // error: unreported exception IOException
+```
+
+You have two ways out. Catch it inside the lambda and rethrow it unchecked, usually as `UncheckedIOException`, or declare your own functional interface whose method says `throws IOException`. Lesson 8 does the first when it reads files.
+
+<Callout kind="core">
+An anonymous class compiles to its own file, <code>Main$1.class</code>. A lambda doesn't. javac moves its body into a private method of the enclosing class, named something like <code>lambda$main$0</code>, and leaves an <code>invokedynamic</code> instruction where the lambda was. The first time that instruction runs, the JVM's <code>LambdaMetafactory</code> generates a small hidden class that implements the interface by calling that method. A lambda that captures nothing is created once and the same object is reused each time, so lambdas are cheap.
+</Callout>
+
+## <span class="sec-tag">The code</span>Lambdas at work
+
+The same idea four ways: an anonymous class, a block lambda, an expression lambda, and a method reference with a `Comparator` factory. Each one is an object that implements `Comparator<String>`.
+
+<Run title="1. From anonymous class to method reference">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> drinks = new ArrayList<>(List.of("mocha", "tea", "flat white", "latte", "chai"));
+
+        drinks.sort(new Comparator<String>() {
+            @Override
+            public int compare(String a, String b) {
+                return Integer.compare(a.length(), b.length());
+            }
+        });
+        System.out.println("anonymous class: " + drinks);
+
+        drinks.sort((String a, String b) -> {
+            return Integer.compare(b.length(), a.length());
+        });
+        System.out.println("block lambda:    " + drinks);
+
+        drinks.sort((a, b) -> a.compareTo(b));
+        System.out.println("short lambda:    " + drinks);
+
+        drinks.sort(Comparator.comparing(String::length).thenComparing(Comparator.reverseOrder()));
+        System.out.println("method ref:      " + drinks);
+
+        Comparator<String> byLength = (a, b) -> Integer.compare(a.length(), b.length());
+        System.out.println("is it a Comparator? " + (byLength instanceof Comparator));
+        System.out.println("compare(tea, mocha) = " + byLength.compare("tea", "mocha"));
+    }
+}
+```
+
+```text
+anonymous class: [tea, chai, mocha, latte, flat white]
+block lambda:    [flat white, mocha, latte, chai, tea]
+short lambda:    [chai, flat white, latte, mocha, tea]
+method ref:      [tea, chai, mocha, latte, flat white]
+is it a Comparator? true
+compare(tea, mocha) = -1
+```
+
+</Run>
+
+`sort` is stable, so in the first result "mocha" and "latte" stay in the order they started in. The last two lines are the important ones: `byLength` is an ordinary object you can test with `instanceof` and call a method on.
+
+Each of the main interfaces once, plus two primitive versions and an interface of our own. Notice that every interface has a different method name (`apply`, `test`, `get`, `accept`), which is how you call the lambda inside it.
+
+<Run title="2. The main shapes">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Function<String, Integer> letters = s -> s.length();
+        Predicate<Integer> isEven = n -> n % 2 == 0;
+        Supplier<List<String>> freshList = () -> new ArrayList<>();
+        Consumer<String> shout = s -> System.out.println(s.toUpperCase() + "!");
+        UnaryOperator<String> addMilk = s -> s + " with milk";
+        BinaryOperator<Integer> bigger = (a, b) -> a >= b ? a : b;
+        BiFunction<String, Integer, String> repeat = (s, n) -> s.repeat(n);
+
+        System.out.println("letters in espresso: " + letters.apply("espresso"));
+        System.out.println("is 8 even? " + isEven.test(8));
+        List<String> first = freshList.get();
+        List<String> second = freshList.get();
+        first.add("tea");
+        System.out.println("two fresh lists: " + first + " " + second);
+        shout.accept("order up");
+        System.out.println(addMilk.apply(addMilk.apply("tea")));
+        System.out.println("bigger of 7 and 12: " + bigger.apply(7, 12));
+        System.out.println(repeat.apply("ha", 3));
+
+        IntPredicate odd = n -> n % 2 != 0;          // takes an int, no boxing
+        ToIntFunction<String> len = String::length;  // gives an int
+        System.out.println("odd(7) " + odd.test(7) + ", len(chai) " + len.applyAsInt("chai"));
+
+        PriceRule half = pence -> pence / 2;
+        PriceRule halfThenOff20 = half.then(pence -> pence - 20);
+        System.out.println("450p: half " + half.apply(450) + "p, half then 20p off "
+                + halfThenOff20.apply(450) + "p");
+    }
+}
+
+@FunctionalInterface
+interface PriceRule {
+    int apply(int pence);
+
+    default PriceRule then(PriceRule next) {
+        return pence -> next.apply(apply(pence));
+    }
+}
+```
+
+```text
+letters in espresso: 8
+is 8 even? true
+two fresh lists: [tea] []
+ORDER UP!
+tea with milk with milk
+bigger of 7 and 12: 12
+hahaha
+odd(7) true, len(chai) 4
+450p: half 225p, half then 20p off 205p
+```
+
+</Run>
+
+The `Supplier` runs its body every time you call `get()`, so the two lists are separate objects: adding to one doesn't touch the other. That's the whole point of a supplier, a recipe you can follow again and again. `PriceRule.then` is a default method that returns a new lambda, the same trick the JDK uses for `andThen`.
+
+The four kinds of method reference. Each line in the comments shows the lambda it replaces.
+
+<Run title="3. Method references">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Function<String, Integer> parse = Integer::parseInt;         // s -> Integer.parseInt(s)
+
+        String greeting = "Hello, ";
+        Function<String, String> greet = greeting::concat;           // s -> greeting.concat(s)
+
+        Function<String, String> upper = String::toUpperCase;        // s -> s.toUpperCase()
+        BiPredicate<String, String> starts = String::startsWith;     // (s, p) -> s.startsWith(p)
+
+        BiFunction<String, Integer, Cup> makeCup = Cup::new;         // (d, ml) -> new Cup(d, ml)
+        Supplier<List<Cup>> newList = ArrayList::new;                // () -> new ArrayList<>()
+        IntFunction<String[]> newArray = String[]::new;              // n -> new String[n]
+
+        System.out.println(parse.apply("42") + 1);
+        System.out.println(greet.apply("Nadia"));
+        System.out.println(upper.apply("decaf"));
+        System.out.println(starts.test("cappuccino", "cap") + " " + starts.test("tea", "cap"));
+
+        List<Cup> cups = newList.get();
+        cups.add(makeCup.apply("latte", 350));
+        cups.add(makeCup.apply("espresso", 60));
+        cups.add(makeCup.apply("tea", 300));
+        cups.sort(Comparator.comparingInt(Cup::ml));
+        cups.forEach(System.out::println);
+        System.out.println(newArray.apply(3).length + " empty slots");
+
+        greeting = "Goodbye, ";                         // allowed: greet already holds the object
+        System.out.println(greet.apply("Tom"));
+    }
+}
+
+record Cup(String drink, int ml) {}
+```
+
+```text
+43
+Hello, Nadia
+DECAF
+true false
+Cup[drink=espresso, ml=60]
+Cup[drink=tea, ml=300]
+Cup[drink=latte, ml=350]
+3 empty slots
+Hello, Tom
+```
+
+</Run>
+
+Near the end the program reassigns `greeting`, and it still compiles, and `greet` still says "Hello". A bound method reference evaluates its object once, when the reference is made, and keeps that object, so the effectively-final rule doesn't apply to it. Write the lambda `s -> greeting.concat(s)` instead and javac refuses, because a lambda captures the *variable*. That difference rarely matters, but it's a good way to remember that `greeting::concat` holds the object, not the name.
+
+Now the capture rule failing. Run it to read javac's exact message.
+
+<Run title="4. Capturing a changing variable" check="error">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> orders = List.of("latte", "tea", "mocha");
+        int served = 0;
+        orders.forEach(o -> served++);
+        System.out.println(served + " served");
+    }
+}
+```
+
+```text
+Main.java:7: error: local variables referenced from a lambda expression must be final or effectively final
+        orders.forEach(o -> served++);
+                            ^
+1 error
+```
+
+</Run>
+
+What capturing *can* do. A method that returns a lambda gives each one its own captured value; a loop needs a fresh variable per pass; a lambda in an instance method reaches fields through `this`; and a final reference to a list lets the lambda change the list.
+
+<Run title="5. What a lambda can capture">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        String shop = "Bean Bar";                        // never reassigned: effectively final
+        Supplier<String> sign = () -> "Welcome to " + shop;
+        System.out.println(sign.get());
+
+        IntUnaryOperator addVat = withRate(20);
+        IntUnaryOperator addTip = withRate(10);
+        System.out.println("500p + 20% = " + addVat.applyAsInt(500) + "p");
+        System.out.println("500p + 10% = " + addTip.applyAsInt(500) + "p");
+
+        List<Runnable> jobs = new ArrayList<>();
+        for (int i = 1; i <= 3; i++) {
+            int table = i;                               // a new variable on every pass
+            jobs.add(() -> System.out.println("serve table " + table));
+        }
+        jobs.forEach(Runnable::run);
+
+        List<String> log = new ArrayList<>();            // the reference never changes
+        Consumer<String> record = log::add;
+        record.accept("opened");
+        record.accept("first order");
+        System.out.println("log " + log);
+
+        Counter counter = new Counter();
+        Runnable tick = counter.ticker();
+        tick.run();
+        tick.run();
+        tick.run();
+        counter.whoIsThis();
+    }
+
+    static IntUnaryOperator withRate(int percent) {
+        return pence -> pence + pence * percent / 100;   // captures the parameter
+    }
+}
+
+class Counter {
+    private int count;
+
+    Runnable ticker() {
+        return () -> count++;                            // a field, reached through this
+    }
+
+    void whoIsThis() {
+        Runnable lambda = () -> System.out.println("in a lambda, this is " + this);
+        Runnable anonymous = new Runnable() {
+            @Override
+            public void run() {
+                System.out.println("in an anonymous class, this is a " + getClass().getName());
+            }
+        };
+        lambda.run();
+        anonymous.run();
+    }
+
+    @Override
+    public String toString() { return "Counter(" + count + ")"; }
+}
+```
+
+```text
+Welcome to Bean Bar
+500p + 20% = 600p
+500p + 10% = 550p
+serve table 1
+serve table 2
+serve table 3
+log [opened, first order]
+in a lambda, this is Counter(3)
+in an anonymous class, this is a Counter$1
+```
+
+</Run>
+
+`withRate` returns a different lambda each time, and each one remembers the `percent` it was made with, long after `withRate` has returned. A function bundled with the values it captured is called a **closure**. The counter's lambda changes `count` legally because `count` is a field; `this` inside the lambda is the `Counter`, while inside the anonymous class it's the hidden `Counter$1` object.
+
+Composing. Every line builds a new function out of existing ones, and only the final `apply`, `test` or `accept` runs anything.
+
+<Run title="6. andThen, compose and friends">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Function<Integer, Integer> addShot = ml -> ml + 30;
+        Function<Integer, Integer> doubleIt = ml -> ml * 2;
+        System.out.println("addShot.andThen(doubleIt): " + addShot.andThen(doubleIt).apply(100));
+        System.out.println("addShot.compose(doubleIt): " + addShot.compose(doubleIt).apply(100));
+
+        Predicate<String> hasMilk = d -> d.contains("latte") || d.contains("flat");
+        Predicate<String> isIced = d -> d.startsWith("iced");
+        List<String> menu = List.of("latte", "iced latte", "espresso", "iced tea", "flat white");
+        show("milk and iced", menu, hasMilk.and(isIced));
+        show("milk or iced ", menu, hasMilk.or(isIced));
+        show("no milk      ", menu, hasMilk.negate());
+        show("not iced     ", menu, Predicate.not(isIced));
+        show("is iced tea  ", menu, Predicate.isEqual("iced tea"));
+
+        List<UnaryOperator<String>> steps = List.of(
+                String::strip,
+                String::toLowerCase,
+                s -> s.replaceAll(" +", " "));
+        Function<String, String> clean = Function.identity();
+        for (UnaryOperator<String> step : steps) {
+            clean = clean.andThen(step);                 // a Function, not a UnaryOperator
+        }
+        System.out.println("[" + clean.apply("   ICED    Flat   White ") + "]");
+
+        Consumer<String> bell = s -> System.out.print("ding ");
+        Consumer<String> call = s -> System.out.println(s + ", your order is ready");
+        bell.andThen(bell).andThen(call).accept("Rafi");
+
+        BinaryOperator<String> shorter = BinaryOperator.minBy(Comparator.comparingInt(String::length));
+        System.out.println("shorter of americano and mocha: " + shorter.apply("americano", "mocha"));
+    }
+
+    static void show(String label, List<String> items, Predicate<String> test) {
+        List<String> kept = new ArrayList<>();
+        for (String item : items) {
+            if (test.test(item)) kept.add(item);
+        }
+        System.out.println(label + " " + kept);
+    }
+}
+```
+
+```text
+addShot.andThen(doubleIt): 260
+addShot.compose(doubleIt): 230
+milk and iced [iced latte]
+milk or iced  [latte, iced latte, iced tea, flat white]
+no milk       [espresso, iced tea]
+not iced      [latte, espresso, flat white]
+is iced tea   [iced tea]
+[iced flat white]
+ding ding Rafi, your order is ready
+shorter of americano and mocha: mocha
+```
+
+</Run>
+
+`andThen` gave (100 + 30) × 2 = 260 and `compose` gave 100 × 2 + 30 = 230: same parts, opposite order. The cleaning pipeline starts from `Function.identity()` and grows one step at a time, so adding a step means adding one line to the list. `show` is a method that takes behaviour as a parameter, the pattern the whole standard library is built on.
+
+## <span class="sec-tag">The project</span>A tiny rules engine
+
+A café till has rules: students get 10% off before 11, big orders get a free cookie, cake with a latte saves 50p, and no order may be discounted by more than half. Rules like these change every month, so they shouldn't be buried in `if` statements. Here each rule is data: a name, a `Predicate` that says when it applies and a `UnaryOperator` that says what it does. The engine runs them in order and reports which ones fired.
+
+<Run title="7. Rules engine">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Predicate<Order> student = o -> o.customer().student();
+        Predicate<Order> morning = o -> o.hour() < 11;
+        Predicate<Order> big = o -> o.subtotal() >= 1500;
+        Predicate<Order> named = o -> !o.customer().name().isBlank();
+
+        RuleEngine<Order> till = new RuleEngine<Order>()
+                .rule("student morning 10% off", student.and(morning), percentOff(10))
+                .rule("cake and latte deal", o -> o.has("cake") && o.has("latte"), o -> o.discount(50))
+                .rule("free cookie on big orders", big, o -> o.add(new Item("cookie", 0)))
+                .rule("loyalty stamp", named, o -> o.note("stamp"))
+                .rule("never more than half off", o -> o.discountPence() * 2 > o.subtotal(),
+                        o -> o.discount(o.subtotal() / 2 - o.discountPence()));
+
+        List<Order> orders = List.of(
+                Order.of(new Customer("Ana", true), 9, new Item("latte", 320), new Item("cake", 280)),
+                Order.of(new Customer("Tom", false), 14, new Item("flat white", 340),
+                        new Item("sandwich", 650), new Item("soup", 590)),
+                Order.of(new Customer("", false), 10, new Item("tea", 60)),
+                Order.of(new Customer("Rafi", true), 8, new Item("latte", 40), new Item("cake", 40)));
+
+        for (Order order : orders) {
+            List<String> fired = new ArrayList<>();
+            Order done = till.run(order, fired::add);
+            System.out.println(done.receipt());
+            System.out.println("  rules fired: " + (fired.isEmpty() ? "none" : String.join(", ", fired)));
+        }
+
+        Function<Order, Order> wholeTill = till.asFunction();
+        boolean same = true;
+        for (Order order : orders) {
+            same = same && wholeTill.apply(order).equals(till.run(order, name -> { }));
+        }
+        System.out.println("asFunction gives the same orders: " + same);
+    }
+
+    static UnaryOperator<Order> percentOff(int percent) {
+        return o -> o.discount(o.subtotal() * percent / 100);
+    }
+}
+
+record Customer(String name, boolean student) {}
+
+record Item(String name, int pence) {}
+
+record Order(Customer customer, int hour, List<Item> items, int discountPence, List<String> notes) {
+    static Order of(Customer customer, int hour, Item... items) {
+        return new Order(customer, hour, List.of(items), 0, List.of());
+    }
+
+    int subtotal() {
+        int total = 0;
+        for (Item item : items) total += item.pence();
+        return total;
+    }
+
+    boolean has(String name) {
+        for (Item item : items) {
+            if (item.name().equals(name)) return true;
+        }
+        return false;
+    }
+
+    Order discount(int pence) {
+        return new Order(customer, hour, items, discountPence + pence, notes);
+    }
+
+    Order add(Item item) {
+        List<Item> more = new ArrayList<>(items);
+        more.add(item);
+        return new Order(customer, hour, List.copyOf(more), discountPence, notes);
+    }
+
+    Order note(String text) {
+        List<String> more = new ArrayList<>(notes);
+        more.add(text);
+        return new Order(customer, hour, items, discountPence, List.copyOf(more));
+    }
+
+    String receipt() {
+        StringBuilder sb = new StringBuilder();
+        String who = customer.name().isBlank() ? "walk-in" : customer.name();
+        sb.append(who).append(customer.student() ? " (student)" : "").append(" at ").append(hour).append(":00\n");
+        for (Item item : items) sb.append(String.format("  %-10s %s%n", item.name(), money(item.pence())));
+        sb.append(String.format("  total %s, saved %s %s", money(subtotal() - discountPence),
+                money(discountPence), notes));
+        return sb.toString();
+    }
+
+    static String money(int pence) { return String.format("%d.%02d", pence / 100, pence % 100); }
+}
+
+class RuleEngine<T> {
+    private record Rule<T>(String name, Predicate<? super T> when, UnaryOperator<T> then) {}
+
+    private final List<Rule<T>> rules = new ArrayList<>();
+
+    RuleEngine<T> rule(String name, Predicate<? super T> when, UnaryOperator<T> then) {
+        rules.add(new Rule<>(name, when, then));
+        return this;
+    }
+
+    T run(T fact, Consumer<String> onFire) {
+        T current = fact;
+        for (Rule<T> rule : rules) {
+            if (rule.when().test(current)) {
+                current = rule.then().apply(current);
+                onFire.accept(rule.name());
+            }
+        }
+        return current;
+    }
+
+    Function<T, T> asFunction() {
+        Function<T, T> all = Function.identity();
+        for (Rule<T> rule : rules) {
+            all = all.andThen(t -> rule.when().test(t) ? rule.then().apply(t) : t);
+        }
+        return all;
+    }
+}
+```
+
+```text
+Ana (student) at 9:00
+  latte      3.20
+  cake       2.80
+  total 4.90, saved 1.10 [stamp]
+  rules fired: student morning 10% off, cake and latte deal, loyalty stamp
+Tom at 14:00
+  flat white 3.40
+  sandwich   6.50
+  soup       5.90
+  cookie     0.00
+  total 15.80, saved 0.00 [stamp]
+  rules fired: free cookie on big orders, loyalty stamp
+walk-in at 10:00
+  tea        0.60
+  total 0.60, saved 0.00 []
+  rules fired: none
+Rafi (student) at 8:00
+  latte      0.40
+  cake       0.40
+  total 0.40, saved 0.40 [stamp]
+  rules fired: student morning 10% off, cake and latte deal, loyalty stamp, never more than half off
+asFunction gives the same orders: true
+```
+
+</Run>
+
+The interesting parts:
+
+- **Rules are values.** `RuleEngine` doesn't know anything about cafés. It holds a list of `Rule` records, each one two lambdas and a name, so the same engine could run rules about game scores or library fines. Adding a rule is one more `.rule(...)` line, and the order of the lines is the order they run in.
+- **Conditions are built from parts.** `student.and(morning)` composes two small predicates instead of writing one bigger lambda. Named predicates read almost like the café's own rule sheet, and each can be tested on its own.
+- **Each rule returns a new `Order`.** The record is immutable, so `discount`, `add` and `note` hand back changed copies. The engine threads the current order through the rules, which is exactly what a chain of `UnaryOperator`s does. Because nothing is changed in place, the original orders in the list are untouched, and running them twice gives the same answers.
+- **The caller decides what "fired" means.** `run` takes a `Consumer<String>`. Here it's `fired::add`, a bound method reference to a list, but it could print, count or log to a file without changing the engine.
+- **Order matters, and the last rule shows why.** Rafi's tiny order gets 8p off and then 50p off, 58p from an 80p order, more than half. The cap rule runs last and trims the discount back to half. Move it to the top and it would check before any discount existed and never fire.
+- **`asFunction` folds the rules into one function** with `andThen`, starting from `Function.identity()`. Each step captures `rule`, which is a fresh variable on every pass of the for-each loop, so it's effectively final.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Comparator declares two abstract methods, compare and equals. Is it a functional interface?", o:["No, it has two abstract methods","Yes, because equals matches a public method of Object, so it doesn't count","Only if you add @FunctionalInterface","Only in Java 25"], a:1, w:"Every object already has equals from Object, so it is not a slot a lambda needs to fill. Only compare counts, which makes Comparator functional."},
+{q:"f is x -> x + 1 and g is x -> x * 10, both Function<Integer, Integer>. What is f.compose(g).apply(2)?", o:["30","12","21","3"], a:2, w:"compose runs its argument first: g gives 2 * 10 = 20, then f gives 21. f.andThen(g) would give (2 + 1) * 10 = 30."},
+{q:"Which method reference means the same as s -> s.isBlank() for a Predicate<String>?", o:["String::isBlank","s::isBlank","String.isBlank()","this::isBlank"], a:0, w:"It's an unbound reference: there's no object yet, so the first argument, s, becomes the object isBlank is called on."},
+{q:"Why doesn't int served = 0; orders.forEach(o -> served++); compile?", o:["forEach can't take a lambda","int can't be used in a lambda","served is a local variable that changes, so it isn't effectively final","The lambda needs a block body"], a:2, w:"A lambda gets a copy of each captured local, so Java only allows capturing locals that never change. Count with a loop, a field, or a stream's count() instead."},
+{q:"You want a parameter that means: given nothing, make me a new Order each time it's asked. Which type fits?", o:["Consumer<Order>","Function<Order, Order>","Predicate<Order>","Supplier<Order>"], a:3, w:"A Supplier takes no arguments and returns a value from get(). A Consumer is the opposite: it takes a value and returns nothing."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Your own filter and map
+
+Write two generic methods: `static <T> List<T> keep(List<T> items, Predicate<? super T> test)`, which returns a new list of the items the test accepts, and `static <T, R> List<R> mapAll(List<T> items, Function<? super T, ? extends R> f)`, which returns a new list of `f` applied to each item. Use them with lambdas and method references on a list of words: keep words longer than three letters, then turn them into their lengths, then keep only the even lengths.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="keep and mapAll">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> words = List.of("tea", "latte", "mocha", "chai", "flat white", "cup");
+        List<String> longer = keep(words, w -> w.length() > 3);
+        List<Integer> lengths = mapAll(longer, String::length);
+        List<Integer> even = keep(lengths, n -> n % 2 == 0);
+        System.out.println(longer);
+        System.out.println(lengths);
+        System.out.println(even);
+        System.out.println(mapAll(words, String::toUpperCase));
+    }
+
+    static <T> List<T> keep(List<T> items, Predicate<? super T> test) {
+        List<T> out = new ArrayList<>();
+        for (T item : items) {
+            if (test.test(item)) out.add(item);
+        }
+        return out;
+    }
+
+    static <T, R> List<R> mapAll(List<T> items, Function<? super T, ? extends R> f) {
+        List<R> out = new ArrayList<>();
+        for (T item : items) out.add(f.apply(item));
+        return out;
+    }
+}
+```
+
+```text
+[latte, mocha, chai, flat white]
+[5, 5, 4, 10]
+[4, 10]
+[TEA, LATTE, MOCHA, CHAI, FLAT WHITE, CUP]
+```
+
+</Run>
+
+The wildcards are PECS from lesson 1: the predicate and function consume `T`s, and the function produces something that fits in an `R`. These two methods are, in miniature, the `filter` and `map` of the next lesson.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Discounts from a menu of functions
+
+Keep a `Map<String, IntUnaryOperator>` of named price changes: "half" halves, "minus50" takes off 50p (never below zero), "round" rounds down to the nearest 10p. Write `static IntUnaryOperator chain(Map<String, IntUnaryOperator> menu, String... names)` that joins the named changes in order with `andThen`, starting from `IntUnaryOperator.identity()`, and throws `IllegalArgumentException` for an unknown name. Try a few chains on 455p.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Chained discounts">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Map<String, IntUnaryOperator> menu = new LinkedHashMap<>();
+        menu.put("half", p -> p / 2);
+        menu.put("minus50", p -> Math.max(0, p - 50));
+        menu.put("round", p -> p / 10 * 10);
+
+        System.out.println(chain(menu, "half", "round").applyAsInt(455));
+        System.out.println(chain(menu, "round", "half").applyAsInt(455));
+        System.out.println(chain(menu, "minus50", "half", "minus50", "round").applyAsInt(455));
+        System.out.println(chain(menu).applyAsInt(455));
+        try {
+            chain(menu, "half", "free");
+        } catch (IllegalArgumentException e) {
+            System.out.println("caught: " + e.getMessage());
+        }
+    }
+
+    static IntUnaryOperator chain(Map<String, IntUnaryOperator> menu, String... names) {
+        IntUnaryOperator result = IntUnaryOperator.identity();
+        for (String name : names) {
+            IntUnaryOperator step = menu.get(name);
+            if (step == null) throw new IllegalArgumentException("no such discount: " + name);
+            result = result.andThen(step);
+        }
+        return result;
+    }
+}
+```
+
+```text
+220
+225
+150
+455
+caught: no such discount: free
+```
+
+</Run>
+
+Half then round gives 220, round then half gives 225: the order of composition changes the answer. With no names the chain is the identity, so the price comes back unchanged.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Remember the answers
+
+Write `static <T, R> Function<T, R> memo(Function<T, R> slow)` that returns a function giving the same answers as `slow`, but which calls `slow` only once per distinct argument and remembers the result in a `HashMap` (use `computeIfAbsent`). Test it with a "slow" function that counts how many times it really runs.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Memo">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    static int realCalls = 0;
+
+    public static void main(String[] args) {
+        Function<String, Integer> slowPrice = drink -> {
+            realCalls++;
+            return drink.length() * 55;                  // pretend this asks a server
+        };
+        Function<String, Integer> price = memo(slowPrice);
+
+        for (String d : List.of("latte", "tea", "latte", "latte", "tea", "mocha")) {
+            System.out.println(d + " " + price.apply(d) + "p");
+        }
+        System.out.println("6 lookups, " + realCalls + " real calls");
+    }
+
+    static <T, R> Function<T, R> memo(Function<T, R> slow) {
+        Map<T, R> cache = new HashMap<>();
+        return key -> cache.computeIfAbsent(key, slow);
+    }
+}
+```
+
+```text
+latte 275p
+tea 165p
+latte 275p
+latte 275p
+tea 165p
+mocha 275p
+6 lookups, 3 real calls
+```
+
+</Run>
+
+The returned lambda captures `cache`, which is effectively final: the variable never changes, only the map it points to. Each call to `memo` makes a new map, so two memoised functions never share a cache. `realCalls` is a static field, which is why the slow lambda may change it.
+
+</details>
+</div>
