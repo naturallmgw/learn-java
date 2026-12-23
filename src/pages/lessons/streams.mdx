@@ -1,0 +1,839 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Streams"
+track: l
+module: l6
+meta: about 70 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "A stream describes a calculation over a sequence of values: keep these, turn them into those, group them, add them up. You'll build streams from collections, arrays and ranges, chain filter, map, flatMap, sorted, distinct and limit, finish them with reduce and collect, group with Collectors, use the primitive streams, and see why streams are lazy and when parallel streams make things slower. The project answers ten questions about a dataset of games."
+next:
+  href: lessons/dates-and-times/
+  label: "Next: Dates and times"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A pipeline that only runs when pulled
+
+<Fig name="l6-pipeline" wide caption="A stream is a recipe of steps. Nothing happens until a <b>terminal operation</b> such as <code>toList()</code> asks for results. Then each element travels down the pipeline on its own, <code>sorted</code> waits until it has seen everything, and <code>limit</code> stops the flow as soon as it has enough." />
+
+Three ideas carry this lesson:
+
+1. **A stream is not a collection.** It holds no data of its own. It is a view over a source (a list, an array, a range of numbers, the lines of a file) plus a list of steps to apply. You can use a stream only once.
+2. **Intermediate operations are lazy, terminal operations run everything.** `filter`, `map` and `sorted` only add a step and return a new stream. `toList`, `count`, `forEach`, `reduce` and `collect` pull the elements through and produce a result.
+3. **Say what, not how.** A loop says "start at 0, check this, add to that list". A stream says "the titles of the games rated 8 or more, sorted". The result is usually shorter, and the steps read in the order you think them.
+
+## <span class="sec-tag">The theory</span>Sources, steps and results
+
+### Making a stream
+
+| Source | Gives |
+|---|---|
+| `list.stream()`, `set.stream()` | the elements of any `Collection` |
+| `Arrays.stream(array)` | the elements of an array (an `IntStream` for `int[]`) |
+| `Stream.of("a", "b", "c")` | the values you list |
+| `IntStream.range(0, 5)` / `rangeClosed(1, 5)` | 0 to 4 / 1 to 5 |
+| `Stream.iterate(1, n -> n * 2)` | 1, 2, 4, 8 ... forever, so add `limit` |
+| `Stream.generate(supplier)` | whatever the supplier returns, forever |
+| `"text".chars()`, `str.lines()` | the characters or lines of a string |
+| `map.entrySet().stream()` | the entries of a map |
+| `Files.lines(path)` | the lines of a file (lesson 8) |
+
+### Intermediate operations
+
+Each returns a new stream, so you chain them:
+
+```java
+List<String> picks = games.stream()
+        .filter(g -> g.rating() >= 8)      // keep some elements
+        .map(Game::title)                  // turn each into something else
+        .sorted()                          // natural order, or sorted(comparator)
+        .limit(2)                          // at most 2
+        .toList();                         // terminal: run it, collect into a list
+```
+
+| Operation | Does |
+|---|---|
+| `filter(predicate)` | keeps the elements for which the predicate is true |
+| `map(function)` | replaces each element with the function's result |
+| `flatMap(function)` | each element becomes a stream, and the streams are joined into one |
+| `distinct()` | drops repeats, using `equals` |
+| `sorted()`, `sorted(comparator)` | sorts (must see every element first) |
+| `limit(n)`, `skip(n)` | keeps the first `n` / drops the first `n` |
+| `takeWhile(p)`, `dropWhile(p)` | keep / drop from the start while `p` holds |
+| `peek(action)` | looks at each element as it passes, for debugging |
+| `mapToInt`, `mapToDouble`, `boxed()` | switch to and from the primitive streams |
+
+### Terminal operations
+
+| Operation | Returns |
+|---|---|
+| `toList()` | an unmodifiable `List` (Java 16+) |
+| `count()` | a `long` |
+| `forEach(action)` | nothing; runs the action on each element |
+| `anyMatch`, `allMatch`, `noneMatch` | a `boolean`, stopping early when the answer is known |
+| `findFirst()`, `findAny()` | an `Optional` |
+| `min(comp)`, `max(comp)` | an `Optional` |
+| `reduce(identity, op)` | one value combined from all elements |
+| `collect(collector)` | whatever the collector builds: a list, set, map, string... |
+
+### reduce
+
+`reduce` folds the elements into one value. `reduce(0, Integer::sum)` starts at 0 and adds each element in turn. Without a starting value, `reduce(Integer::max)` returns an `Optional`, because an empty stream has no answer. In practice `sum()`, `max()` and `count()` cover the common cases; reach for `reduce` when you're combining things in your own way.
+
+### Collectors
+
+`collect` takes a recipe from the `Collectors` class:
+
+| Collector | Builds |
+|---|---|
+| `toList()`, `toSet()` | a list or set |
+| `toMap(keyFn, valueFn)` | a map (throws if two elements give the same key, unless you pass a merge function) |
+| `joining(", ", "[", "]")` | one string |
+| `groupingBy(classifier)` | `Map<K, List<T>>`: elements grouped by a key |
+| `groupingBy(classifier, downstream)` | groups, then collects each group with another collector |
+| `counting()`, `summingInt`, `averagingDouble` | a number per group |
+| `partitioningBy(predicate)` | `Map<Boolean, List<T>>`: the yes group and the no group |
+| `mapping(fn, downstream)` | maps each element before the downstream collector sees it |
+
+`groupingBy` plus a downstream collector is the stream version of a `GROUP BY` in SQL: "average rating per genre" is `groupingBy(Game::genre, averagingDouble(Game::rating))`.
+
+### Primitive streams
+
+`Stream<Integer>` holds boxed `Integer` objects. `IntStream`, `LongStream` and `DoubleStream` hold real primitives and add `sum()`, `average()`, `min()`, `max()` and `summaryStatistics()`. Switch with `mapToInt` and back with `boxed()` or `mapToObj`.
+
+### Laziness and short-circuiting
+
+Nothing runs until the terminal operation. Then elements go through one at a time: the first element passes `filter`, then `map`, then reaches the end, before the second element starts. That's why `limit(2)` can stop a pipeline over a million elements after a handful, and why `Stream.iterate(1, n -> n * 2)` (infinite) is fine as long as something limits it. Stateful steps like `sorted` and `distinct` are the exception: `sorted` has to collect everything before it can hand anything on.
+
+### Parallel streams
+
+`parallelStream()` or `.parallel()` splits the work across the common fork/join pool, one thread per core. It helps only when there's a lot of CPU work per element, the source splits well (arrays and `ArrayList` do, `LinkedList` and `iterate` don't), and the steps share no state. For small lists or cheap steps the cost of splitting and joining is larger than the work, so a parallel stream is slower. Never mutate a shared list from inside a parallel stream: use `collect`, which combines per-thread results safely.
+
+<Callout kind="warn">
+Streams are for computing values, not for changing things. A lambda inside <code>map</code> or <code>filter</code> should not modify a field, a list or a counter outside the stream. It works by accident in a sequential stream, breaks in a parallel one, and either way makes the code harder to read than a plain loop.
+</Callout>
+
+## <span class="sec-tag">The code</span>Streams at work
+
+A first pipeline: the one from the figure, plus `peek` to show the order elements really travel in.
+
+<Run title="1. Lazy, one element at a time">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Game(String title, double rating) {}
+
+    public static void main(String[] args) {
+        List<Game> games = List.of(new Game("Moss Road", 8.7), new Game("Kite", 6.9),
+                new Game("Ember", 9.1), new Game("Tidepool", 8.2), new Game("Gridlock", 7.4));
+
+        var pipeline = games.stream()
+                .peek(g -> System.out.println("  read     " + g.title()))
+                .filter(g -> g.rating() >= 8)
+                .peek(g -> System.out.println("  kept     " + g.title()))
+                .map(Game::title);
+        System.out.println("pipeline built, nothing has run yet");
+
+        List<String> firstTwo = pipeline.limit(2).toList();
+        System.out.println(firstTwo);
+
+        List<String> best = games.stream()
+                .filter(g -> g.rating() >= 8)
+                .map(Game::title)
+                .sorted()
+                .limit(2)
+                .toList();
+        System.out.println("sorted, then two: " + best);
+    }
+}
+```
+
+```text
+pipeline built, nothing has run yet
+  read     Moss Road
+  kept     Moss Road
+  read     Kite
+  read     Ember
+  kept     Ember
+[Moss Road, Ember]
+sorted, then two: [Ember, Moss Road]
+```
+
+</Run>
+
+"Gridlock" is never read: `limit(2)` had its two titles after "Ember", so it stopped pulling. Notice also that "Moss Road" is read *and* kept before "Kite" is even read. Elements flow one by one, they don't move in batches from step to step.
+
+The usual vocabulary, on a list of numbers and a list of words:
+
+<Run title="2. filter, map, distinct, sorted and friends">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> cups = List.of(3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5);
+
+        System.out.println("even:        " + cups.stream().filter(n -> n % 2 == 0).toList());
+        System.out.println("doubled:     " + cups.stream().map(n -> n * 2).toList());
+        System.out.println("distinct:    " + cups.stream().distinct().toList());
+        System.out.println("sorted:      " + cups.stream().sorted().toList());
+        System.out.println("descending:  " + cups.stream().sorted(Comparator.reverseOrder()).toList());
+        System.out.println("skip 3, 4:   " + cups.stream().skip(3).limit(4).toList());
+        System.out.println("takeWhile<5: " + cups.stream().takeWhile(n -> n < 5).toList());
+        System.out.println("dropWhile<5: " + cups.stream().dropWhile(n -> n < 5).toList());
+
+        List<String> drinks = List.of("latte", "mocha", "espresso", "tea", "flat white");
+        System.out.println("lengths:     " + drinks.stream().map(String::length).toList());
+        System.out.println("by length:   " + drinks.stream()
+                .sorted(Comparator.comparing(String::length).thenComparing(Comparator.naturalOrder()))
+                .toList());
+        System.out.println("any > 8?     " + drinks.stream().anyMatch(d -> d.length() > 8));
+        System.out.println("all lower?   " + drinks.stream().allMatch(d -> d.equals(d.toLowerCase())));
+        System.out.println("first with t:" + drinks.stream().filter(d -> d.startsWith("t")).findFirst());
+        System.out.println("longest:     " + drinks.stream().max(Comparator.comparing(String::length)).get());
+        System.out.println("count:       " + drinks.stream().filter(d -> d.contains("a")).count());
+    }
+}
+```
+
+```text
+even:        [4, 2, 6]
+doubled:     [6, 2, 8, 2, 10, 18, 4, 12, 10, 6, 10]
+distinct:    [3, 1, 4, 5, 9, 2, 6]
+sorted:      [1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 9]
+descending:  [9, 6, 5, 5, 5, 4, 3, 3, 2, 1, 1]
+skip 3, 4:   [1, 5, 9, 2]
+takeWhile<5: [3, 1, 4, 1]
+dropWhile<5: [5, 9, 2, 6, 5, 3, 5]
+lengths:     [5, 5, 8, 3, 10]
+by length:   [tea, latte, mocha, espresso, flat white]
+any > 8?     true
+all lower?   true
+first with t:Optional[tea]
+longest:     flat white
+count:       4
+```
+
+</Run>
+
+`flatMap` is the one that confuses people. Use it when each element holds *several* things and you want one flat stream of all of them: every word in every line, every topping on every order.
+
+<Run title="3. flatMap and the sources">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    record Order(String customer, List<String> items) {}
+
+    public static void main(String[] args) {
+        List<Order> orders = List.of(
+                new Order("Mahin", List.of("latte", "croissant")),
+                new Order("Rafi", List.of("tea")),
+                new Order("Ana", List.of("latte", "muffin", "tea")));
+
+        System.out.println("map:     " + orders.stream().map(Order::items).toList());
+        System.out.println("flatMap: " + orders.stream().flatMap(o -> o.items().stream()).toList());
+        System.out.println("unique:  " + orders.stream()
+                .flatMap(o -> o.items().stream()).distinct().sorted().toList());
+
+        String menu = """
+                espresso latte
+                mocha tea latte
+                """;
+        System.out.println("words:   " + menu.lines().flatMap(l -> Arrays.stream(l.split(" "))).toList());
+
+        System.out.println("range:   " + IntStream.range(0, 5).boxed().toList());
+        System.out.println("closed:  " + IntStream.rangeClosed(1, 5).boxed().toList());
+        System.out.println("powers:  " + Stream.iterate(1, n -> n * 2).limit(10).toList());
+        System.out.println("bounded: " + Stream.iterate(1, n -> n < 100, n -> n * 3).toList());
+        System.out.println("of:      " + Stream.of("a", "b", "c").map(String::toUpperCase).toList());
+        System.out.println("array:   " + Arrays.stream(new int[] {4, 8, 15}).sum());
+        System.out.println("chars:   " + "java".chars().mapToObj(c -> (char) c).toList());
+
+        Stream<String> once = Stream.of("x", "y");
+        once.count();
+        try {
+            once.count();
+        } catch (IllegalStateException e) {
+            System.out.println("again:   " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+map:     [[latte, croissant], [tea], [latte, muffin, tea]]
+flatMap: [latte, croissant, tea, latte, muffin, tea]
+unique:  [croissant, latte, muffin, tea]
+words:   [espresso, latte, mocha, tea, latte]
+range:   [0, 1, 2, 3, 4]
+closed:  [1, 2, 3, 4, 5]
+powers:  [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+bounded: [1, 3, 9, 27, 81]
+of:      [A, B, C]
+array:   27
+chars:   [j, a, v, a]
+again:   stream has already been operated upon or closed
+```
+
+</Run>
+
+`map` on the orders gives a list of lists; `flatMap` opens each inner list and pours its items into one stream. The last lines show that a stream is single-use: the second `count()` throws.
+
+`reduce`, the primitive streams and their statistics:
+
+<Run title="4. reduce and the primitive streams">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> sales = List.of(12, 7, 30, 18, 4);
+
+        int total = sales.stream().reduce(0, Integer::sum);
+        Optional<Integer> biggest = sales.stream().reduce(Integer::max);
+        int product = sales.stream().reduce(1, (a, b) -> a * b);
+        String receipt = Stream.of("latte", "tea", "mocha").reduce("", (acc, s) -> acc + s.charAt(0));
+        System.out.println("total " + total + ", biggest " + biggest.get() + ", product " + product);
+        System.out.println("initials " + receipt);
+        System.out.println("empty max: " + Stream.<Integer>empty().reduce(Integer::max));
+
+        int sum = sales.stream().mapToInt(Integer::intValue).sum();
+        OptionalDouble avg = sales.stream().mapToInt(n -> n).average();
+        IntSummaryStatistics stats = sales.stream().mapToInt(n -> n).summaryStatistics();
+        System.out.println("sum " + sum + ", average " + avg.getAsDouble());
+        System.out.println(stats);
+        System.out.printf("min %d, max %d, mean %.1f%n", stats.getMin(), stats.getMax(), stats.getAverage());
+
+        double[] prices = {2.50, 3.20, 2.75};
+        System.out.printf("bill %.2f%n", DoubleStream.of(prices).sum());
+        System.out.println("squares " + IntStream.rangeClosed(1, 5).map(n -> n * n).boxed().toList());
+        System.out.println("labels  " + IntStream.range(0, 3).mapToObj(i -> "table " + (i + 1)).toList());
+    }
+}
+```
+
+```text
+total 71, biggest 30, product 181440
+initials ltm
+empty max: Optional.empty
+sum 71, average 14.2
+IntSummaryStatistics{count=5, sum=71, min=4, average=14.200000, max=30}
+min 4, max 30, mean 14.2
+bill 8.45
+squares [1, 4, 9, 16, 25]
+labels  [table 1, table 2, table 3]
+```
+
+</Run>
+
+`Collectors` is where streams become a small query language. These are the collectors you'll use most:
+
+<Run title="5. collect: joining, toMap, groupingBy, partitioningBy">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+import static java.util.stream.Collectors.*;
+
+public class Main {
+    record Drink(String name, String kind, int price) {}
+
+    public static void main(String[] args) {
+        List<Drink> menu = List.of(
+                new Drink("espresso", "coffee", 250), new Drink("latte", "coffee", 320),
+                new Drink("mocha", "coffee", 350), new Drink("green", "tea", 220),
+                new Drink("chai", "tea", 300), new Drink("lemonade", "cold", 280));
+
+        System.out.println(menu.stream().map(Drink::name).collect(joining(", ", "Menu: ", ".")));
+
+        Map<String, Integer> priceOf = menu.stream().collect(toMap(Drink::name, Drink::price));
+        System.out.println("latte costs " + priceOf.get("latte"));
+
+        Map<String, List<String>> byKind = menu.stream()
+                .collect(groupingBy(Drink::kind, TreeMap::new, mapping(Drink::name, toList())));
+        System.out.println(byKind);
+
+        Map<String, Long> howMany = menu.stream().collect(groupingBy(Drink::kind, TreeMap::new, counting()));
+        System.out.println(howMany);
+
+        Map<String, Double> avgPrice = menu.stream()
+                .collect(groupingBy(Drink::kind, TreeMap::new, averagingInt(Drink::price)));
+        System.out.println(avgPrice);
+
+        Map<Boolean, List<String>> cheap = menu.stream()
+                .collect(partitioningBy(d -> d.price() < 300, mapping(Drink::name, toList())));
+        System.out.println("under 3.00: " + cheap.get(true) + ", the rest: " + cheap.get(false));
+
+        Map<String, Optional<Drink>> priciest = menu.stream()
+                .collect(groupingBy(Drink::kind, TreeMap::new, maxBy(Comparator.comparingInt(Drink::price))));
+        priciest.forEach((k, d) -> System.out.println(k + " top: " + d.get().name()));
+
+        try {
+            menu.stream().collect(toMap(Drink::kind, Drink::name));
+        } catch (IllegalStateException e) {
+            System.out.println("toMap clash: " + e.getMessage());
+        }
+        Map<String, String> joined = menu.stream()
+                .collect(toMap(Drink::kind, Drink::name, (a, b) -> a + "+" + b, TreeMap::new));
+        System.out.println(joined);
+    }
+}
+```
+
+```text
+Menu: espresso, latte, mocha, green, chai, lemonade.
+latte costs 320
+{coffee=[espresso, latte, mocha], cold=[lemonade], tea=[green, chai]}
+{coffee=3, cold=1, tea=2}
+{coffee=306.6666666666667, cold=280.0, tea=260.0}
+under 3.00: [espresso, green, lemonade], the rest: [latte, mocha, chai]
+coffee top: mocha
+cold top: lemonade
+tea top: chai
+toMap clash: Duplicate key coffee (attempted merging values espresso and latte)
+{coffee=espresso+latte+mocha, cold=lemonade, tea=green+chai}
+```
+
+</Run>
+
+Passing `TreeMap::new` to `groupingBy` and `toMap` makes the keys come out sorted, which is easier to read than a `HashMap`'s order. The `toMap` without a merge function throws as soon as two elements give the same key; the four-argument version says how to combine them.
+
+A loop and a stream side by side. Both are fine Java; the stream says what you want, the loop says how to get it.
+
+<Run title="6. The same question, loop and stream">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> orders = List.of("latte", "tea", "latte", "mocha", "espresso", "tea", "latte");
+
+        // Loop: count each drink, keep the ones ordered twice or more, sort them by name.
+        Map<String, Integer> counts = new TreeMap<>();
+        for (String o : orders) {
+            counts.merge(o, 1, Integer::sum);
+        }
+        List<String> popularLoop = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : counts.entrySet()) {
+            if (e.getValue() >= 2) {
+                popularLoop.add(e.getKey() + " x" + e.getValue());
+            }
+        }
+        System.out.println("loop:   " + popularLoop);
+
+        // Stream: the same question in one expression.
+        List<String> popularStream = orders.stream()
+                .collect(Collectors.groupingBy(o -> o, TreeMap::new, Collectors.counting()))
+                .entrySet().stream()
+                .filter(e -> e.getValue() >= 2)
+                .map(e -> e.getKey() + " x" + e.getValue())
+                .toList();
+        System.out.println("stream: " + popularStream);
+    }
+}
+```
+
+```text
+loop:   [latte x3, tea x2]
+stream: [latte x3, tea x2]
+```
+
+</Run>
+
+Parallel streams split the work between cores. On a big, CPU-heavy job they can help; on a small one they lose. Timings depend on the machine, so this one only compiles on the site: run it on your own computer and expect different numbers.
+
+<Run title="7. When parallel helps and when it hurts" check="skip">
+
+```java
+import java.util.stream.*;
+
+public class Main {
+    static boolean isPrime(int n) {
+        if (n < 2) return false;
+        for (int d = 2; (long) d * d <= n; d++) {
+            if (n % d == 0) return false;
+        }
+        return true;
+    }
+
+    static long time(String label, java.util.function.LongSupplier job) {
+        long best = Long.MAX_VALUE, result = 0;
+        for (int run = 0; run < 5; run++) {
+            long start = System.nanoTime();
+            result = job.getAsLong();
+            best = Math.min(best, System.nanoTime() - start);
+        }
+        System.out.printf("%-22s %10d   %6.2f ms%n", label, result, best / 1e6);
+        return result;
+    }
+
+    public static void main(String[] args) {
+        System.out.println("cores: " + Runtime.getRuntime().availableProcessors());
+        time("primes, sequential", () -> IntStream.range(0, 5_000_000).filter(Main::isPrime).count());
+        time("primes, parallel", () -> IntStream.range(0, 5_000_000).parallel().filter(Main::isPrime).count());
+        time("small sum, sequential", () -> IntStream.range(0, 1_000).sum());
+        time("small sum, parallel", () -> IntStream.range(0, 1_000).parallel().sum());
+    }
+}
+```
+
+```text
+cores: 4
+primes, sequential         348513   1056.31 ms
+primes, parallel           348513    283.45 ms
+small sum, sequential      499500      0.02 ms
+small sum, parallel        499500      0.15 ms
+```
+
+</Run>
+
+The prime count is heavy work on a source that splits evenly, so four cores did it nearly four times faster here. Adding up a thousand numbers takes about 20 microseconds; splitting that across threads and joining the answers costs more than the sum itself.
+
+<Callout kind="core">
+A stream pipeline is a chain of small objects, one per step, built when you call <code>filter</code> or <code>map</code>. The terminal operation wraps them into a single <b>sink</b> chain and pushes each element through it: <code>filter</code>'s sink calls the next sink only when the test passes. Because the JIT can inline the whole chain, a simple stream is usually about as fast as the equivalent loop once warmed up. The parallel version uses a <code>Spliterator</code> to split the source and the common <code>ForkJoinPool</code> to run the pieces.
+</Callout>
+
+## <span class="sec-tag">The project</span>Ten questions about a dataset of games
+
+A small catalogue of games, as records, and ten questions a shop owner might ask, each answered by one stream. Read each question, guess the answer from the data, then compare.
+
+<Run title="8. Ten questions">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+import static java.util.stream.Collectors.*;
+
+public class Main {
+    record Game(String title, String genre, int year, double rating, int price, List<String> platforms) {}
+
+    static final List<Game> GAMES = List.of(
+            new Game("Moss Road", "adventure", 2021, 8.7, 1999, List.of("PC", "Switch")),
+            new Game("Kite", "puzzle", 2019, 6.9, 499, List.of("Mobile")),
+            new Game("Ember", "action", 2023, 9.1, 2999, List.of("PC", "PS5", "Xbox")),
+            new Game("Tidepool", "puzzle", 2022, 8.2, 1499, List.of("PC", "Mobile")),
+            new Game("Gridlock", "racing", 2020, 7.4, 2499, List.of("PS5", "Xbox")),
+            new Game("Lantern", "adventure", 2023, 8.9, 2499, List.of("PC", "PS5")),
+            new Game("Sprout", "simulation", 2021, 7.8, 1499, List.of("PC", "Switch", "Mobile")),
+            new Game("Nightjar", "action", 2018, 7.1, 999, List.of("PC")),
+            new Game("Paper Fleet", "strategy", 2022, 8.4, 1999, List.of("PC")),
+            new Game("Rally Dhaka", "racing", 2024, 8.0, 2999, List.of("PC", "PS5", "Xbox", "Switch")));
+
+    static String money(int cents) {
+        return String.format("%d.%02d", cents / 100, cents % 100);
+    }
+
+    public static void main(String[] args) {
+        // 1. How many games are rated 8 or more?
+        long good = GAMES.stream().filter(g -> g.rating() >= 8).count();
+        System.out.println("1. rated 8+: " + good);
+
+        // 2. The three best games, best first.
+        System.out.println("2. top three: " + GAMES.stream()
+                .sorted(Comparator.comparingDouble(Game::rating).reversed())
+                .limit(3).map(Game::title).toList());
+
+        // 3. Average price, in money.
+        double avg = GAMES.stream().mapToInt(Game::price).average().orElse(0);
+        System.out.println("3. average price: " + money((int) Math.round(avg)));
+
+        // 4. How many games in each genre?
+        System.out.println("4. per genre: " + GAMES.stream()
+                .collect(groupingBy(Game::genre, TreeMap::new, counting())));
+
+        // 5. Best-rated title in each genre.
+        Map<String, String> bestByGenre = GAMES.stream().collect(groupingBy(Game::genre, TreeMap::new,
+                collectingAndThen(maxBy(Comparator.comparingDouble(Game::rating)), o -> o.get().title())));
+        System.out.println("5. best per genre: " + bestByGenre);
+
+        // 6. Every platform anything runs on, alphabetically.
+        System.out.println("6. platforms: " + GAMES.stream()
+                .flatMap(g -> g.platforms().stream()).distinct().sorted().toList());
+
+        // 7. How many games on each platform?
+        System.out.println("7. games per platform: " + GAMES.stream()
+                .flatMap(g -> g.platforms().stream())
+                .collect(groupingBy(p -> p, TreeMap::new, counting())));
+
+        // 8. Cost of buying every PC game rated 8 or more.
+        int pcBundle = GAMES.stream()
+                .filter(g -> g.platforms().contains("PC") && g.rating() >= 8)
+                .mapToInt(Game::price).sum();
+        System.out.println("8. PC games rated 8+ cost " + money(pcBundle) + " together");
+
+        // 9. Is there a game from before 2019? Is every game under 30.00?
+        System.out.println("9. before 2019: " + GAMES.stream().anyMatch(g -> g.year() < 2019)
+                + ", all under 30.00: " + GAMES.stream().allMatch(g -> g.price() < 3000));
+
+        // 10. Titles per release year, newest year first, as one line each.
+        GAMES.stream()
+                .collect(groupingBy(Game::year, () -> new TreeMap<Integer, List<String>>(Comparator.reverseOrder()),
+                        mapping(Game::title, toList())))
+                .forEach((year, titles) -> System.out.println("10. " + year + ": " + String.join(", ", titles)));
+    }
+}
+```
+
+```text
+1. rated 8+: 6
+2. top three: [Ember, Lantern, Moss Road]
+3. average price: 19.49
+4. per genre: {action=2, adventure=2, puzzle=2, racing=2, simulation=1, strategy=1}
+5. best per genre: {action=Ember, adventure=Lantern, puzzle=Tidepool, racing=Rally Dhaka, simulation=Sprout, strategy=Paper Fleet}
+6. platforms: [Mobile, PC, PS5, Switch, Xbox]
+7. games per platform: {Mobile=3, PC=8, PS5=4, Switch=3, Xbox=3}
+8. PC games rated 8+ cost 139.94 together
+9. before 2019: true, all under 30.00: true
+10. 2024: Rally Dhaka
+10. 2023: Ember, Lantern
+10. 2022: Tidepool, Paper Fleet
+10. 2021: Moss Road, Sprout
+10. 2020: Gridlock
+10. 2019: Kite
+10. 2018: Nightjar
+```
+
+</Run>
+
+A few things worth noticing:
+
+- **Question 5** uses `collectingAndThen`, which runs a finishing function on each group's result. `maxBy` gives an `Optional<Game>` (a group could in theory be empty), and the finisher turns it into the title.
+- **Questions 6 and 7** both start with `flatMap`, turning ten games into one stream of platform names. From there it's an ordinary distinct-and-sort, or an ordinary count.
+- **Question 10** passes a map factory, `() -> new TreeMap<>(Comparator.reverseOrder())`, so the years come out newest first. Inside each year the titles stay in the order the games appear in the list.
+- **Money stays in cents**, as `int`, and is only turned into text at the end. Summing `double` prices would invite rounding errors (lesson 2 of Foundations).
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does this print? Stream.of(1, 2, 3).peek(System.out::println).map(n -> n * 2);", o:["1 2 3","2 4 6","Nothing: there is no terminal operation","It does not compile"], a:2, w:"peek and map are intermediate operations. Without a terminal operation such as toList or count, the pipeline never runs."},
+{q:"Each order holds a List<String> of items. Which gives one stream of all items?", o:["orders.stream().map(o -> o.items())","orders.stream().flatMap(o -> o.items().stream())","orders.stream().items()","orders.stream().collect(toList())"], a:1, w:"map would give a stream of lists. flatMap turns each order into a stream of its items and joins those streams into one."},
+{q:"Which operation must see every element before it can pass anything on?", o:["filter","map","sorted","limit"], a:2, w:"sorted is stateful: the smallest element might be the last one, so it buffers everything first. filter and map handle elements one at a time; limit short-circuits."},
+{q:"menu.stream().collect(toMap(Drink::kind, Drink::name)) fails at run time. Why?", o:["toMap needs a TreeMap","Two drinks have the same kind, and toMap was given no merge function","Records can't be map keys","kind returns null"], a:1, w:"toMap throws IllegalStateException on a duplicate key unless you pass a third argument that says how to merge two values."},
+{q:"When is a parallel stream most likely to be faster?", o:["Summing a list of 100 numbers","Heavy CPU work per element over a large ArrayList or array","Reading lines from a LinkedList","Adding each element to a shared ArrayList"], a:1, w:"Parallelism pays when there's enough work to share and the source splits cheaply. Small jobs lose to the overhead, LinkedList splits badly, and mutating a shared list is a bug."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Word statistics
+
+Given a paragraph in a text block, use streams to print: the number of words, the number of different words (ignoring case and punctuation), the five most common words with their counts (ties broken alphabetically), and the longest word.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Word statistics">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) {
+        String text = """
+                The coffee was hot and the cake was sweet. The barista smiled,
+                and the queue moved fast. Coffee, cake and a smile: the perfect morning.
+                """;
+        List<String> words = Arrays.stream(text.toLowerCase().split("[^a-z]+"))
+                .filter(w -> !w.isEmpty())
+                .toList();
+        System.out.println("words: " + words.size());
+        System.out.println("different: " + words.stream().distinct().count());
+
+        Map<String, Long> counts = words.stream()
+                .collect(Collectors.groupingBy(w -> w, Collectors.counting()));
+        counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Long>comparingByValue().reversed()
+                        .thenComparing(Map.Entry.comparingByKey()))
+                .limit(5)
+                .forEach(e -> System.out.println("  " + e.getKey() + " " + e.getValue()));
+
+        System.out.println("longest: " + words.stream()
+                .max(Comparator.comparingInt(String::length).thenComparing(Comparator.reverseOrder()))
+                .orElse(""));
+    }
+}
+```
+
+```text
+words: 25
+different: 16
+  the 5
+  and 3
+  cake 2
+  coffee 2
+  was 2
+longest: barista
+```
+
+</Run>
+
+Splitting on `[^a-z]+` (one or more characters that aren't letters) removes punctuation and spaces in one go. The leading empty string that `split` can produce is filtered out. The comparator `comparingByValue().reversed().thenComparing(comparingByKey())` sorts by count, highest first, then alphabetically for ties.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Report card
+
+Students are records with a name, a class ("7A" or "7B") and a list of marks. With one stream each, print: every student's average (two decimals, alphabetical), the class averages, the top student of each class, and the names of students with any mark under 40.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Report card">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+import static java.util.stream.Collectors.*;
+
+public class Main {
+    record Student(String name, String group, List<Integer> marks) {
+        double average() {
+            return marks.stream().mapToInt(Integer::intValue).average().orElse(0);
+        }
+    }
+
+    public static void main(String[] args) {
+        List<Student> students = List.of(
+                new Student("Nadia", "7A", List.of(88, 92, 79)),
+                new Student("Tom", "7B", List.of(55, 38, 71)),
+                new Student("Mahin", "7A", List.of(91, 85, 97)),
+                new Student("Ana", "7B", List.of(68, 74, 80)),
+                new Student("Rafi", "7A", List.of(45, 62, 39)));
+
+        students.stream()
+                .sorted(Comparator.comparing(Student::name))
+                .forEach(s -> System.out.printf("%-6s %6.2f%n", s.name(), s.average()));
+
+        students.stream()
+                .collect(groupingBy(Student::group, TreeMap::new, averagingDouble(Student::average)))
+                .forEach((g, avg) -> System.out.printf("class %s average %.2f%n", g, avg));
+
+        students.stream()
+                .collect(groupingBy(Student::group, TreeMap::new,
+                        collectingAndThen(maxBy(Comparator.comparingDouble(Student::average)),
+                                o -> o.get().name())))
+                .forEach((g, name) -> System.out.println("top of " + g + ": " + name));
+
+        System.out.println("needs help: " + students.stream()
+                .filter(s -> s.marks().stream().anyMatch(m -> m < 40))
+                .map(Student::name).sorted().toList());
+    }
+}
+```
+
+```text
+Ana     74.00
+Mahin   91.00
+Nadia   86.33
+Rafi    48.67
+Tom     54.67
+class 7A average 75.33
+class 7B average 64.33
+top of 7A: Mahin
+top of 7B: Ana
+needs help: [Rafi, Tom]
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Rewrite the loop
+
+This method finds, for each customer, the total they spent on orders over 5.00, keeping only customers whose total is over 20.00, sorted by name. Rewrite it as one stream and check both versions agree.
+
+```java
+static Map<String, Integer> bigSpenders(List<Order> orders) {
+    Map<String, Integer> totals = new HashMap<>();
+    for (Order o : orders) {
+        if (o.cents() > 500) {
+            totals.put(o.customer(), totals.getOrDefault(o.customer(), 0) + o.cents());
+        }
+    }
+    Map<String, Integer> result = new TreeMap<>();
+    for (var e : totals.entrySet()) {
+        if (e.getValue() > 2000) result.put(e.getKey(), e.getValue());
+    }
+    return result;
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Loop to stream">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    record Order(String customer, int cents) {}
+
+    static Map<String, Integer> loop(List<Order> orders) {
+        Map<String, Integer> totals = new HashMap<>();
+        for (Order o : orders) {
+            if (o.cents() > 500) {
+                totals.put(o.customer(), totals.getOrDefault(o.customer(), 0) + o.cents());
+            }
+        }
+        Map<String, Integer> result = new TreeMap<>();
+        for (var e : totals.entrySet()) {
+            if (e.getValue() > 2000) result.put(e.getKey(), e.getValue());
+        }
+        return result;
+    }
+
+    static Map<String, Integer> stream(List<Order> orders) {
+        return orders.stream()
+                .filter(o -> o.cents() > 500)
+                .collect(Collectors.groupingBy(Order::customer, Collectors.summingInt(Order::cents)))
+                .entrySet().stream()
+                .filter(e -> e.getValue() > 2000)
+                .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (a, b) -> a, TreeMap::new));
+    }
+
+    public static void main(String[] args) {
+        List<Order> orders = List.of(new Order("Ana", 1200), new Order("Tom", 450),
+                new Order("Ana", 900), new Order("Rafi", 2500), new Order("Tom", 1800),
+                new Order("Nadia", 600), new Order("Tom", 700), new Order("Ana", 300));
+        System.out.println("loop:   " + loop(orders));
+        System.out.println("stream: " + stream(orders));
+        System.out.println("same:   " + loop(orders).equals(stream(orders)));
+    }
+}
+```
+
+```text
+loop:   {Ana=2100, Rafi=2500, Tom=2500}
+stream: {Ana=2100, Rafi=2500, Tom=2500}
+same:   true
+```
+
+</Run>
+
+Two stages again: group and sum, then filter the totals. Each stage reads as one sentence of the original problem.
+
+</details>
+</div>

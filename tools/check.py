@@ -88,6 +88,7 @@ def check_file(path):
             print(f'--- {title} (exit {rc})\n{got}')
         elif got != want.rstrip():
             errs.append(f'{title}: output differs (exit {rc})\n--- shown\n{want.rstrip()}\n--- got\n{got}')
+    if src.count('<Run') != src.count('</Run>'): errs.append(f"<Run> opened {src.count('<Run')} times but closed {src.count('</Run>')} times")
     for block in re.findall(r'<Callout[^>]*>(.*?)</Callout>', src, re.S):
         if re.search(r'[{}]', block): errs.append('a Callout contains { or }: write &#123; and &#125; instead')
     for cap in re.findall(r'caption="([^"]*)"', src):
