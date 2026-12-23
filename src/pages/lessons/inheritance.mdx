@@ -1,0 +1,976 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Inheritance"
+track: o
+module: o4
+meta: about 65 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "Inheritance lets one class build on another: a Coffee is a Drink, a Square is a Rect, and every class is an Object. The subclass gets the parent's fields and methods, adds its own, and can override behaviour. You'll learn extends, super and super(...), overriding with @Override, protected, final classes and methods, the Object class at the top of every hierarchy, the order constructors run in, and why inheritance is easy to overuse. The project is a family of shapes that compute their areas and draw themselves."
+next:
+  href: lessons/interfaces-and-abstract-classes/
+  label: "Next: Interfaces and abstract classes"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Is-a, level by level
+
+<Fig name="o4-hierarchy" wide caption="Left: each class <b>extends</b> exactly one parent, and the chain always ends at <code>Object</code>. Right: a <code>Square</code> object holds the fields of every level in one block of memory. <code>new Square(3)</code> calls up the chain with <code>super(...)</code>, and the constructor bodies then finish from the top down." />
+
+Three ideas carry this lesson:
+
+1. **A subclass is a more specific kind of its parent.** `class Square extends Rect` says every square *is a* rectangle. A square gets all of a rectangle's fields and methods, and anywhere a `Rect` is expected, a `Square` will do.
+2. **Overriding replaces behaviour; the object decides which version runs.** When a subclass declares a method with the same signature as its parent, calls on a subclass object run the subclass's version, even through a variable of the parent type. `@Override` asks the compiler to check you really did override.
+3. **Inheritance is the strongest tie between two classes.** A subclass depends on its parent's insides, not only its public methods. Use it for a genuine is-a relationship you control. For "uses a" or "has a", hold an object in a field instead (composition).
+
+## <span class="sec-tag">The theory</span>extends, override, super, final
+
+### extends
+
+```java
+class Drink {
+    protected final String name;
+    private final double price;
+
+    Drink(String name, double price) {
+        this.name = name;
+        this.price = price;
+    }
+
+    double price() { return price; }
+    String describe() { return name + " " + price(); }
+}
+
+class Coffee extends Drink {
+    private final int shots;
+
+    Coffee(String name, double price, int shots) {
+        super(name, price);          // let Drink set up its part
+        this.shots = shots;
+    }
+
+    int shots() { return shots; }    // something only coffees have
+}
+```
+
+`Coffee` *inherits* every field and method of `Drink`: a `Coffee` has a name and a price, and you can call `price()` and `describe()` on it. It adds its own field and method on top. Some rules:
+
+- **One parent only.** A Java class extends exactly one class. (It can implement many interfaces; that's the next lesson.) If you write no `extends`, the parent is `Object`.
+- **Private members are inherited but hidden.** A `Coffee` object really contains `price`, but `Coffee`'s own code can't name it, because it's private to `Drink`. It goes through `price()` instead.
+- **Constructors aren't inherited.** `Coffee` must declare its own constructors, and each one hands the parent's part to a `Drink` constructor with `super(...)`.
+- **A subclass can stand in for its parent.** `Drink d = new Coffee("latte", 3.20, 2);` compiles, because every coffee is a drink. Through `d` you can only call `Drink` methods. The polymorphism lesson explores this properly.
+
+### Overriding and @Override
+
+A subclass **overrides** a method by declaring one with the same name and the same parameter types:
+
+```java
+class Coffee extends Drink {
+    @Override
+    String describe() {
+        return super.describe() + " (" + shots + " shots)";
+    }
+}
+```
+
+Which version runs is decided by the **object**, at run time, not by the variable's type. If `d` is a `Drink` variable holding a `Coffee`, `d.describe()` runs `Coffee`'s `describe`. That's called *dynamic dispatch*, and it's what lets one loop over an array of shapes draw a circle, a square and a triangle, each its own way.
+
+The rules for a legal override:
+
+| Rule | Why |
+|---|---|
+| Same name and parameter types | Different parameters make an *overload*, a separate method |
+| Same return type, or a subtype of it | Callers expecting a `Drink` back are happy with a `Coffee` |
+| Access the same or wider, never narrower | Code that could call the parent's version must be able to call yours |
+| `static`, `private` and `final` methods can't be overridden | Static methods belong to a class, private ones aren't visible, final ones are locked |
+
+**Always write `@Override`.** It's an annotation that changes nothing when you're right and gives a compile error when you're wrong. Misspell `prise()` or get a parameter type wrong, and without `@Override` you'd silently get a new method while the parent's keeps running.
+
+### super
+
+`super` reaches the parent's version of something:
+
+- `super.describe()` calls the parent's `describe`, even though this class overrides it. Use it to **extend** behaviour rather than replace it: do what the parent does, then add a bit.
+- `super(...)` in a constructor calls a parent constructor. That's the next section.
+
+### Constructor chaining
+
+Every object is built from the top of its hierarchy down. Each constructor first calls a parent constructor, explicitly with `super(...)` or implicitly, and that one calls *its* parent's, all the way up to `Object()`. Then the bodies finish in the opposite order: `Object`'s, then `Shape`'s, then `Rect`'s, then `Square`'s. The parent's part of the object is always ready before the child's constructor body uses it.
+
+If you don't write `super(...)` or `this(...)`, javac inserts `super();`, a call to the parent's no-argument constructor. If the parent doesn't have one, that's a compile error, and you must call the right one yourself:
+
+```java
+class Coffee extends Drink {
+    Coffee(String name) {
+        // implicit super() here fails: Drink has no Drink() constructor
+    }
+}
+```
+
+**Java 25 loosened the order** (flexible constructor bodies, which you met in the constructors lesson). Statements may now come *before* `super(...)`, as long as they don't use the object under construction. Two uses:
+
+- **Validate arguments first.** Refuse a negative width before the parent does any work.
+- **Assign the subclass's own fields first.** `this.shots = shots; super(name);` is allowed in Java 25. That matters because a parent constructor can call an overridable method, which runs the *subclass's* version, and before Java 25 that version always saw its fields still at 0 or null. Program 4 shows the difference.
+
+### protected
+
+`protected` (from the access table in the constructors lesson) opens a member to subclasses, even subclasses in other packages, plus everything in the same package. It's for classes designed to be extended: a parent can offer its subclasses a helper or a field they need without making it public to the whole world.
+
+Use it sparingly. A protected field is part of your class's contract with every subclass anyone ever writes; you can't rename it or change what it means without breaking them. The safer pattern is private fields plus protected or public methods.
+
+### final classes and methods
+
+- A **`final` method** can't be overridden. Use it when a method's behaviour is a rule the class guarantees, such as the drawing loop in this lesson's project.
+- A **`final` class** can't be extended at all. `String`, `Integer` and the other wrapper classes, and `Math`, are all final. For `String` that's essential: if you could subclass it, a "String" handed to you might be a mutable impostor, and all the guarantees of the last lesson would be gone.
+
+Good default for your own classes: make a class `final` unless you've designed it to be extended. Removing `final` later is easy; adding it after other people have subclassed your class breaks their code.
+
+### The Object class
+
+Every class in Java ultimately extends `java.lang.Object`, so every object has its methods:
+
+| Method | Default behaviour | Usually |
+|---|---|---|
+| `toString()` | class name, `@`, and the hash code in hex, like `Drink@4e50df2e` | override it to print something useful |
+| `equals(Object o)` | same as `==`: true only for the same object | override it for value types (lesson on equals and hashCode) |
+| `hashCode()` | a number based on the object's identity | override it together with `equals` |
+| `getClass()` | the object's real class at run time | use as is; it's `final` |
+
+That's why `println(anything)` works: it calls `toString()`, which every object has. It's also why a variable of type `Object` can hold any object at all.
+
+### Why inheritance is easy to overuse
+
+Inheritance looks like a free way to reuse code, so beginners reach for it everywhere. It has real costs:
+
+- **It's a tight coupling.** A subclass often relies on *how* the parent works, not only on what it promises. Change the parent's insides, and subclasses can break, even though their code didn't change. This is called the *fragile base class* problem.
+- **You inherit everything,** including methods that make no sense for the child. `java.util.Stack` extends `Vector`, so a "stack" lets you insert in the middle, which no stack should allow. That's a design the JDK has had to live with since 1996.
+- **"Is-a" in everyday speech isn't always is-a in code.** A square is a rectangle in maths. But if `Rect` had `setWidth`, a `Square` would have to change its height too, and code that sets a rectangle's width and expects its height to stay put would break when handed a square. Our shapes are immutable, so the problem never comes up.
+
+The alternative is **composition**: the new class *has* an object of the other class in a private field and passes on only the calls it wants. Program 7 shows both versions side by side. A good test before writing `extends`: would every single method of the parent make sense on the child, and would you be happy for the child to be used anywhere the parent is? If not, compose.
+
+<Callout kind="warn">
+A constructor that calls an overridable method lets a half-built object escape: the subclass's version runs before the subclass's constructor body has. Either don't call overridable methods from constructors (make the method <code>private</code> or <code>final</code>), or, in Java 25, assign the subclass's fields before <code>super(...)</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Building on a parent class
+
+A subclass gets the parent's fields and methods for free and adds its own. `Coffee` never declares `price()` or `describe()`, yet both work on it.
+
+<Run title="1. extends">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Drink tea = new Drink("green tea", 2.10);
+        Coffee flat = new Coffee("flat white", 3.40, 2);
+
+        System.out.println(tea.describe());
+        System.out.println(flat.describe());          // inherited from Drink
+        System.out.println(flat.price() + " for " + flat.shots() + " shots");
+
+        Drink someDrink = flat;                        // a Coffee is a Drink
+        System.out.println(someDrink.describe());
+    }
+}
+
+class Drink {
+    protected final String name;
+    private final double price;
+
+    Drink(String name, double price) {
+        this.name = name;
+        this.price = price;
+    }
+
+    double price() { return price; }
+    String describe() { return String.format("%s %.2f", name, price); }
+}
+
+class Coffee extends Drink {
+    private final int shots;
+
+    Coffee(String name, double price, int shots) {
+        super(name, price);
+        this.shots = shots;
+    }
+
+    int shots() { return shots; }
+}
+```
+
+```text
+green tea 2.10
+flat white 3.40
+3.4 for 2 shots
+flat white 3.40
+```
+
+</Run>
+
+Now `Coffee` overrides `describe`, reusing the parent's version with `super.describe()`, and both classes override `Object`'s `toString`. The loop holds everything as `Drink`, but each object runs its own version.
+
+<Run title="2. Overriding and super">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Drink[] order = {
+            new Drink("orange juice", 2.80),
+            new Coffee("cortado", 3.00, 2),
+            new Coffee("espresso", 2.20, 1)
+        };
+        for (Drink d : order) {
+            System.out.println(d.describe());
+        }
+        System.out.println(order[1]);                 // println calls toString()
+        System.out.println(order[0]);
+    }
+}
+
+class Drink {
+    protected final String name;
+    private final double price;
+
+    Drink(String name, double price) {
+        this.name = name;
+        this.price = price;
+    }
+
+    double price() { return price; }
+    String describe() { return String.format("%s %.2f", name, price); }
+
+    @Override
+    public String toString() { return "Drink[" + name + "]"; }
+}
+
+class Coffee extends Drink {
+    private final int shots;
+
+    Coffee(String name, double price, int shots) {
+        super(name, price);
+        this.shots = shots;
+    }
+
+    @Override
+    String describe() {
+        return super.describe() + " (" + shots + (shots == 1 ? " shot)" : " shots)");
+    }
+
+    @Override
+    public String toString() { return "Coffee[" + name + ", " + shots + "]"; }
+}
+```
+
+```text
+orange juice 2.80
+cortado 3.00 (2 shots)
+espresso 2.20 (1 shot)
+Coffee[cortado, 2]
+Drink[orange juice]
+```
+
+</Run>
+
+`@Override` catches two mistakes here: a misspelt method that overrides nothing, and an override that tries to make `toString` less visible than `Object`'s public one.
+
+<Run title="3. @Override catches mistakes" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(new Coffee("mocha"));
+    }
+}
+
+class Drink {
+    protected final String name;
+
+    Drink(String name) {
+        this.name = name;
+    }
+
+    double price() {
+        return 2.50;
+    }
+}
+
+class Coffee extends Drink {
+    Coffee(String name) {
+        super(name);
+    }
+
+    @Override
+    double prise() {              // typo: a new method, not an override
+        return 3.20;
+    }
+
+    @Override
+    String toString() {           // Object's toString is public
+        return "coffee: " + name;
+    }
+}
+```
+
+```text
+Main.java:24: error: method does not override or implement a method from a supertype
+    @Override
+    ^
+Main.java:30: error: toString() in Coffee cannot override toString() in Object
+    String toString() {           // Object's toString is public
+           ^
+  attempting to assign weaker access privileges; was public
+2 errors
+```
+
+</Run>
+
+The order constructors run in. Each one prints when its body runs. `Latte` validates its argument and sets its own field *before* calling `super(...)`, which Java 25 allows, so when `Drink`'s constructor calls the overridden `label()`, the latte already knows its size. `OldLatte` does it the old way and gets caught.
+
+<Run title="4. Constructor chaining">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        new Latte(350);
+        System.out.println("--");
+        new OldLatte(350);
+    }
+}
+
+class Item {
+    Item() {
+        System.out.println("Item body");
+    }
+}
+
+class Drink extends Item {
+    Drink() {
+        // javac puts super(); here: Item() runs first
+        System.out.println("Drink body, label = " + label());
+    }
+
+    String label() { return "a drink"; }
+}
+
+class Latte extends Drink {
+    private final int ml;
+
+    Latte(int ml) {
+        if (ml < 100) throw new IllegalArgumentException("too small");  // before super
+        this.ml = ml;                                                   // before super
+        super();
+        System.out.println("Latte body");
+    }
+
+    @Override
+    String label() { return ml + " ml latte"; }
+}
+
+class OldLatte extends Drink {
+    private final int ml;
+
+    OldLatte(int ml) {
+        super();
+        this.ml = ml;
+        System.out.println("OldLatte body");
+    }
+
+    @Override
+    String label() { return ml + " ml latte"; }
+}
+```
+
+```text
+Item body
+Drink body, label = 350 ml latte
+Latte body
+--
+Item body
+Drink body, label = 0 ml latte
+OldLatte body
+```
+
+</Run>
+
+`OldLatte`'s `label()` ran while its `ml` was still 0, because `Drink`'s body runs before the line `this.ml = ml`. A final field was read before it was assigned, and Java didn't stop it. This is the half-built object from the warning above.
+
+`final` locks things. You can't extend a final class, `String` included, and you can't override a final method.
+
+<Run title="5. final classes and methods" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("never runs");
+    }
+}
+
+final class Receipt {
+    String text() { return "thanks"; }
+}
+
+class FancyReceipt extends Receipt { }
+
+class Till {
+    final long total() { return 0; }
+}
+
+class CheatingTill extends Till {
+    @Override
+    long total() { return 1_000_000; }
+}
+```
+
+```text
+Main.java:11: error: cannot inherit from final Receipt
+class FancyReceipt extends Receipt { }
+                           ^
+Main.java:19: error: total() in CheatingTill cannot override total() in Till
+    long total() { return 1_000_000; }
+         ^
+  overridden method is final
+2 errors
+```
+
+</Run>
+
+Every class extends `Object`, directly or through its parents. `getClass()` tells you what an object really is, and `getSuperclass()` walks up the hierarchy until there's nothing left. Without an override, `equals` is the same as `==`.
+
+<Run title="6. Everything is an Object">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Object[] things = { "latte", 42, new Coffee("mocha"), new int[] {1, 2} };
+        for (Object o : things) {
+            System.out.println(o.getClass().getSimpleName());
+        }
+
+        Class<?> c = Coffee.class;
+        while (c != null) {
+            System.out.print(c.getSimpleName() + " -> ");
+            c = c.getSuperclass();
+        }
+        System.out.println("null");
+
+        Coffee a = new Coffee("mocha");
+        Coffee b = new Coffee("mocha");
+        System.out.println("a.equals(b): " + a.equals(b));
+        System.out.println("a.equals(a): " + a.equals(a));
+        System.out.println(a);
+    }
+}
+
+class Drink {
+    protected final String name;
+    Drink(String name) { this.name = name; }
+}
+
+class Coffee extends Drink {
+    Coffee(String name) { super(name); }
+
+    @Override
+    public String toString() { return "Coffee " + name; }
+}
+```
+
+```text
+String
+Integer
+Coffee
+int[]
+Coffee -> Drink -> Object -> null
+a.equals(b): false
+a.equals(a): true
+Coffee mocha
+```
+
+</Run>
+
+`42` printed as `Integer`: putting an `int` into an `Object` array wraps it in an `Integer` object (called *autoboxing*). And `a.equals(b)` is false even though both are mochas, because `Coffee` inherited `Object`'s identity-based `equals`. That's the subject of the lesson on equals and hashCode.
+
+Finally, overuse. `LimitedBasket` extends `ArrayList` to cap a basket at three items, overriding `add`. But it inherits *every* `ArrayList` method, and `addAll` doesn't go through `add`, so the limit is bypassed. `Basket` uses composition: it has a private list and offers only what a basket needs.
+
+<Run title="7. Inheritance overused, composition instead">
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        LimitedBasket inherited = new LimitedBasket();
+        inherited.add("bread");
+        inherited.add("milk");
+        inherited.add("eggs");
+        System.out.println("4th add allowed? " + inherited.add("jam"));
+        inherited.addAll(List.of("tea", "rice", "salt"));   // sneaks past the limit
+        inherited.add(0, "cake");                            // so does this
+        System.out.println("inherited: " + inherited.size() + " " + inherited);
+
+        Basket composed = new Basket(3);
+        composed.add("bread");
+        composed.add("milk");
+        composed.add("eggs");
+        System.out.println("4th add allowed? " + composed.add("jam"));
+        System.out.println("composed:  " + composed.size() + " " + composed);
+    }
+}
+
+class LimitedBasket extends ArrayList<String> {
+    @Override
+    public boolean add(String item) {
+        if (size() >= 3) return false;
+        return super.add(item);
+    }
+}
+
+class Basket {
+    private final List<String> items = new ArrayList<>();
+    private final int limit;
+
+    Basket(int limit) { this.limit = limit; }
+
+    boolean add(String item) {
+        if (items.size() >= limit) return false;
+        return items.add(item);
+    }
+
+    int size() { return items.size(); }
+
+    @Override
+    public String toString() { return items.toString(); }
+}
+```
+
+```text
+4th add allowed? false
+inherited: 7 [cake, bread, milk, eggs, tea, rice, salt]
+4th add allowed? false
+composed:  3 [bread, milk, eggs]
+```
+
+</Run>
+
+`LimitedBasket` would need to override every way into an `ArrayList`, including ones added in future JDKs, to keep its promise. `Basket` keeps its promise with one method, because nothing else gets in.
+
+## <span class="sec-tag">The project</span>Shapes that measure and draw themselves
+
+A small hierarchy: `Shape` at the top, then `Rect`, `Circle` and `Triangle`, and `Square` under `Rect`. Each shape knows its area, how big a grid it needs, and whether a grid cell is inside it. `Shape` has one **final** method, `draw()`, that loops over the grid and asks the subclass `covers(col, row)` for every cell. The drawing loop is written once; each subclass supplies only the geometry.
+
+<Run title="8. Shapes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Shape[] shapes = {
+            new Rect(6, 3),
+            new Square(3),
+            new Circle(4),
+            new Triangle(5, 4)
+        };
+        double total = 0;
+        for (Shape s : shapes) {
+            System.out.println(s);
+            s.draw();
+            total += s.area();
+        }
+        System.out.printf("total area %.2f%n", total);
+    }
+}
+
+class Shape {
+    private final String name;
+    private final char ink;
+
+    protected Shape(String name, char ink) {
+        this.name = name;
+        this.ink = ink;
+    }
+
+    String name() { return name; }
+    double area() { return 0; }
+    int cols() { return 0; }
+    int rows() { return 0; }
+    boolean covers(int col, int row) { return false; }
+
+    final void draw() {                               // the same loop for every shape
+        for (int r = 0; r < rows(); r++) {
+            StringBuilder line = new StringBuilder("   ");
+            for (int c = 0; c < cols(); c++) {
+                line.append(covers(c, r) ? ink : '.').append(' ');
+            }
+            System.out.println(line.toString().stripTrailing());
+        }
+    }
+
+    @Override
+    public String toString() {
+        return String.format("%s, area %.2f", name, area());
+    }
+}
+
+class Rect extends Shape {
+    protected final int width;
+    protected final int height;
+
+    Rect(int width, int height) {
+        this("rectangle", '#', width, height);
+    }
+
+    protected Rect(String name, char ink, int width, int height) {
+        if (width < 1 || height < 1) throw new IllegalArgumentException("sides must be 1 or more");
+        super(name, ink);
+        this.width = width;
+        this.height = height;
+    }
+
+    @Override double area() { return width * height; }
+    @Override int cols() { return width; }
+    @Override int rows() { return height; }
+    @Override boolean covers(int col, int row) { return true; }
+}
+
+final class Square extends Rect {
+    Square(int side) {
+        super("square", '@', side, side);
+    }
+
+    @Override
+    public String toString() { return super.toString() + ", side " + width; }
+}
+
+class Circle extends Shape {
+    private final int radius;
+
+    Circle(int radius) {
+        super("circle", 'o');
+        this.radius = radius;
+    }
+
+    @Override double area() { return Math.PI * radius * radius; }
+    @Override int cols() { return 2 * radius; }
+    @Override int rows() { return 2 * radius; }
+
+    @Override
+    boolean covers(int col, int row) {
+        double dx = col + 0.5 - radius, dy = row + 0.5 - radius;   // from the centre
+        return dx * dx + dy * dy <= radius * radius;
+    }
+}
+
+class Triangle extends Shape {                     // right-angled, corner at bottom left
+    private final int base;
+    private final int height;
+
+    Triangle(int base, int height) {
+        super("triangle", '*');
+        this.base = base;
+        this.height = height;
+    }
+
+    @Override double area() { return base * height / 2.0; }
+    @Override int cols() { return base; }
+    @Override int rows() { return height; }
+
+    @Override
+    boolean covers(int col, int row) {
+        return (col + 0.5) <= (row + 0.5) * base / height;   // left of the slope
+    }
+}
+```
+
+```text
+rectangle, area 18.00
+   # # # # # #
+   # # # # # #
+   # # # # # #
+square, area 9.00, side 3
+   @ @ @
+   @ @ @
+   @ @ @
+circle, area 50.27
+   . . o o o o . .
+   . o o o o o o .
+   o o o o o o o o
+   o o o o o o o o
+   o o o o o o o o
+   o o o o o o o o
+   . o o o o o o .
+   . . o o o o . .
+triangle, area 10.00
+   * . . . .
+   * * . . .
+   * * * . .
+   * * * * .
+total area 87.27
+```
+
+</Run>
+
+The parts that use this lesson:
+
+- **`draw()` is `final` and calls overridable methods.** This pattern has a name, the *template method*: the parent fixes the steps, the subclasses fill in the details. Making `draw` final means no subclass can break the drawing loop, while `area`, `cols`, `rows` and `covers` are free to vary. When `draw()` calls `covers(c, r)` on a circle, dynamic dispatch runs `Circle`'s `covers`.
+- **`Square` is tiny.** It only passes its side twice to `Rect`'s protected constructor and adds a bit to `toString` with `super.toString()`. Everything else, area included, is inherited. It's `final` because nothing should specialise a square further.
+- **`Rect` validates before `super(...)`.** A zero or negative side is refused before `Shape`'s constructor does anything, which Java 25's flexible constructor bodies allow.
+- **`width` and `height` are `protected`** so `Square.toString()` can read the side. They're also `final`, so a subclass can read them but never change them, and the square-versus-rectangle trap from the theory can't happen.
+- **`Shape` on its own is a bit odd.** Its `area()` returns 0 and it covers nothing. It exists only to be extended, but Java doesn't know that, and `new Shape("blob", '?')` would compile. The next lesson's `abstract` classes say "this class is incomplete, subclasses must fill in these methods" properly.
+
+Try adding a shape yourself: Exercise 3 adds a diamond with about a dozen lines.
+
+<Callout kind="core">
+Every method that isn't private, static or final is <i>virtual</i>: javac compiles <code>s.area()</code> to an <code>invokevirtual</code> instruction, and the JVM looks up <code>area</code> in a per-class table (a <i>vtable</i>) of the object's real class. When only one class has ever overridden a method, the JIT compiler notices and calls it directly, or inlines it, so overriding usually costs nothing in a running program.
+</Callout>
+
+<Callout kind="cs">
+In C# a method can only be overridden if the parent marks it <code>virtual</code>, and the child must say <code>override</code>. In Java every non-private, non-static method can be overridden unless it's marked <code>final</code>, and <code>@Override</code> is an optional (but strongly recommended) check. C#'s <code>sealed class</code> is Java's <code>final class</code>. Java also has a <code>sealed</code> keyword, but it means something different: a class that lists exactly which subclasses it allows, covered later in this section.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Drink d = new Coffee(...); Coffee overrides describe(). Which describe() runs for d.describe()?", o:["Drink's, because d is a Drink variable","Coffee's, because the object is a Coffee","Both, parent first","It doesn't compile"], a:1, w:"Overridden methods are chosen by the object's real class at run time (dynamic dispatch), not by the variable's type."},
+{q:"What does @Override do?", o:["Makes the method run faster","Makes the method final","Asks javac to check that the method really overrides one from a supertype","Calls the parent's version automatically"], a:2, w:"It's a compile-time check. If the method overrides nothing (a typo, wrong parameter types), you get an error instead of a silent new method."},
+{q:"class Coffee extends Drink, Drink has only Drink(String name), and Coffee's constructor doesn't call super(...). What happens?", o:["Drink's fields stay null","A compile error: javac inserts super() and Drink has no such constructor","It calls Drink(String) with null","It works if Coffee has a no-argument constructor"], a:1, w:"Without an explicit super(...) or this(...), javac adds super(). If the parent has no no-argument constructor, that call doesn't compile, so you must call super(name) yourself."},
+{q:"In new Square(3), in what order do the constructor bodies finish?", o:["Square, Rect, Shape, Object","Object, Shape, Rect, Square","Only Square's runs","Shape, Object, Rect, Square"], a:1, w:"Each constructor calls its parent's first, so the calls go up the chain and the bodies complete from Object downwards. The parent's part is always ready before the child's body runs."},
+{q:"Which is the best reason to prefer composition over extends?", o:["Composition is faster","extends is deprecated in Java 25","A subclass inherits every parent method and depends on the parent's internals, even ones that don't fit","Classes using composition can't have constructors"], a:2, w:"Inheritance exposes every inherited method and ties the child to how the parent works (the LimitedBasket and addAll problem). Composition exposes only what you choose."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Employees and managers
+
+Write `Employee` with a name and a monthly salary, a method `pay()` that returns the salary, and a `toString`. Write `Manager extends Employee` with an extra monthly bonus, overriding `pay()` to add the bonus to `super.pay()`, and overriding `toString`. Put two employees and a manager in one `Employee[]` and print each one and the total payroll.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Payroll">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Employee[] staff = {
+            new Employee("Rafi", 32_000),
+            new Employee("Ana", 35_000),
+            new Manager("Nadia", 50_000, 8_000)
+        };
+        long total = 0;
+        for (Employee e : staff) {
+            System.out.println(e + " is paid " + e.pay());
+            total += e.pay();
+        }
+        System.out.println("payroll " + total);
+    }
+}
+
+class Employee {
+    private final String name;
+    private final long salary;
+
+    Employee(String name, long salary) {
+        this.name = name;
+        this.salary = salary;
+    }
+
+    long pay() { return salary; }
+    String name() { return name; }
+
+    @Override
+    public String toString() { return "Employee " + name; }
+}
+
+class Manager extends Employee {
+    private final long bonus;
+
+    Manager(String name, long salary, long bonus) {
+        super(name, salary);
+        this.bonus = bonus;
+    }
+
+    @Override
+    long pay() { return super.pay() + bonus; }
+
+    @Override
+    public String toString() { return "Manager " + name(); }
+}
+```
+
+```text
+Employee Rafi is paid 32000
+Employee Ana is paid 35000
+Manager Nadia is paid 58000
+payroll 125000
+```
+
+</Run>
+
+`Manager` can't read `salary` directly, because it's private to `Employee`, and it doesn't need to: `super.pay()` gives it the base amount.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Predict the order
+
+Field initialisers run as part of the constructor, straight after the call to `super(...)` returns and before the rest of the body. With that in mind, write down what this program prints, then run it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Order puzzle">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        new C();
+    }
+
+    static String note(String s) {
+        System.out.println(s);
+        return s;
+    }
+}
+
+class A {
+    private String a = Main.note("A field");
+    A() { Main.note("A body"); }
+}
+
+class B extends A {
+    private String b = Main.note("B field");
+    B() {
+        super();
+        Main.note("B body");
+    }
+}
+
+class C extends B {
+    private String c = Main.note("C field");
+    C() { Main.note("C body"); }
+}
+```
+
+```text
+A field
+A body
+B field
+B body
+C field
+C body
+```
+
+</Run>
+
+Each level does "parent first, then my fields, then my body". So A's field and body come first, then B's, then C's. (The unused fields don't trigger a warning; they exist only to print.)
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Add a diamond
+
+Add a `Diamond extends Shape` to the project. A diamond of radius `r` fits in a grid `2r + 1` cells wide and high, centred on cell `(r, r)`, and covers the cells where `|col - r| + |row - r| <= r`. Its area is about `2r²`. Draw one of radius 3 next to a square.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Diamond">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Shape[] shapes = { new Diamond(3), new Square(2) };
+        for (Shape s : shapes) {
+            System.out.println(s);
+            s.draw();
+        }
+    }
+}
+
+class Shape {
+    private final String name;
+    private final char ink;
+
+    protected Shape(String name, char ink) {
+        this.name = name;
+        this.ink = ink;
+    }
+
+    double area() { return 0; }
+    int cols() { return 0; }
+    int rows() { return 0; }
+    boolean covers(int col, int row) { return false; }
+
+    final void draw() {
+        for (int r = 0; r < rows(); r++) {
+            StringBuilder line = new StringBuilder("   ");
+            for (int c = 0; c < cols(); c++) {
+                line.append(covers(c, r) ? ink : '.').append(' ');
+            }
+            System.out.println(line.toString().stripTrailing());
+        }
+    }
+
+    @Override
+    public String toString() { return String.format("%s, area %.2f", name, area()); }
+}
+
+final class Square extends Shape {
+    private final int side;
+
+    Square(int side) {
+        super("square", '@');
+        this.side = side;
+    }
+
+    @Override double area() { return side * side; }
+    @Override int cols() { return side; }
+    @Override int rows() { return side; }
+    @Override boolean covers(int col, int row) { return true; }
+}
+
+final class Diamond extends Shape {
+    private final int radius;
+
+    Diamond(int radius) {
+        super("diamond", '+');
+        this.radius = radius;
+    }
+
+    @Override double area() { return 2.0 * radius * radius; }
+    @Override int cols() { return 2 * radius + 1; }
+    @Override int rows() { return 2 * radius + 1; }
+
+    @Override
+    boolean covers(int col, int row) {
+        return Math.abs(col - radius) + Math.abs(row - radius) <= radius;
+    }
+}
+```
+
+```text
+diamond, area 18.00
+   . . . + . . .
+   . . + + + . .
+   . + + + + + .
+   + + + + + + +
+   . + + + + + .
+   . . + + + . .
+   . . . + . . .
+square, area 4.00
+   @ @
+   @ @
+```
+
+</Run>
+
+`Diamond` didn't touch `Shape` or the drawing loop at all; it only answered the questions `draw()` asks. To keep the solution short, `Square` here extends `Shape` directly instead of going through `Rect`.
+
+</details>
+</div>

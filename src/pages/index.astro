@@ -1,0 +1,99 @@
+---
+import Base from '../layouts/Base.astro';
+import { T, LEVELS, ALL } from '../data/curriculum.js';
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+const steps = [
+  ['Read', 'A short explanation that says why, not just how, with a drawing of the idea.'],
+  ['Run it', 'Every program runs in your browser on a real JDK 25, and you can edit it first.'],
+  ['Check yourself', 'A quick quiz that explains every answer, right or wrong.'],
+  ['Practise', 'Exercises with full solutions you can run and compare against.'],
+  ['Build', 'One small project per lesson that uses everything so far.'],
+];
+const written = ALL.filter((m) => m.lesson).length;
+const beans = (n) => [1, 2, 3, 4].map((k) => k <= n);
+---
+<Base title="Bean to Bytecode: learn Java, from your first line to the JVM">
+  <section class="hero"><div class="wrap hero-g">
+    <div class="hero-l">
+      <p class="eyebrow"><span class="sh">☕</span> Java 25, from <b>Main.java</b> to the JVM</p>
+      <h1>Learn Java from the first sip <em>to the JVM underneath</em></h1>
+      <p class="lede">The course is a menu in seven sections. Foundations, Objects and types, and the standard library take you from your first line to streams and generics. Then come concurrency, networking and databases, a section on what the JVM really does with your code, the tools real teams use, and finally Spring Boot, desktop and Android apps and three capstone projects.</p>
+      <div class="btns">
+        <a class="btn pri" href={`${base}lessons/hello/`}>Start with lesson 1 <span aria-hidden="true">→</span></a>
+        <a class="btn" href={`${base}#track-k`}>Know Java already? Look underneath</a>
+      </div>
+      <dl class="stats">
+        <div><dt>Lessons</dt><dd>{ALL.length}</dd></div>
+        <div><dt>Sections</dt><dd>{T.length}</dd></div>
+        <div><dt>Up to</dt><dd>Java 25 LTS</dd></div>
+      </dl>
+    </div>
+    <div class="hero-r" aria-hidden="true">
+      <svg class="steam" viewBox="0 0 120 70"><path d="M40 66c-10-14 10-22 0-36s8-20 4-28"/><path d="M60 66c-10-14 10-22 0-36s8-20 4-28"/><path d="M80 66c-10-14 10-22 0-36s8-20 4-28"/></svg>
+      <div class="menu" id="menu">
+        <div class="menu-h"><b>Today's pour</b><span>one program, three ways</span></div>
+        <div class="course c-src"><div class="cn">Java<small>you write</small></div><pre><span class="ln"><span class="k">public class</span> <span class="t">Main</span> {'{'}</span>
+<span class="ln">  <span class="k">public static void</span> main(<span class="t">String</span>[] args) {'{'}</span>
+<span class="ln">    <span class="t">System</span>.out.println(<span class="s">"Hello, Java!"</span>);</span>
+<span class="ln">  {'}'}</span>
+<span class="ln">{'}'}</span></pre></div>
+        <div class="course c-bc"><div class="cn">Bytecode<small>javac writes</small></div><pre><span class="ln"><span class="o">getstatic</span>     System.out</span>
+<span class="ln"><span class="o">ldc</span>           <span class="s">"Hello, Java!"</span></span>
+<span class="ln"><span class="o">invokevirtual</span> PrintStream.println</span>
+<span class="ln"><span class="o">return</span></span></pre></div>
+        <div class="course c-asm"><div class="cn">x64<small>the JIT writes</small></div><pre><span class="ln"><span class="o">mov</span>  rsi, [System.out]</span>
+<span class="ln"><span class="o">mov</span>  rdx, <span class="c">"Hello, Java!"</span></span>
+<span class="ln"><span class="o">call</span> PrintStream::println</span>
+<span class="ln"><span class="o">ret</span></span></pre></div>
+        <p class="menu-f">javac makes bytecode; the JVM turns hot code into machine code.</p>
+      </div>
+    </div>
+  </div></section>
+
+  <section class="wrap scorebox">
+    <div class="sb-head">
+      <p class="eyebrow"><span class="sh">☕</span> the roast chart</p>
+      <p class="hint">Each bean is a lesson. The curve climbs from light roast (beginner) to espresso (JVM internals). Tap a bean to jump to it; beans you finish fill in.</p>
+    </div>
+    <div class="scorescroll"><svg id="roast" role="img" aria-label="Course map: seven sections of lessons"></svg></div>
+  </section>
+
+  <section class="how"><div class="wrap">
+    <p class="eyebrow"><span class="sh">☕</span> how every lesson works</p>
+    <ol>{steps.map(([b, t], i) => <li><span class="hn">{i + 1}</span><b>{b}</b>{t}</li>)}</ol>
+  </div></section>
+
+  {T.map((t) => (
+    <section class={`track tr-${t.id}`} id={`track-${t.id}`}><div class="wrap">
+      <div class="thead">
+        <div class="roman" aria-hidden="true">{t.num}</div>
+        <div class="tt">
+          <p class="tlabel">Section {t.num} · {t.tag}</p>
+          <h2>{t.name}</h2>
+          <p>{t.blurb}</p>
+        </div>
+        <div class="prog"><div class="bar"><i></i></div><span class="cnt"></span></div>
+      </div>
+      <div class="mods">
+        {t.mods.map(([id, title, lv, topics, build, lesson, after]) => (
+          <article class={`mod${lesson ? ' ready' : ''}`} id={`m-${id}`} data-lv={lv}>
+            <div class="mtop">
+              <span class="mno">{t.num}.{id.slice(1).padStart(2, '0')}</span>
+              <span class="dyn" title={`${LEVELS[lv][0]}: ${LEVELS[lv][1]}`}>{beans(LEVELS[lv][2]).map((on) => <i class={on ? 'on' : ''}></i>)}</span>
+              <span class="lvn">{LEVELS[lv][0]}</span>
+              {lesson && <span class="chip">lesson ready</span>}
+            </div>
+            <h3>{title}</h3>
+            <p class="tops">{topics}</p>
+            <p class="pj"><b>Build</b> {build}</p>
+            {after && <p class="af">Take after {after}</p>}
+            <div class="act">
+              <button class="done" type="button" data-m={id} aria-pressed="false">Mark done</button>
+              {lesson && <a class="go" href={`${base}lessons/${lesson}/`}>Open lesson →</a>}
+            </div>
+          </article>
+        ))}
+      </div>
+    </div></section>
+  ))}
+</Base>

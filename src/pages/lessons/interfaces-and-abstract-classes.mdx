@@ -1,0 +1,786 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Interfaces and abstract classes"
+track: o
+module: o5
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Inheritance shares code down a family tree. Interfaces share a promise across families. You'll write abstract classes with methods left for children to fill in, declare interfaces with default, static and private methods, implement several interfaces at once, give your own types a natural order with Comparable, and learn how to choose between an interface and an abstract class. The project is a leaderboard whose scoring rule and sorting algorithm can both be swapped without touching the leaderboard."
+next:
+  href: lessons/polymorphism/
+  label: "Next: Polymorphism"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A hole to fill, or a promise to keep
+
+<Fig name="o5-contract" wide caption="An <b>abstract class</b> is a class with a hole in it: fields, a constructor and finished methods, plus an <code>abstract</code> method its children must write. An <b>interface</b> is a promise with no state: any class, from any family, can implement it, and a class can make many such promises." />
+
+Three ideas carry this lesson:
+
+1. **Abstract means unfinished.** An abstract class can't be created with `new`, because some of its methods have no body yet. Its subclasses fill those holes in, and they inherit everything else: fields, constructor logic and finished methods.
+2. **An interface is a type without a family.** `interface Scorer` lists what a scorer can do. A `SpeedScorer`, a `CoinScorer` and a `Player` can all implement it without being related, and code that takes a `Scorer` works with every one of them, including ones written next year.
+3. **Code against the promise, not the class.** A leaderboard that holds a `Scorer` and a `Sorter`, not a `SpeedScorer` and a `BubbleSorter`, can change its behaviour by being handed a different object. That one habit is behind most of the design patterns you'll ever read about.
+
+## <span class="sec-tag">The theory</span>Abstract classes, interfaces and choosing between them
+
+### Abstract classes and abstract methods
+
+In lesson o4 every class in the shape hierarchy could be created, even plain `Shape`, which had to return a made-up area of 0. That's a lie waiting to be believed. Mark the class `abstract` and leave the method without a body:
+
+```java
+abstract class Drink {
+    private final String name;
+
+    protected Drink(String name) { this.name = name; }
+
+    abstract double price();                 // no body: every child must write one
+
+    String label() {                         // a finished method that uses the hole
+        return name + " " + String.format("%.2f", price());
+    }
+}
+
+class Espresso extends Drink {
+    Espresso() { super("Espresso"); }
+    @Override double price() { return 2.50; }
+}
+```
+
+The rules follow from "unfinished":
+
+- `new Drink("x")` is a compile error. You can still declare variables of type `Drink` and create its subclasses.
+- A class with even one abstract method must itself be `abstract`. A subclass that doesn't implement every inherited abstract method must be `abstract` too.
+- An abstract class **can** have fields, constructors (called by `super(...)`), static members and finished methods. That's what makes it more than an interface.
+- An abstract method can't be `private`, `static` or `final`: each of those would stop a subclass from ever providing the body.
+- A class may be `abstract` with no abstract methods at all, purely so nobody creates it directly.
+
+`label()` shows the most common use: the abstract class writes the overall steps and leaves one step open. This is called the **template method** pattern, and you'll see it again in the project.
+
+### Interfaces
+
+An interface lists methods a type promises to have:
+
+```java
+interface Scorer {
+    int score(Round r);        // implicitly public and abstract
+    String name();
+}
+
+class CoinScorer implements Scorer {
+    public int score(Round r) { return r.coins() * 10; }
+    public String name() { return "Coins"; }
+}
+```
+
+Methods in an interface are `public abstract` unless you say otherwise, so the implementing methods must be `public` too (leaving it off is a compile error: you'd be making them *less* visible). An interface can't have instance fields or constructors. A field written in an interface is automatically `public static final`, a constant.
+
+You can't write `new Scorer()`, but `Scorer` is a perfectly good type for variables, parameters, arrays and return values: `Scorer s = new CoinScorer();`. Through `s` you can call only what `Scorer` declares, which is the point: the code using `s` doesn't care which class is behind it.
+
+### Default, static and private interface methods
+
+Since Java 8 an interface can carry code, in three forms:
+
+```java
+interface Scorer {
+    int score(Round r);                                   // abstract, as before
+    default String describe(Round r) { ... }              // body; implementers inherit it
+    static Scorer zero() { return new ZeroScorer(); }     // called as Scorer.zero()
+    private int clamp(int points) { ... }                 // helper for the others (Java 9+)
+}
+```
+
+Program 3 fills in the bodies.
+
+| Kind | Has a body? | Inherited by implementers? | Called as |
+|---|---|---|---|
+| abstract (the normal kind) | no | must be implemented | `s.score(r)` |
+| `default` | yes | yes, may be overridden | `s.describe(r)` |
+| `static` | yes | **no** | `Scorer.zero()` only |
+| `private` | yes | no, only the interface's own methods see it | inside the interface |
+
+**Why defaults exist.** In 2014 the JDK wanted to add `forEach` to `Iterable` and `sort` to `List`. Adding an abstract method would have broken every class anyone had ever written that implemented those interfaces. A default method adds behaviour without breaking anyone, which is why `list.sort(...)` works on your own list classes too. Use defaults for convenience methods built from the abstract ones, not to sneak state into interfaces (they can't hold any).
+
+**Why statics exist.** They keep factory and helper methods next to the type they belong to: `List.of(...)`, `Comparator.naturalOrder()`, `Scorer.zero()`. They are deliberately not inherited, so `CoinScorer.zero()` is a compile error: only `Scorer.zero()` works.
+
+### Implementing several interfaces
+
+A class extends at most one class but may implement any number of interfaces, and an interface may `extend` several others:
+
+```java
+class Player extends Person implements Scorer, Comparable<Player> { ... }
+interface Amphibian extends Swimmer, Walker { }
+```
+
+If two interfaces give the same default method, Java won't guess. Three rules settle it, in order:
+
+1. **The class wins.** A method in the class or one of its superclasses beats any interface default.
+2. **The more specific interface wins.** If `B extends A` and both give a default, `B`'s is used.
+3. **Otherwise you must choose.** The class has to override the method, and it may call one of the defaults by name with `Swimmer.super.move()`.
+
+### Comparable: a natural order
+
+`java.lang.Comparable` is the interface behind `Arrays.sort`, `Collections.sort` and `TreeSet`. It has one method:
+
+```java
+class Player implements Comparable<Player> {
+    String name; int score;
+
+    @Override
+    public int compareTo(Player other) {
+        return Integer.compare(other.score, this.score);   // higher score first
+    }
+}
+```
+
+The `<Player>` says what a player is compared *with*; that's a generic type argument, properly explained in lesson l1. `compareTo` returns a negative number if `this` comes first, zero if they tie, a positive number if `other` comes first. Only the sign matters. A class that implements it has a **natural order**, the order you get when you sort without saying how. `String`, `Integer`, `LocalDate` and many more JDK classes are `Comparable` already.
+
+Use `Integer.compare(a, b)`, not `a - b`. Subtraction looks neat and works for small numbers, then overflows for big ones and returns the wrong sign. Program 5 shows it happening. Sorting by several things in turn, and the separate `Comparator` interface for orders other than the natural one, are lesson o7.
+
+### Interface or abstract class?
+
+| Question | Interface | Abstract class |
+|---|---|---|
+| Can a class have several? | yes | no, one superclass |
+| Can it hold instance fields? | no, constants only | yes |
+| Constructors? | no | yes |
+| Method visibility | public (or private helpers) | any |
+| Unrelated classes can share it? | yes | only by joining its family |
+| Adding a method later | safe with a default | safe with a finished method |
+
+The usual advice, and good advice: **start with an interface.** It costs implementers nothing and leaves them free to extend whatever class they like. Add an abstract class when several implementations would otherwise repeat the same fields and code, and have it implement the interface. The JDK does exactly this: `List` is the interface, `AbstractList` is a helper base class that implements most of it, and `ArrayList` extends `AbstractList`. Code everywhere asks for a `List`, never an `AbstractList`.
+
+<Callout kind="cs">
+C# has the same pair of tools with nearly the same rules, including default interface methods since C# 8. Two differences: Java names interfaces without an <code>I</code> prefix (<code>Comparable</code>, not <code>IComparable</code>), and Java uses one keyword pair, <code>extends</code> for the class and <code>implements</code> for interfaces, where C# puts both after a colon.
+</Callout>
+
+## <span class="sec-tag">The code</span>Holes, promises and orders
+
+An abstract `Drink` with one hole. `label()` is written once in the parent and calls whichever `price()` the real object has.
+
+<Run title="1. An abstract class">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Drink[] order = { new Espresso(), new Latte(1), new Latte(3) };
+        double total = 0;
+        for (Drink d : order) {
+            System.out.println(d.label());
+            total += d.price();
+        }
+        System.out.printf("Total %.2f%n", total);
+    }
+}
+
+abstract class Drink {
+    private final String name;
+
+    protected Drink(String name) {
+        this.name = name;
+    }
+
+    abstract double price();
+
+    String label() {
+        return String.format("%-16s %5.2f", name, price());
+    }
+}
+
+class Espresso extends Drink {
+    Espresso() { super("Espresso"); }
+
+    @Override
+    double price() { return 2.50; }
+}
+
+class Latte extends Drink {
+    private final int shots;
+
+    Latte(int shots) {
+        super("Latte x" + shots);
+        this.shots = shots;
+    }
+
+    @Override
+    double price() { return 3.00 + 0.60 * (shots - 1); }
+}
+```
+
+```text
+Espresso          2.50
+Latte x1          3.00
+Latte x3          4.20
+Total 9.70
+```
+
+</Run>
+
+javac guards the hole from both sides: you can't create the unfinished class, and you can't forget to finish it in a child.
+
+<Run title="2. What javac refuses" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Drink d = new Drink("Mystery");
+        System.out.println(d.price());
+    }
+}
+
+abstract class Drink {
+    final String name;
+    Drink(String name) { this.name = name; }
+    abstract double price();
+}
+
+class Tea extends Drink {
+    Tea() { super("Tea"); }
+}
+```
+
+```text
+Main.java:3: error: Drink is abstract; cannot be instantiated
+        Drink d = new Drink("Mystery");
+                  ^
+Main.java:14: error: Tea is not abstract and does not override abstract method price() in Drink
+class Tea extends Drink {
+^
+2 errors
+```
+
+</Run>
+
+Now an interface with all four kinds of method. `describe` is written once in the interface and every scorer gets it; `clamp` is private, so neither the scorers nor `main` can see it.
+
+<Run title="3. Default, static and private methods">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Round r = new Round(130, 4);
+        Scorer[] scorers = { new SpeedScorer(), new CoinScorer(), Scorer.zero() };
+        for (Scorer s : scorers) {
+            System.out.println(s.describe(r));
+        }
+    }
+}
+
+interface Scorer {
+    int score(Round r);
+    String name();
+
+    default String describe(Round r) {
+        return name() + ": " + clamp(score(r)) + " points";
+    }
+
+    static Scorer zero() {
+        return new ZeroScorer();
+    }
+
+    private int clamp(int points) {
+        return Math.max(0, points);
+    }
+}
+
+class Round {
+    private final int seconds, coins;
+    Round(int seconds, int coins) { this.seconds = seconds; this.coins = coins; }
+    int seconds() { return seconds; }
+    int coins() { return coins; }
+}
+
+class SpeedScorer implements Scorer {
+    public int score(Round r) { return 500 - r.seconds() * 5; }
+    public String name() { return "Speed"; }
+}
+
+class CoinScorer implements Scorer {
+    public int score(Round r) { return r.coins() * 10; }
+    public String name() { return "Coins"; }
+}
+
+class ZeroScorer implements Scorer {
+    public int score(Round r) { return 0; }
+    public String name() { return "Practice"; }
+    @Override public String describe(Round r) { return "Practice round, not scored"; }
+}
+```
+
+```text
+Speed: 0 points
+Coins: 40 points
+Practice round, not scored
+```
+
+</Run>
+
+The speed score came out as 500 - 650 = -150, and the default method's private helper turned it into 0. `ZeroScorer` replaced the default with its own `describe`.
+
+A duck can swim and fly. Both interfaces offer a default `move()`, so `Duck` must pick; a `Penguin` gets its `move()` from its superclass, because the class always wins.
+
+<Run title="4. Several interfaces and clashing defaults">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Duck duck = new Duck();
+        Penguin penguin = new Penguin();
+        System.out.println("Duck:    " + duck.move());
+        System.out.println("Penguin: " + penguin.move());
+
+        Swimmer[] pond = { duck, penguin };
+        for (Swimmer s : pond) {
+            System.out.println("In the pond: " + s.swim());
+        }
+        Flyer f = duck;          // the same duck, seen as a Flyer
+        System.out.println("In the air: " + f.move());
+    }
+}
+
+interface Swimmer {
+    default String move() { return "paddle"; }
+    default String swim() { return getClass().getSimpleName() + " swims"; }
+}
+
+interface Flyer {
+    default String move() { return "flap"; }
+}
+
+class Duck implements Swimmer, Flyer {
+    @Override
+    public String move() {                       // required: the defaults clash
+        return Flyer.super.move() + " or " + Swimmer.super.move();
+    }
+}
+
+class Bird {
+    public String move() { return "hop"; }
+}
+
+class Penguin extends Bird implements Swimmer { }
+```
+
+```text
+Duck:    flap or paddle
+Penguin: hop
+In the pond: Duck swims
+In the pond: Penguin swims
+In the air: flap or paddle
+```
+
+</Run>
+
+Delete the `move()` in `Duck` and javac stops with "types Swimmer and Flyer are incompatible", naming the clashing method. `Penguin` needs nothing: `Bird.move()` beats `Swimmer`'s default.
+
+`Comparable` gives `Player` a natural order, so `Arrays.sort` knows what to do with an array of players. The second half shows why `a - b` is a trap.
+
+<Run title="5. Comparable, and the subtraction trap">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        Player[] team = {
+            new Player("Rafi", 320), new Player("Ana", 410),
+            new Player("Tom", 320), new Player("Nadia", 150),
+        };
+        Arrays.sort(team);
+        System.out.println(Arrays.toString(team));
+
+        int big = 2_000_000_000, small = -2_000_000_000;
+        System.out.println("big - small = " + (big - small) + " (should be positive)");
+        System.out.println("Integer.compare = " + Integer.compare(big, small));
+    }
+}
+
+class Player implements Comparable<Player> {
+    final String name;
+    final int score;
+
+    Player(String name, int score) { this.name = name; this.score = score; }
+
+    @Override
+    public int compareTo(Player other) {
+        int byScore = Integer.compare(other.score, score);   // high scores first
+        return byScore != 0 ? byScore : name.compareTo(other.name);
+    }
+
+    @Override
+    public String toString() { return name + " " + score; }
+}
+```
+
+```text
+[Ana 410, Rafi 320, Tom 320, Nadia 150]
+big - small = -294967296 (should be positive)
+Integer.compare = 1
+```
+
+</Run>
+
+Rafi and Tom tie on 320, so the name decides. `big - small` is 4 billion, more than an `int` holds, so it wraps round to a negative number: a comparator written with subtraction would sort these two the wrong way round.
+
+<Callout kind="core">
+An abstract class compiles to an ordinary <code>.class</code> file with the <code>ACC_ABSTRACT</code> flag set; an interface gets <code>ACC_INTERFACE</code> too. A default method is stored in the interface's class file with its bytecode, and calls through an interface type use the <code>invokeinterface</code> instruction. When the JVM resolves such a call and the object's class has no method of that name, it looks in the interfaces and runs the default body. That's how an interface can gain a method without the classes that implement it being recompiled.
+</Callout>
+
+## <span class="sec-tag">The project</span>Swappable sorting and scoring strategies
+
+A leaderboard that knows nothing about how points are worked out or how the list is sorted. It holds a `Scorer` and a `Sorter`, both interfaces. Three scorers and three sorters plug in; two of the sorters share an abstract base class that counts comparisons.
+
+<Run title="6. A leaderboard with pluggable strategies">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    static final String[] NAMES = { "Mahin", "Rafi", "Ana", "Nadia", "Tom" };
+    static final Round[] ROUNDS = {
+        new Round(95, 40), new Round(70, 12), new Round(120, 55),
+        new Round(88, 30), new Round(70, 25),
+    };
+
+    public static void main(String[] args) {
+        Scorer speed = new SpeedScorer(), coins = new CoinScorer();
+        Scorer[] scorers = { speed, coins, Scorer.average(speed, coins) };
+        for (Scorer s : scorers) show(s, new InsertionSorter());
+
+        System.out.println("Same scorer, three sorting algorithms:");
+        Sorter[] sorters = { new BubbleSorter(), new InsertionSorter(), new JdkSorter() };
+        for (Sorter so : sorters) {
+            Entry[] board = rank(coins, so);
+            System.out.println("  " + so.name() + so.stats() + ": winner " + board[0]);
+        }
+    }
+
+    static Entry[] rank(Scorer scorer, Sorter sorter) {
+        Entry[] board = new Entry[NAMES.length];
+        for (int i = 0; i < board.length; i++) {
+            board[i] = new Entry(NAMES[i], scorer.score(ROUNDS[i]));
+        }
+        sorter.sort(board);
+        return board;
+    }
+
+    static void show(Scorer scorer, Sorter sorter) {
+        Entry[] board = rank(scorer, sorter);
+        System.out.println(scorer.name() + " (" + sorter.name() + sorter.stats() + ")");
+        for (int i = 0; i < board.length; i++) System.out.println("  " + (i + 1) + ". " + board[i]);
+    }
+}
+
+class Round {
+    final int seconds, coins;
+    Round(int seconds, int coins) { this.seconds = seconds; this.coins = coins; }
+}
+
+class Entry implements Comparable<Entry> {
+    final String name; final int points;
+    Entry(String name, int points) { this.name = name; this.points = points; }
+    public int compareTo(Entry o) {
+        int c = Integer.compare(o.points, points);
+        return c != 0 ? c : name.compareTo(o.name);
+    }
+    @Override public String toString() { return String.format("%-6s %4d", name, points); }
+}
+
+interface Scorer {
+    int score(Round r);
+    String name();
+    static Scorer average(Scorer a, Scorer b) { return new AverageScorer(a, b); }
+}
+
+class SpeedScorer implements Scorer {
+    public int score(Round r) { return 1000 - r.seconds * 5; }
+    public String name() { return "Speed"; }
+}
+
+class CoinScorer implements Scorer {
+    public int score(Round r) { return r.coins * 10; }
+    public String name() { return "Coins"; }
+}
+
+class AverageScorer implements Scorer {
+    private final Scorer a, b;
+    AverageScorer(Scorer a, Scorer b) { this.a = a; this.b = b; }
+    public int score(Round r) { return (a.score(r) + b.score(r)) / 2; }
+    public String name() { return "Average of " + a.name() + " and " + b.name(); }
+}
+
+interface Sorter {
+    void sort(Entry[] board);
+    String name();
+    default String stats() { return ""; }
+}
+
+class JdkSorter implements Sorter {
+    public void sort(Entry[] board) { Arrays.sort(board); }
+    public String name() { return "Arrays.sort"; }
+}
+
+abstract class CountingSorter implements Sorter {
+    private int comparisons;
+
+    public final void sort(Entry[] board) {      // template method: count, then sort
+        comparisons = 0;
+        doSort(board);
+    }
+
+    protected abstract void doSort(Entry[] board);
+
+    protected final boolean before(Entry x, Entry y) {
+        comparisons++;
+        return x.compareTo(y) < 0;
+    }
+
+    @Override public String stats() { return ", " + comparisons + " comparisons"; }
+}
+
+class BubbleSorter extends CountingSorter {
+    protected void doSort(Entry[] a) {
+        for (int end = a.length - 1; end > 0; end--)
+            for (int i = 0; i < end; i++)
+                if (before(a[i + 1], a[i])) { Entry t = a[i]; a[i] = a[i + 1]; a[i + 1] = t; }
+    }
+    public String name() { return "bubble sort"; }
+}
+
+class InsertionSorter extends CountingSorter {
+    protected void doSort(Entry[] a) {
+        for (int i = 1; i < a.length; i++)
+            for (int j = i; j > 0 && before(a[j], a[j - 1]); j--) {
+                Entry t = a[j]; a[j] = a[j - 1]; a[j - 1] = t;
+            }
+    }
+    public String name() { return "insertion sort"; }
+}
+```
+
+```text
+Speed (insertion sort, 9 comparisons)
+  1. Rafi    650
+  2. Tom     650
+  3. Nadia   560
+  4. Mahin   525
+  5. Ana     400
+Coins (insertion sort, 7 comparisons)
+  1. Ana     550
+  2. Mahin   400
+  3. Nadia   300
+  4. Tom     250
+  5. Rafi    120
+Average of Speed and Coins (insertion sort, 8 comparisons)
+  1. Ana     475
+  2. Mahin   462
+  3. Tom     450
+  4. Nadia   430
+  5. Rafi    385
+Same scorer, three sorting algorithms:
+  bubble sort, 10 comparisons: winner Ana     550
+  insertion sort, 7 comparisons: winner Ana     550
+  Arrays.sort: winner Ana     550
+```
+
+</Run>
+
+Things worth noticing:
+
+- **`Main` never names a concrete strategy inside `rank` or `show`.** They take a `Scorer` and a `Sorter`. Adding a "fewest deaths" scorer or a merge sort means writing one new class; the leaderboard code doesn't change.
+- **`Scorer.average` is a static factory.** It builds a new scorer out of two others, and the caller doesn't need to know a class called `AverageScorer` exists. The JDK does the same with `List.of` and `Comparator.naturalOrder`.
+- **The abstract class sits between the interface and the classes.** `CountingSorter` implements `Sorter`, keeps the comparison counter (state, which an interface can't hold) and fixes the steps in a `final` `sort` method. Its children write only `doSort` and `name`. `JdkSorter` skips the abstract class entirely and still fits, because the leaderboard asks for the interface.
+- **`stats()` is a default method.** Sorters that don't count anything inherit the empty string; `CountingSorter` overrides it with its count. Insertion sort needed 7 to 9 comparisons depending on how mixed up the entries started; this bubble sort always makes 10 on five entries. The gap grows fast on longer lists, which is why the JDK's own sort is cleverer than either.
+- **`Entry` is `Comparable`,** so `Arrays.sort` and the hand-written sorters agree on the order without being told: points descending, then name.
+
+<Callout kind="tip">
+This shape, an interface for each decision that might change and an object passed in to make it, is called the <b>strategy pattern</b>. You'll meet it in the JDK as <code>Comparator</code>, in Spring as injected services, and in games as AI behaviours. When you catch yourself writing <code>if (mode == 1) ... else if (mode == 2)</code> in several places, a strategy interface usually tidies it.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which of these can an abstract class have that an interface cannot?", o:["Static methods","Instance fields and constructors","Methods with bodies","Constants"], a:1, w:"Interfaces can have static methods, default methods with bodies and constants, but no instance fields and no constructors. Those belong to abstract classes."},
+{q:"class Tea extends Drink {} where Drink declares abstract double price(). What happens?", o:["Tea inherits a price() that returns 0","Tea compiles, but calling price() throws an exception","Compile error: Tea is not abstract and does not override price()","Tea becomes abstract automatically"], a:2, w:"A concrete class must implement every inherited abstract method. Either write price() or mark Tea abstract yourself; javac never does it for you."},
+{q:"Interface Scorer has static Scorer zero(). CoinScorer implements Scorer. Which call compiles?", o:["CoinScorer.zero()","new CoinScorer().zero()","Scorer.zero()","All three"], a:2, w:"Static interface methods are not inherited by implementing classes. They are called only through the interface's own name."},
+{q:"Duck implements Swimmer and Flyer, and both give a default String move(). Duck does not declare move(). What happens?", o:["Swimmer's wins because it is listed first","Flyer's wins because it is listed last","Compile error: Duck must override move() to resolve the clash","Both run, one after the other"], a:2, w:"Java refuses to guess. Duck must override move(), and may call Swimmer.super.move() or Flyer.super.move() inside it."},
+{q:"Why is return this.score - other.score; a risky compareTo?", o:["Subtraction is slower than Integer.compare","It returns a double","With large values the subtraction overflows and returns the wrong sign","compareTo must return only -1, 0 or 1"], a:2, w:"int subtraction wraps around past about 2.1 billion. Integer.compare never overflows. And compareTo may return any negative or positive number; only the sign matters."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A café payroll
+
+Write an abstract class `Employee` with a `name` field, a constructor, an abstract method `double weeklyPay()` and a finished method `payslip()` that returns the name and pay lined up. Add `Barista` (paid per hour, with hours and a rate) and `Manager` (a fixed yearly salary divided by 52). Print a payslip for three people from an `Employee[]`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Payroll">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Employee[] staff = {
+            new Barista("Rafi", 30, 12.50), new Barista("Ana", 18, 13.00),
+            new Manager("Nadia", 41_600),
+        };
+        for (Employee e : staff) System.out.println(e.payslip());
+    }
+}
+
+abstract class Employee {
+    private final String name;
+    protected Employee(String name) { this.name = name; }
+    abstract double weeklyPay();
+    String payslip() { return String.format("%-8s %8.2f", name, weeklyPay()); }
+}
+
+class Barista extends Employee {
+    private final int hours;
+    private final double rate;
+    Barista(String name, int hours, double rate) {
+        super(name);
+        this.hours = hours;
+        this.rate = rate;
+    }
+    @Override double weeklyPay() { return hours * rate; }
+}
+
+class Manager extends Employee {
+    private final double salary;
+    Manager(String name, double salary) { super(name); this.salary = salary; }
+    @Override double weeklyPay() { return salary / 52; }
+}
+```
+
+```text
+Rafi       375.00
+Ana        234.00
+Nadia      800.00
+```
+
+</Run>
+
+`payslip()` is written once and works for every kind of employee, including ones you add later.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Discounts as an interface
+
+Declare `interface Discount` with an abstract `double apply(double price)`, a default method `String explain(double price)` that returns something like `4.00 -> 3.20`, and a static factory `none()` that returns a discount that changes nothing. Implement `StudentDiscount` (20% off) and `HappyHour` (1.00 off, never below 0). Apply each to a 4.00 drink.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Discounts">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Discount[] offers = { new StudentDiscount(), new HappyHour(), Discount.none() };
+        for (Discount d : offers) {
+            System.out.println(d.getClass().getSimpleName() + ": " + d.explain(4.00));
+        }
+    }
+}
+
+interface Discount {
+    double apply(double price);
+
+    default String explain(double price) {
+        return String.format("%.2f -> %.2f", price, apply(price));
+    }
+
+    static Discount none() { return new NoDiscount(); }
+}
+
+class StudentDiscount implements Discount {
+    public double apply(double price) { return price * 0.8; }
+}
+
+class HappyHour implements Discount {
+    public double apply(double price) { return Math.max(0, price - 1.00); }
+}
+
+class NoDiscount implements Discount {
+    public double apply(double price) { return price; }
+}
+```
+
+```text
+StudentDiscount: 4.00 -> 3.20
+HappyHour: 4.00 -> 3.00
+NoDiscount: 4.00 -> 4.00
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A playlist in natural order
+
+Make a `Track` class with a title and a length in seconds that implements `Comparable<Track>`: shorter tracks first, and tracks of the same length in title order. Sort an array of five tracks with `Arrays.sort` and print them as `m:ss title`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Sorted playlist">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        Track[] list = {
+            new Track("Morning Brew", 214), new Track("Espresso", 158), new Track("Cold Brew", 214),
+            new Track("Latte Art", 301), new Track("Decaf", 95),
+        };
+        Arrays.sort(list);
+        for (Track t : list) System.out.println(t);
+    }
+}
+
+class Track implements Comparable<Track> {
+    private final String title;
+    private final int seconds;
+
+    Track(String title, int seconds) { this.title = title; this.seconds = seconds; }
+
+    @Override
+    public int compareTo(Track other) {
+        int c = Integer.compare(seconds, other.seconds);
+        return c != 0 ? c : title.compareTo(other.title);
+    }
+
+    @Override
+    public String toString() {
+        return String.format("%d:%02d %s", seconds / 60, seconds % 60, title);
+    }
+}
+```
+
+```text
+1:35 Decaf
+2:38 Espresso
+3:34 Cold Brew
+3:34 Morning Brew
+5:01 Latte Art
+```
+
+</Run>
+
+Cold Brew and Morning Brew are both 3:34, so the title breaks the tie.
+
+</details>
+</div>

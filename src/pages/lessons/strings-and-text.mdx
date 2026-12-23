@@ -1,0 +1,779 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Strings and text"
+track: f
+module: f6
+meta: about 70 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Almost every program reads, builds or prints text. In Java text is a String: an immutable object that you reach through a reference, which explains both why == lets you down and why building text in a loop needs a StringBuilder. You'll learn the methods you'll use every day, text blocks for multi-line text, String.format, formatted and printf, and how char, code points and Unicode fit together. The project is a text statistics tool that counts words and sentences and finds the most common words."
+next:
+  href: lessons/arrays/
+  label: "Next: Arrays"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Objects, references and chars
+
+<Fig name="f6-strings" wide caption="Left: two literals share one pooled object, while <code>new String</code> makes another, so <code>==</code> (same object?) and <code>equals</code> (same text?) disagree. Top right: a method like <code>toUpperCase</code> returns a new string; the original never changes. Bottom right: a String is a sequence of 16-bit <b>chars</b>, and characters outside the basic range, like emoji, take two." />
+
+Three ideas carry this lesson:
+
+1. **A String is an object, so compare it with `equals`.** A `String` variable holds a reference to a string object. `==` asks "are these the same object?", which is sometimes true by luck and sometimes not. `equals` asks "do they hold the same text?", which is nearly always the question you mean.
+2. **Strings never change.** Every method that seems to change a string, such as `toUpperCase`, `replace` or `trim`, returns a new string and leaves the original alone. That makes strings safe to share, and it's why building a long text piece by piece needs a `StringBuilder`.
+3. **A `char` is a UTF-16 code unit, not always a whole character.** Letters from most languages fit in one `char`. Emoji and some rarer scripts need two. `length()` counts `char`s; when you care about real characters, work with *code points*.
+
+## <span class="sec-tag">The theory</span>Working with text
+
+### Strings are immutable objects
+
+`String` is a class in `java.lang`, and a string literal like `"latte"` creates a `String` object. Unlike other objects, strings get special treatment from the language: literals in quotes, and `+` to join them.
+
+Once made, a string's contents can never change. There is no method that alters a string in place:
+
+```java
+String drink = "latte";
+drink.toUpperCase();              // makes "LATTE" and throws it away
+System.out.println(drink);        // latte
+drink = drink.toUpperCase();      // keep the new string: the variable now points at it
+```
+
+Why design it that way? Because immutable values are safe to share. Two variables, two threads, or a `HashMap` key can all refer to one string with no risk that someone changes it underneath them. The JVM can keep one copy of each literal in the **string pool** and hand it to every piece of code that uses that literal. A string can remember its hash code once it's computed. And a file name or a password check can't be altered after it has been checked.
+
+### == versus equals
+
+Because a `String` variable holds a reference, `==` compares references: are these the same object? Two strings with the same text may or may not be the same object:
+
+```java
+String a = "latte";
+String b = "latte";               // the same pooled object as a
+String c = new String("latte");   // a brand-new object
+String d = "lat" + "te";          // worked out at compile time: pooled too
+String e = a.substring(0, 3) + "te";  // built at run time: a new object
+
+a == b        // true
+a == c        // false
+a == e        // false
+a.equals(c)   // true
+a.equals(e)   // true
+```
+
+The rule is simple: **compare strings with `equals`**. `==` happens to work for literals, which is why the bug survives quick tests and then fails on text that came from the keyboard, a file or a calculation. Related methods:
+
+| Method | Answers |
+|---|---|
+| `a.equals(b)` | same text, exactly? |
+| `a.equalsIgnoreCase(b)` | same text, ignoring upper and lower case? |
+| `a.compareTo(b)` | which comes first in dictionary order? (negative, 0 or positive) |
+| `a.isEmpty()`, `a.isBlank()` | no characters? only whitespace? |
+| `"yes".equals(answer)` | safe even when `answer` is `null` |
+
+Calling a method on `null` throws a `NullPointerException`, so `answer.equals("yes")` crashes when `answer` is `null` while `"yes".equals(answer)` returns `false`. `compareTo` compares `char` codes, so all upper-case letters come before lower-case ones: `"Zebra".compareTo("apple")` is negative.
+
+### The methods you'll use every day
+
+Positions in a string start at 0. Methods that take a range use a start that is included and an end that is excluded, so `substring(2, 5)` gives the characters at 2, 3 and 4, and the length of the result is always `end - start`.
+
+| Task | Method | `"Flat white"` gives |
+|---|---|---|
+| length | `length()` | `10` |
+| one character | `charAt(5)` | `'w'` |
+| find | `indexOf("white")`, `indexOf('a')`, `lastIndexOf('t')` | `5`, `2`, `8` |
+| test | `contains("at")`, `startsWith("Fl")`, `endsWith("e")` | `true` each |
+| cut | `substring(5)`, `substring(0, 4)` | `"white"`, `"Flat"` |
+| case | `toUpperCase()`, `toLowerCase()` | `"FLAT WHITE"`, `"flat white"` |
+| tidy | `strip()`, `stripLeading()`, `stripTrailing()` | spaces removed from the ends |
+| change | `replace("white", "black")` | `"Flat black"` |
+| split | `split(" ")` | an array `["Flat", "white"]` |
+| join | `String.join("-", "a", "b")` | `"a-b"` |
+| repeat | `"ab".repeat(3)` | `"ababab"` |
+| convert | `String.valueOf(42)`, `Integer.parseInt("42")`, `Double.parseDouble("3.2")` | text to number and back |
+
+`indexOf` returns -1 when it finds nothing, so always check before you use the result as a position. `strip()` understands all Unicode spaces; the older `trim()` only removes characters with codes up to 32. Prefer `strip`.
+
+`split` takes a **regular expression**, a small pattern language, not plain text. Most characters mean themselves, but `.` means "any character", `|` means "or" and `+` means "one or more". So `"3.20".split(".")` gives an empty array, and you need `split("\\.")`. Two patterns are worth knowing now: `"\\s+"` matches any run of whitespace, and `"[^a-z]+"` matches any run of characters that are *not* the letters a to z. Section 3 covers regular expressions properly.
+
+### StringBuilder
+
+Since strings can't change, `s += "x"` makes a new string each time, copying everything that's already there. In a loop that builds a long text, the work grows with the square of the length: 10,000 additions copy about 50 million characters.
+
+`StringBuilder` is a *mutable* sequence of characters made for building text. It has spare room inside, so `append` usually only writes the new characters:
+
+```java
+StringBuilder sb = new StringBuilder();
+for (int i = 1; i <= 3; i++) {
+    sb.append("Cup ").append(i).append('\n');   // append returns the builder, so calls chain
+}
+String result = sb.toString();
+```
+
+It also has `insert(index, text)`, `reverse()`, `deleteCharAt(index)`, `setCharAt(index, c)`, `setLength(n)` and `length()`. Call `toString()` at the end to get an ordinary `String`.
+
+You don't need `StringBuilder` for a single expression like `"Total: " + total + " cups"`: the compiler already turns that into one efficient operation. Use it when text is built up across a loop or across several methods.
+
+### Text blocks
+
+A text block, available since Java 15, is a multi-line string between triple quotes. The opening `"""` must be followed by a new line:
+
+```java
+String menu = """
+        Espresso   2.50
+        Latte      3.20
+        Mocha      3.60
+        """;
+```
+
+The compiler removes the indentation that all the lines share, using the leftmost line *including the closing `"""`* as the margin. So you can indent a text block to match your code without that indentation ending up in the string. A closing `"""` on its own line adds a final line break; put it straight after the last word to leave it out. Inside a text block, quotes need no escaping, a `\` at the end of a line joins it to the next one, and `\s` keeps a space that would otherwise be stripped from the end of a line.
+
+Text blocks are perfect for JSON, SQL, HTML and messages, and they combine well with `formatted`, below.
+
+### format, formatted and printf
+
+Three ways to fill a template with values, all using the same **format specifiers**:
+
+```java
+String a = String.format("%s owes %.2f", "Rafi", 4.5);
+String b = "%s owes %.2f".formatted("Rafi", 4.5);      // Java 15+, reads well
+System.out.printf("%s owes %.2f%n", "Rafi", 4.5);      // prints straight away
+```
+
+| Specifier | Meaning | Example | Gives |
+|---|---|---|---|
+| `%s` | any value as text | `%s`, `"latte"` | `latte` |
+| `%d` | whole number | `%d`, `42` | `42` |
+| `%f`, `%.2f` | decimal, 6 or 2 places, rounded | `%.2f`, `3.14159` | `3.14` |
+| `%e` | scientific | `%.2e`, `1234.5` | `1.23e+03` |
+| `%,d` | grouped thousands | `%,d`, `1234567` | `1,234,567` |
+| `%8s`, `%-8s` | width 8, right or left aligned | `%-8s\|`, `"tea"` | `tea     \|` |
+| `%05d` | pad with zeros | `%05d`, `42` | `00042` |
+| `%x`, `%c`, `%b` | hex, char, boolean | `%x`, `255` | `ff` |
+| `%n`, `%%` | line break, a literal % | | |
+
+The decimal point and thousands separator come from your computer's **locale**: on a German machine `%.2f` prints `3,14`. When output will be read by another program, pass a locale explicitly: `String.format(Locale.ROOT, "%.2f", x)`. A wrong type is a runtime error, not a compile error: `String.format("%d", 3.5)` throws `IllegalFormatConversionException`.
+
+### char, code points and Unicode
+
+**Unicode** gives every character in every writing system a number called a **code point**, written like U+0041 for `A` or U+00E9 for `é`. There are over a million possible code points. Java was designed when Unicode fitted in 16 bits, so a `char` is 16 bits. When Unicode grew, Java adopted **UTF-16**: code points up to U+FFFF take one `char`, and higher ones (most emoji, many historic scripts, some Chinese characters) take two, called a **surrogate pair**.
+
+So in Java, `length()` counts `char`s, not characters. `"café"` has length 4; a single smiling-face emoji has length 2. Most of the time this doesn't matter, but when it does, use the code point methods:
+
+| You want | Use |
+|---|---|
+| the number of real characters | `s.codePointCount(0, s.length())` |
+| each real character | `s.codePoints()` (a stream of `int`s) |
+| the code point at a position | `s.codePointAt(i)` |
+| a string from a code point | `Character.toString(0x1F600)` |
+| a character's official name | `Character.getName(codePoint)` |
+| letter? digit? space? | `Character.isLetter`, `isDigit`, `isWhitespace` (also take code points) |
+
+Two more Unicode facts trip people up. Case conversion can change a string's length: the German `"straße".toUpperCase()` is `"STRASSE"`. And it depends on the locale: in Turkish, the lower case of `I` is a dotless `ı`. For identifiers, keys and file names, use `toUpperCase(Locale.ROOT)` so the result is the same on every computer.
+
+You can write any character in Java source with a `\u` escape, such as `"caf\u00e9"`. The programs below use escapes and print code point *numbers* rather than the characters themselves, because whether a terminal can show `é` or an emoji depends on its settings, not on Java.
+
+<Callout kind="cs">
+In C#, <code>==</code> on two <code>string</code>s compares their text, because C# overloads the operator. Java has no operator overloading, so <code>==</code> on strings always compares references. This is the single most common bug for C# developers writing Java: use <code>equals</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Strings in action
+
+References, the pool, and the right way to compare. Every line of output here is worth predicting before you run it.
+
+<Run title="1. Immutability, == and equals">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String drink = "latte";
+        drink.toUpperCase();
+        System.out.println(drink);
+        drink = drink.toUpperCase();
+        System.out.println(drink);
+
+        String a = "latte";
+        String b = "latte";
+        String c = new String("latte");
+        String d = "lat" + "te";
+        String part = "lat";
+        String e = part + "te";
+        System.out.println("a == b " + (a == b));
+        System.out.println("a == c " + (a == c));
+        System.out.println("a == d " + (a == d));
+        System.out.println("a == e " + (a == e));
+        System.out.println("a.equals(e) " + a.equals(e));
+        System.out.println("a == e.intern() " + (a == e.intern()));
+
+        System.out.println("LATTE".equalsIgnoreCase(a));
+        System.out.println("apple".compareTo("banana") + " " + "Zebra".compareTo("apple"));
+
+        String answer = null;
+        System.out.println("yes".equals(answer));
+    }
+}
+```
+
+```text
+latte
+LATTE
+a == b true
+a == c false
+a == d true
+a == e false
+a.equals(e) true
+a == e.intern() true
+true
+-1 -7
+false
+```
+
+</Run>
+
+`d` is pooled because `"lat" + "te"` is a constant expression that javac joins at compile time. `e` is joined at run time from a variable, so it's a new object, and `==` says `false` although the text is identical. `intern()` returns the pooled copy of a string's text, which is why the last `==` is `true`; you'll rarely need it, but it explains the pool. The final line would have thrown a `NullPointerException` written the other way round.
+
+The everyday methods on one order line:
+
+<Run title="2. Common String methods">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String raw = "   Flat white, oat milk, extra hot   ";
+        String order = raw.strip();
+        System.out.println("[" + order + "] length " + order.length());
+        System.out.println(order.charAt(0) + " " + order.charAt(order.length() - 1));
+        System.out.println(order.indexOf("oat") + " " + order.indexOf("soy")
+                + " " + order.indexOf(',') + " " + order.lastIndexOf(','));
+        System.out.println(order.contains("milk") + " " + order.startsWith("Flat")
+                + " " + order.endsWith("cold"));
+        System.out.println(order.substring(0, 10));
+        System.out.println(order.substring(order.lastIndexOf(',') + 2));
+        System.out.println(order.toUpperCase());
+        System.out.println(order.replace("oat", "soy"));
+        System.out.println("ab".repeat(3) + " " + "".isEmpty() + " " + "  ".isBlank());
+
+        String[] parts = order.split(",\\s*");
+        System.out.println(parts.length + " parts: " + String.join(" | ", parts));
+
+        int cups = Integer.parseInt("12");
+        double price = Double.parseDouble("3.20");
+        String text = String.valueOf(cups * price);
+        System.out.println(text + " has " + text.length() + " characters");
+    }
+}
+```
+
+```text
+[Flat white, oat milk, extra hot] length 31
+F t
+12 -1 10 20
+true true false
+Flat white
+extra hot
+FLAT WHITE, OAT MILK, EXTRA HOT
+Flat white, soy milk, extra hot
+ababab true true
+3 parts: Flat white | oat milk | extra hot
+38.400000000000006 has 18 characters
+```
+
+</Run>
+
+`split(",\\s*")` splits on a comma followed by any amount of whitespace, so the parts come out without leading spaces. `"".isEmpty()` is `true`, and so is `"  ".isBlank()`, while `"  ".isEmpty()` would be `false`. The last line is lesson 2 again: `String.valueOf` shows every digit of the `double` 12 × 3.20, which is why prices belong in cents or `BigDecimal`.
+
+Building text with `StringBuilder`, including the methods `String` doesn't have:
+
+<Run title="3. StringBuilder">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        StringBuilder receipt = new StringBuilder();
+        String[] items = {"Espresso", "Croissant", "Mocha"};
+        int[] pence = {250, 275, 360};
+        int total = 0;
+        for (int i = 0; i < items.length; i++) {
+            receipt.append(i + 1).append(". ").append(items[i]).append('\n');
+            total += pence[i];
+        }
+        receipt.insert(0, "== Bean Bar ==\n");
+        receipt.append("Total ").append(total / 100).append('.').append(total % 100);
+        System.out.println(receipt);
+
+        StringBuilder word = new StringBuilder("stressed");
+        System.out.println(word.reverse());
+
+        StringBuilder code = new StringBuilder("ABC-123-X");
+        code.deleteCharAt(3);
+        code.setCharAt(0, 'Z');
+        System.out.println(code + " length " + code.length());
+
+        StringBuilder csv = new StringBuilder();
+        for (String item : items) {
+            if (!csv.isEmpty()) {
+                csv.append(',');
+            }
+            csv.append(item.toLowerCase());
+        }
+        System.out.println(csv);
+    }
+}
+```
+
+```text
+== Bean Bar ==
+1. Espresso
+2. Croissant
+3. Mocha
+Total 8.85
+desserts
+ZBC123-X length 8
+espresso,croissant,mocha
+```
+
+</Run>
+
+`System.out.println(receipt)` prints the builder by calling its `toString()` for you. `append` returns the same builder, so calls chain on one line, while `setCharAt` returns nothing and has to stand alone. `reverse` turns "stressed" into "desserts". The CSV loop shows a common pattern: add the separator before every item except the first.
+
+Text blocks and formatting. The menu text block is indented to match the code, but the output isn't, because the closing `"""` sets the margin:
+
+<Run title="4. Text blocks and formatting">
+
+```java
+import java.util.Locale;
+
+public class Main {
+    public static void main(String[] args) {
+        String menu = """
+                Espresso   2.50
+                Latte      3.20
+                  "Seasonal" special \
+                on request
+                """;
+        System.out.print(menu);
+
+        String card = """
+                Name:  %s
+                Cups:  %d
+                Spent: %.2f
+                """.formatted("Nadia", 14, 41.5);
+        System.out.print(card);
+
+        System.out.println(String.format("[%8s] [%-8s] [%05d]", "tea", "tea", 42));
+        System.out.printf("%,d beans, %.3e grams, %x in hex, %c, %b, 100%%%n",
+                1234567, 1234.5, 255, 'J', true);
+        double big = 1234.5;
+        System.out.println(String.format(Locale.UK, "%,.2f", big));
+        System.out.println(String.format(Locale.GERMANY, "%,.2f", big));
+        System.out.println(String.format(Locale.ROOT, "%.2f", 2.0 / 3));
+    }
+}
+```
+
+```text
+Espresso   2.50
+Latte      3.20
+  "Seasonal" special on request
+Name:  Nadia
+Cups:  14
+Spent: 41.50
+[     tea] [tea     ] [00042]
+1,234,567 beans, 1.235e+03 grams, ff in hex, J, true, 100%
+1,234.50
+1.234,50
+0.67
+```
+
+</Run>
+
+The `\` at the end of the third menu line joins it to the next one, and the two extra spaces before `"Seasonal"` survive because that line is indented further than the margin. The last three lines show why locales matter: the same number prints with a comma or a dot depending on the country.
+
+Characters and code points. The string holds "café" and a smiling-face emoji, written with `\u` escapes, and the program prints numbers and names rather than the characters themselves:
+
+<Run title="5. char, code points and Unicode">
+
+```java
+import java.util.Locale;
+
+public class Main {
+    public static void main(String[] args) {
+        String s = "caf\u00e9" + Character.toString(0x1F600);
+        System.out.println("length " + s.length()
+                + ", code points " + s.codePointCount(0, s.length()));
+
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            System.out.printf("char %d: %04X surrogate? %b%n",
+                    i, (int) c, Character.isSurrogate(c));
+        }
+
+        s.codePoints().forEach(cp ->
+                System.out.printf("U+%04X %s%n", cp, Character.getName(cp)));
+
+        String reversed = new StringBuilder(s).reverse().toString();
+        System.out.printf("reversed starts with U+%04X%n", reversed.codePointAt(0));
+
+        char letter = 'g';
+        System.out.println(Character.isLetter(letter) + " " + Character.isDigit('7')
+                + " " + Character.toUpperCase(letter) + " " + (int) 'A' + " " + (char) 97);
+
+        String street = "stra\u00dfe";
+        String upper = street.toUpperCase(Locale.ROOT);
+        System.out.println(upper + ": " + street.length() + " chars became " + upper.length());
+    }
+}
+```
+
+```text
+length 6, code points 5
+char 0: 0063 surrogate? false
+char 1: 0061 surrogate? false
+char 2: 0066 surrogate? false
+char 3: 00E9 surrogate? false
+char 4: D83D surrogate? true
+char 5: DE00 surrogate? true
+U+0063 LATIN SMALL LETTER C
+U+0061 LATIN SMALL LETTER A
+U+0066 LATIN SMALL LETTER F
+U+00E9 LATIN SMALL LETTER E WITH ACUTE
+U+1F600 GRINNING FACE
+reversed starts with U+1F600
+true true G 65 a
+STRASSE: 6 chars became 7
+```
+
+</Run>
+
+The emoji is one code point, U+1F600, stored as the two `char`s D83D and DE00. Looping with `charAt` sees two halves that mean nothing on their own; `codePoints()` sees one character with a real name. `StringBuilder.reverse` knows about surrogate pairs and keeps them in order, so the reversed string starts with the whole emoji. (`codePoints().forEach(cp -> ...)` uses a *lambda*, a small inline function; section 3 explains them. Here, read it as "for each code point `cp`, print a line".) The last line shows case conversion changing the length: the German sharp s becomes two letters.
+
+Parsing a line of text is where all these methods come together. Here each order line looks like `2x Latte @ 3.20`:
+
+<Run title="6. Parsing order lines">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String orders = """
+                2x Latte @ 3.20
+                1x Flat white @ 3.40
+                bad line
+                3x Espresso @ 2.50
+                """;
+        int totalPence = 0;
+        for (String line : orders.lines().toList()) {
+            int x = line.indexOf('x');
+            int at = line.indexOf('@');
+            if (x < 0 || at < 0) {
+                System.out.println("skipping: \"" + line + "\"");
+                continue;
+            }
+            int qty = Integer.parseInt(line.substring(0, x));
+            String name = line.substring(x + 1, at).strip();
+            String[] money = line.substring(at + 1).strip().split("\\.");
+            int pence = Integer.parseInt(money[0]) * 100 + Integer.parseInt(money[1]);
+            totalPence += qty * pence;
+            System.out.printf("%-11s x%d  %5.2f%n", name, qty, qty * pence / 100.0);
+        }
+        System.out.printf("%-11s     %5.2f%n", "Total", totalPence / 100.0);
+    }
+}
+```
+
+```text
+Latte       x2   6.40
+Flat white  x1   3.40
+skipping: "bad line"
+Espresso    x3   7.50
+Total           17.30
+```
+
+</Run>
+
+`lines()` splits text at line breaks (`toList()` turns the result into a list the for loop can walk). `indexOf` finds the landmarks, `substring` cuts between them, and `strip` removes the spaces round the name. The price is split at the dot, written `"\\."` because a plain `"."` in a regular expression means "any character". Turning "3.20" into 320 pence keeps the money exact, as in lesson 2.
+
+<Callout kind="core">
+Since Java 9 a <code>String</code> stores its characters in a <code>byte[]</code>, not a <code>char[]</code>. If every character fits in one byte (Latin-1, which covers English and most of Western Europe), it uses one byte per character; otherwise it switches to two bytes per <code>char</code>. This is called <b>compact strings</b>, and it roughly halves the memory of typical text. The API didn't change: <code>charAt</code> and <code>length</code> still talk in UTF-16 <code>char</code>s.
+</Callout>
+
+## <span class="sec-tag">The project</span>A text statistics tool
+
+The tool takes a paragraph and reports its characters, letters, words and sentences, the average word length, the longest word, and the five most common words with a small bar chart. Change the text block and run it again with your own writing.
+
+It uses a few array operations ahead of lesson 7: `new String[n]` makes an empty array of `n` strings, `Arrays.sort` sorts one, and `clone()` copies one. Sorting is the trick behind the word counts: after sorting, equal words sit next to each other, so counting them is one walk along the array.
+
+<Run title="7. Text statistics">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    static final String TEXT = """
+            The Bean Bar opened at seven. Mahin ordered a flat white, and Rafi \
+            ordered a flat white too! The coffee was strong, the milk was smooth \
+            and the croissants were warm. Was it the best coffee in town? Ana \
+            thinks so. Tom thinks the best coffee is the one someone else pays for.
+            """;
+
+    public static void main(String[] args) {
+        String text = TEXT.strip();
+        String[] words = text.toLowerCase().split("[^a-z']+");
+        int letters = 0;
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isLetter(text.charAt(i))) {
+                letters++;
+            }
+        }
+
+        System.out.println("Characters: " + text.length());
+        System.out.println("Letters:    " + letters);
+        System.out.println("Words:      " + words.length);
+        System.out.println("Sentences:  " + countSentences(text));
+        System.out.printf("Average word length: %.2f letters%n", (double) letters / words.length);
+        System.out.println("Longest word: " + longest(words));
+        System.out.println("Most common words:");
+        System.out.print(topWords(words, 5));
+    }
+
+    static int countSentences(String text) {
+        int count = 0;
+        for (String part : text.split("[.!?]+")) {
+            if (!part.isBlank()) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    static String longest(String[] words) {
+        String best = "";
+        for (String w : words) {
+            if (w.length() > best.length()) {
+                best = w;
+            }
+        }
+        return best;
+    }
+
+    static String topWords(String[] words, int howMany) {
+        String[] sorted = words.clone();
+        Arrays.sort(sorted);
+        String[] unique = new String[sorted.length];
+        int[] counts = new int[sorted.length];
+        int n = 0;
+        for (String w : sorted) {
+            if (n > 0 && unique[n - 1].equals(w)) {
+                counts[n - 1]++;
+            } else {
+                unique[n] = w;
+                counts[n] = 1;
+                n++;
+            }
+        }
+
+        StringBuilder out = new StringBuilder();
+        for (int rank = 1; rank <= howMany && rank <= n; rank++) {
+            int best = 0;
+            for (int i = 1; i < n; i++) {
+                if (counts[i] > counts[best]) {
+                    best = i;
+                }
+            }
+            out.append("%d. %-7s %2d %s%n".formatted(
+                    rank, unique[best], counts[best], "#".repeat(counts[best])));
+            counts[best] = 0;          // used: don't pick it again
+        }
+        return out.toString();
+    }
+}
+```
+
+```text
+Characters: 273
+Letters:    213
+Words:      53
+Sentences:  6
+Average word length: 4.02 letters
+Longest word: croissants
+Most common words:
+1. the      7 #######
+2. coffee   3 ###
+3. was      3 ###
+4. a        2 ##
+5. and      2 ##
+```
+
+</Run>
+
+How it works:
+
+**Words.** `toLowerCase()` makes "The" and "the" the same word, then `split("[^a-z']+")` cuts at every run of characters that aren't letters or apostrophes, so spaces, commas and full stops all disappear in one step. The text starts with a letter, so the first piece is a real word; text starting with a quote would give an empty first piece, which a sturdier version would skip with `isBlank()`.
+
+**Sentences.** `split("[.!?]+")` cuts after each run of end punctuation. Only non-blank pieces count, so the empty piece after the final full stop doesn't. Abbreviations like "Dr." would fool it; real sentence detection is a hard problem, and `java.text.BreakIterator` does a better job.
+
+**Most common words.** After sorting, all copies of a word are neighbours, so the first loop builds a list of unique words and their counts by checking only the previous entry, with `equals` and never `==`. Then each rank picks the largest remaining count and sets it to 0 so it isn't picked again. Because the scan uses `>` and the words are in alphabetical order, ties go to the word that comes first alphabetically, which makes the output the same on every run.
+
+**Building the report.** `topWords` returns a `String` built with a `StringBuilder`, using `formatted` for the aligned columns and `repeat` for the bars. Returning text instead of printing it inside the method means the same method could feed a file, a web page or a test.
+
+<Callout kind="tip">
+In section 3 (Sets and maps) you'll meet <code>Map</code>, which counts words in one line: <code>counts.merge(word, 1, Integer::sum)</code>. Sorting and counting runs is still worth knowing: it uses almost no extra memory and it's how databases and command-line tools such as <code>sort | uniq -c</code> do the same job on huge files.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"String s = \"tea\"; s.toUpperCase(); System.out.println(s); What is printed?", o:["TEA","tea","Tea","Nothing: it doesn't compile"], a:1, w:"Strings are immutable. toUpperCase returns a new string, and this code throws it away. Write s = s.toUpperCase(); to keep it."},
+{q:"Which comparison reliably tells whether two strings hold the same text?", o:["a == b","a.equals(b)","a.compareTo(b) > 0","a.hashCode() == b.hashCode()"], a:1, w:"== compares references and only works by luck for pooled literals. Different strings can share a hash code. equals compares the characters."},
+{q:"What does \"Flat white\".substring(2, 6) return?", o:["\"at w\"","\"lat \"","\"at wh\"","\"t wh\""], a:0, w:"The start index 2 is included and the end index 6 is excluded, so you get the characters at 2, 3, 4 and 5: a, t, space and w. The length is always end minus start."},
+{q:"Why use a StringBuilder to build a long string in a loop?", o:["Strings can't be joined with + inside loops","Each += on a String copies everything built so far, so the work grows with the square of the length","StringBuilder adds line breaks automatically","StringBuilder strings are stored in the string pool"], a:1, w:"A String can't grow, so each += makes a new one and copies the old contents. A StringBuilder has spare room and appends in place."},
+{q:"A string holds one emoji whose code point is above U+FFFF. What does length() return?", o:["1","4","0","2"], a:3, w:"length() counts UTF-16 chars. Code points above U+FFFF are stored as a surrogate pair of two chars. codePointCount would return 1."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Initials and a username
+
+Given a full name like `"  nadia  rahman  "`, print the initials in capitals (`NR`), the name in title case (`Nadia Rahman`), and a username made of the first name, a dot and the last name, in lower case (`nadia.rahman`). Handle the extra spaces.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Initials and username">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        describe("  nadia  rahman  ");
+        describe("Tom O'Brien");
+    }
+
+    static void describe(String fullName) {
+        String[] parts = fullName.strip().split("\\s+");
+        StringBuilder initials = new StringBuilder();
+        StringBuilder title = new StringBuilder();
+        for (String p : parts) {
+            initials.append(Character.toUpperCase(p.charAt(0)));
+            if (!title.isEmpty()) {
+                title.append(' ');
+            }
+            title.append(Character.toUpperCase(p.charAt(0)))
+                 .append(p.substring(1).toLowerCase());
+        }
+        String user = String.join(".", parts).toLowerCase().replace("'", "");
+        System.out.println(initials + " | " + title + " | " + user);
+    }
+}
+```
+
+```text
+NR | Nadia Rahman | nadia.rahman
+TO | Tom O'brien | tom.obrien
+```
+
+</Run>
+
+`strip()` removes the outer spaces and `split("\\s+")` treats any run of spaces as one separator, so the empty pieces never appear. Tom's line shows the limits of simple rules: lower-casing everything after the first letter turns O'Brien into O'brien. Real name handling needs care, or better, leaves names as people typed them.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Is it a palindrome, really?
+
+Write `isPalindrome(String s)` that ignores case, spaces and punctuation, so that `"Never odd or even."` and `"A Toyota!"` both count. Build the cleaned text with a `StringBuilder` and compare it with its reverse using `equals`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Palindromes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] tests = {"Never odd or even.", "A Toyota!", "Bean Bar", "Was it a cat I saw?"};
+        for (String t : tests) {
+            System.out.println(isPalindrome(t) + "  " + t);
+        }
+    }
+
+    static boolean isPalindrome(String s) {
+        StringBuilder clean = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (Character.isLetterOrDigit(c)) {
+                clean.append(Character.toLowerCase(c));
+            }
+        }
+        String forward = clean.toString();
+        String backward = clean.reverse().toString();
+        return forward.equals(backward);
+    }
+}
+```
+
+```text
+true  Never odd or even.
+true  A Toyota!
+false  Bean Bar
+true  Was it a cat I saw?
+```
+
+</Run>
+
+`forward` has to be taken before `reverse()`, because `reverse` changes the builder itself: a `StringBuilder`, unlike a `String`, is mutable.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A padded price list
+
+Use a text block as a template and `formatted` to print a small price list where the item names are left-aligned in 12 columns and the prices right-aligned with two decimals. Then print the same list with every name in capitals and a line of `=` exactly as wide as the longest line.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Price list">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] names = {"Espresso", "Cappuccino", "Hot chocolate"};
+        double[] prices = {2.5, 3.2, 3.75};
+
+        StringBuilder list = new StringBuilder();
+        for (int i = 0; i < names.length; i++) {
+            list.append("%-12s %6.2f%n".formatted(names[i], prices[i]));
+        }
+        System.out.print(list);
+
+        String shouting = list.toString().toUpperCase();
+        int widest = 0;
+        for (String line : shouting.lines().toList()) {
+            widest = Math.max(widest, line.length());
+        }
+        System.out.print("""
+                %s
+                %s""".formatted("=".repeat(widest), shouting));
+    }
+}
+```
+
+```text
+Espresso       2.50
+Cappuccino     3.20
+Hot chocolate   3.75
+====================
+ESPRESSO       2.50
+CAPPUCCINO     3.20
+HOT CHOCOLATE   3.75
+```
+
+</Run>
+
+`%-12s` pads short names to 12 characters but never cuts long ones, so "Hot chocolate" (13 letters) pushes its price one column to the right. That's why the widest line is measured rather than assumed. Use `%-12.12s` if you'd rather cut names to fit.
+
+</details>
+</div>

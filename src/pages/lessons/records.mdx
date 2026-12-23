@@ -1,0 +1,752 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Records"
+track: o
+module: o9
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "A record is a class whose whole job is to carry some values: you list the values once and Java writes the constructor, the accessors, equals, hashCode and toString for you. You'll learn how to declare records, validate and tidy their values in compact constructors, add your own methods, avoid the trap of shallow immutability, and use local records inside a method. The project is an immutable café order model that any part of a program can share without fear."
+next:
+  href: lessons/sealed-and-patterns/
+  label: "Next: Sealed types and pattern matching"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A class you describe in one line
+
+<Fig name="o9-record" wide caption="You write the record <b>header</b>: its name and its components. javac writes a <b>final</b> class that extends <code>java.lang.Record</code>, with a private final field, an accessor, and a place in <code>equals</code>, <code>hashCode</code> and <code>toString</code> for every component. The fields are final, but an object a field points to, such as a list, can still change unless you copy it." />
+
+Three ideas carry this lesson:
+
+1. **A record is a named group of values.** `record Coffee(String name, int shots) {}` says "a coffee *is* a name and a number of shots, nothing more". From that one line Java derives everything a plain data class needs, and it derives it correctly every time.
+2. **The values are fixed when the record is made.** Every field is `private final`, there are no setters, and the one place to check or clean up values is the constructor. A record that passed its constructor is valid forever.
+3. **Immutable means shallowly immutable.** A record's fields can't be reassigned, but if a field points to a mutable object such as an `ArrayList` or an array, that object can still change. Copy such values into immutable ones on the way in.
+
+## <span class="sec-tag">The theory</span>Declaring and shaping records
+
+### Why records exist
+
+In lesson o3 you wrote an immutable `Money` class by hand: private final fields, a constructor, getters, `equals`, `hashCode` and `toString`. That's about 40 lines for two values, and every line is a chance to make a mistake. Forget one field in `equals` and two different amounts compare as equal; forget `hashCode` and your objects vanish inside a `HashSet` (lesson o7).
+
+Most programs are full of classes like that: a point, a score, a seat, a line on a receipt, a row from a database. Java 16 added **records** for them. A record is still a class, but you describe its *state* and the compiler writes the boilerplate. The result is shorter, and it says what you mean: this type is its data.
+
+### The header and what you get
+
+```java
+record Coffee(String name, int shots) {}
+```
+
+`name` and `shots` are the record's **components**. For each component you get:
+
+| You get | For `Coffee` |
+|---|---|
+| a `private final` field | `private final String name;` `private final int shots;` |
+| a public **accessor** method with the same name | `name()` and `shots()`, not `getName()` |
+| a place in the **canonical constructor** | `new Coffee("Latte", 2)`, parameters in header order |
+| a part in `equals` and `hashCode` | two coffees are equal when both components are equal |
+| a part in `toString` | `Coffee[name=Latte, shots=2]` |
+
+The rules that come with that:
+
+- A record is implicitly **`final`** and implicitly **extends `java.lang.Record`**, so it can't extend anything else and nothing can extend it.
+- It **can implement interfaces**: `record Score(...) implements Comparable<Score>`.
+- It **can't declare extra instance fields**. All its state is in the header. Static fields are fine.
+- It can have instance methods, static methods, nested types and extra constructors.
+- A record declared inside another class is implicitly `static`.
+
+### Compact constructors: validate and normalise
+
+The canonical constructor takes one parameter per component and assigns the fields. Usually you want it to also *check* its input. The neat way is a **compact constructor**: no parameter list, no field assignments.
+
+```java
+record Drink(String name, int sugar) {
+    Drink {
+        if (name == null || name.isBlank())
+            throw new IllegalArgumentException("a drink needs a name");
+        if (sugar < 0 || sugar > 5)
+            throw new IllegalArgumentException("sugar must be 0 to 5");
+        name = name.strip();      // changes the parameter, not the field
+    }                             // javac adds: this.name = name; this.sugar = sugar;
+}
+```
+
+Inside a compact constructor the names `name` and `sugar` are the *parameters*. You may reassign them to normalise values (strip spaces, round, copy a list), and the compiler assigns the fields from the parameters at the very end. Writing `this.name = ...` there is a compile error, because the field assignment is the compiler's job.
+
+You can also write the canonical constructor out in full, the classic way, when you prefer:
+
+```java
+record Drink(String name, int sugar) {
+    Drink(String name, int sugar) {          // must assign every field itself
+        this.name = name.strip();
+        this.sugar = sugar;
+    }
+}
+```
+
+Any **other** constructor must begin by calling another constructor with `this(...)`, so that every record ends up going through the canonical one and its checks:
+
+```java
+    Drink(String name) { this(name, 0); }    // "no sugar" by default
+```
+
+### Derived equals, hashCode and toString
+
+The derived methods use **every component, in header order**:
+
+- `equals` returns true when the other object is the same record type and each pair of components is equal. Reference components are compared with `Objects.equals`; primitive components are compared the way their wrapper's `compare` method does, so `NaN` equals `NaN` in a record, unlike with `==`.
+- `hashCode` combines the components' hash codes, so equal records always have equal hash codes. Records work as `HashMap` keys and `HashSet` members with no extra code.
+- `toString` prints `Name[comp=value, comp=value]`.
+
+You may override any of them, and any accessor, when you have a good reason: a nicer `toString` for users, or an accessor that returns a copy. An overriding accessor must be `public`, return exactly the component's type, and throw no checked exceptions. Keep the contracts from lesson o7: if you change what `equals` compares, change `hashCode` to match.
+
+### Records with behaviour
+
+A record isn't only a bag of data. Put methods that *belong to* the data inside it:
+
+```java
+record Score(String player, int points) {
+    static final Score ZERO = new Score("nobody", 0);       // static field
+    static Score parse(String text) { ... }                 // static factory
+    boolean beats(Score other) { return points > other.points; }
+    Score plus(int extra) { return new Score(player, points + extra); }
+}
+```
+
+Since a record can't change, a method that "changes" it returns a **new** record instead. Methods like `plus` above, or `withPlayer(String)`, are often called *withers*. The old value is untouched, which is exactly what makes records safe to share.
+
+### Shallowly immutable
+
+`final` stops a field from pointing somewhere else. It does nothing to the object it points at:
+
+```java
+record Tab(String table, List<String> drinks) {}
+
+var list = new ArrayList<>(List.of("latte"));
+var tab = new Tab("Table 4", list);
+list.add("tea");                 // tab.drinks() now has two items
+tab.drinks().add("cake");        // and now three
+```
+
+So a record is only as immutable as its components. The cure is a defensive copy in the compact constructor:
+
+```java
+record Tab(String table, List<String> drinks) {
+    Tab { drinks = List.copyOf(drinks); }      // unmodifiable copy, rejects nulls
+}
+```
+
+`List.copyOf` (and `Set.copyOf`, `Map.copyOf`) makes an unmodifiable copy, and if it's handed a list that's already unmodifiable it can return it without copying. Arrays are worse: there's no unmodifiable array, a record's `equals` compares array components by *reference*, and `toString` prints something like `[I@226a82c4`. Prefer a `List` over an array in a record.
+
+A record whose components are all immutable too (strings, numbers, enums, other immutable records, copied lists) is **deeply** immutable. That's the kind you can hand to any method, store anywhere, use as a map key and later share between threads without a second thought.
+
+### Local records
+
+A record can be declared **inside a method**. It's visible only there, which is perfect for an intermediate result that has no meaning anywhere else:
+
+```java
+static void report(List<String> sales) {
+    record Sale(String drink, double price) {}     // only this method knows Sale
+    ...
+}
+```
+
+Local records are implicitly `static`: they can't use the method's local variables or the enclosing object's fields. They only see what you pass into their constructor. Local **enums** and local **interfaces** follow the same rule.
+
+### Record or class?
+
+| Use a record when | Use a class when |
+|---|---|
+| the type is defined by its values | the object has an identity that outlives its values (a bank account, a player session) |
+| two objects with the same values should be equal | its state changes over time |
+| you'd otherwise write getters, equals, hashCode by hand | it needs to extend another class |
+| it's a message, result, key, row or event | it hides its representation behind behaviour |
+
+Records also have a second life in lesson o10: **record patterns** take a record apart in a `switch`, which is why sealed types and records are taught side by side.
+
+<Callout kind="core">
+Run <code>javap -p Coffee</code> on a compiled record and you'll see <code>final class Coffee extends java.lang.Record</code>, two private final fields, the constructor, two accessors and <code>public final</code> <code>toString</code>, <code>hashCode</code> and <code>equals</code>. Those three methods contain almost no bytecode: each one is a single <code>invokedynamic</code> instruction. The first time it runs, the JVM calls <code>java.lang.runtime.ObjectMethods.bootstrap</code>, which builds the real method from the list of components. That keeps class files small and lets newer JVMs generate faster code for old records.
+</Callout>
+
+## <span class="sec-tag">The code</span>Records at work
+
+First, everything you get for free. Notice that `a` and `b` are two different objects (`==` is false), yet they're equal, because their values are.
+
+<Run title="1. What a record gives you">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Coffee a = new Coffee("Latte", 2);
+        Coffee b = new Coffee("Latte", 2);
+        Coffee c = new Coffee("Espresso", 1);
+
+        System.out.println(a);
+        System.out.println(a.name() + " has " + a.shots() + " shots");
+        System.out.println("a.equals(b): " + a.equals(b));
+        System.out.println("a == b:      " + (a == b));
+        System.out.println("a.equals(c): " + a.equals(c));
+        System.out.println("same hash:   " + (a.hashCode() == b.hashCode()));
+        System.out.println("is a record: " + Coffee.class.isRecord());
+        System.out.println("superclass:  " + Coffee.class.getSuperclass().getName());
+    }
+}
+
+record Coffee(String name, int shots) {}
+```
+
+```text
+Coffee[name=Latte, shots=2]
+Latte has 2 shots
+a.equals(b): true
+a == b:      false
+a.equals(c): false
+same hash:   true
+is a record: true
+superclass:  java.lang.Record
+```
+
+</Run>
+
+A compact constructor checks and tidies the values. A bad drink is never created at all: the exception stops `new` before an object exists. (`try` and `catch` here only let the program carry on; lesson o12 covers them properly.)
+
+<Run title="2. Compact constructors">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(new Drink("  flat white ", 3));
+        System.out.println(new Drink("Americano"));
+
+        try {
+            new Drink("Latte", -1);
+        } catch (IllegalArgumentException e) {
+            System.out.println("Refused: " + e.getMessage());
+        }
+        try {
+            new Drink("   ", 1);
+        } catch (IllegalArgumentException e) {
+            System.out.println("Refused: " + e.getMessage());
+        }
+    }
+}
+
+record Drink(String name, int sugar) {
+    Drink {                                    // compact canonical constructor
+        if (name == null || name.isBlank())
+            throw new IllegalArgumentException("a drink needs a name");
+        if (sugar < 0 || sugar > 5)
+            throw new IllegalArgumentException("sugar must be 0 to 5, was " + sugar);
+        name = name.strip();                   // normalise the parameter
+    }                                          // the fields are assigned here
+
+    Drink(String name) {                       // any other constructor calls this(...)
+        this(name, 0);
+    }
+}
+```
+
+```text
+Drink[name=flat white, sugar=3]
+Drink[name=Americano, sugar=0]
+Refused: sugar must be 0 to 5, was -1
+Refused: a drink needs a name
+```
+
+</Run>
+
+Records can carry behaviour: a static constant, a static factory, a wither that returns a new record, an interface, and an overridden `toString`. Notice that `rafi` still has 95 points after `rafi.plus(40)`.
+
+<Run title="3. Records with methods">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Score mahin = Score.parse("Mahin:120");
+        Score rafi = new Score("Rafi", 95);
+        Score rafiLater = rafi.plus(40);
+
+        System.out.println(rafi + " -> " + rafiLater);
+        System.out.println(mahin.beats(rafiLater) ? "Mahin leads" : "Rafi leads");
+
+        List<Score> board = new ArrayList<>(
+                List.of(mahin, rafiLater, Score.ZERO, new Score("Ana", 150)));
+        Collections.sort(board);
+        for (Score s : board) {
+            System.out.printf("%-7s %4d%n", s.player(), s.points());
+        }
+    }
+}
+
+record Score(String player, int points) implements Comparable<Score> {
+    static final Score ZERO = new Score("nobody", 0);
+
+    static Score parse(String text) {
+        String[] parts = text.split(":");
+        return new Score(parts[0], Integer.parseInt(parts[1]));
+    }
+
+    Score plus(int extra) {
+        return new Score(player, points + extra);
+    }
+
+    boolean beats(Score other) {
+        return points > other.points;
+    }
+
+    @Override
+    public int compareTo(Score other) {        // highest score first
+        return Integer.compare(other.points, points);
+    }
+
+    @Override
+    public String toString() {
+        return player + " (" + points + ")";
+    }
+}
+```
+
+```text
+Rafi (95) -> Rafi (135)
+Rafi leads
+Ana      150
+Rafi     135
+Mahin    120
+nobody     0
+```
+
+</Run>
+
+Now the trap. Both records below hold "a table and its drinks". Only one of them copies the list it's given, and only that one stays the way it was built.
+
+<Run title="4. Shallow immutability">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> drinks = new ArrayList<>(List.of("latte", "mocha"));
+        LeakyTab leaky = new LeakyTab("Table 4", drinks);
+        SafeTab safe = new SafeTab("Table 4", drinks);
+
+        drinks.add("tea");                      // change the caller's list
+        System.out.println(leaky);
+        System.out.println(safe);
+
+        leaky.drinks().add("cake");             // change it through the accessor
+        System.out.println(leaky);
+        try {
+            safe.drinks().add("cake");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("SafeTab refused the cake");
+        }
+
+        Grid g1 = new Grid(new int[] {1, 2, 3});
+        Grid g2 = new Grid(new int[] {1, 2, 3});
+        System.out.println("grids with the same cells equal? " + g1.equals(g2));
+    }
+}
+
+record LeakyTab(String table, List<String> drinks) {}
+
+record SafeTab(String table, List<String> drinks) {
+    SafeTab {
+        drinks = List.copyOf(drinks);           // unmodifiable snapshot
+    }
+}
+
+record Grid(int[] cells) {}                     // arrays compare by reference
+```
+
+```text
+LeakyTab[table=Table 4, drinks=[latte, mocha, tea]]
+SafeTab[table=Table 4, drinks=[latte, mocha]]
+LeakyTab[table=Table 4, drinks=[latte, mocha, tea, cake]]
+SafeTab refused the cake
+grids with the same cells equal? false
+```
+
+</Run>
+
+A local record gives a name to the pieces of one calculation, and equal records make perfect map keys. Two `Seat` objects made separately find the same entry, because their derived `hashCode` and `equals` agree.
+
+<Run title="5. Local records and records as keys">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        report(List.of("latte 3.20", "mocha 3.60", "latte 3.20",
+                       "tea 2.10", "mocha 3.60", "latte 3.20"));
+
+        Map<Seat, String> bookings = new HashMap<>();
+        bookings.put(new Seat('C', 7), "Nadia");
+        bookings.put(new Seat('C', 8), "Tom");
+        System.out.println("C7 is booked by " + bookings.get(new Seat('C', 7)));
+        System.out.println("D1 is booked by " + bookings.get(new Seat('D', 1)));
+    }
+
+    static void report(List<String> sales) {
+        record Sale(String drink, double price) {}      // only this method knows Sale
+
+        List<Sale> parsed = new ArrayList<>();
+        for (String line : sales) {
+            String[] parts = line.split(" ");
+            parsed.add(new Sale(parts[0], Double.parseDouble(parts[1])));
+        }
+        Map<String, Double> takings = new TreeMap<>();
+        for (Sale s : parsed) {
+            takings.put(s.drink(), takings.getOrDefault(s.drink(), 0.0) + s.price());
+        }
+        System.out.println(parsed.getFirst());
+        for (var entry : takings.entrySet()) {
+            System.out.printf("%-6s %6.2f%n", entry.getKey(), entry.getValue());
+        }
+    }
+}
+
+record Seat(char row, int number) {}
+```
+
+```text
+Sale[drink=latte, price=3.2]
+latte    9.60
+mocha    7.20
+tea      2.10
+C7 is booked by Nadia
+D1 is booked by null
+```
+
+</Run>
+
+`bookings.get` returns `null` for a seat nobody booked. Lesson l7 shows safer ways to handle a missing value.
+
+<Callout kind="cs">
+C# records look similar, but C# lets you copy a record with changes using a <code>with</code> expression, and its positional records expose properties such as <code>Name</code>. Java 25 has no <code>with</code> expression for records yet, so you write small wither methods like <code>plus</code> or <code>withStatus</code>, and the accessor is the method <code>name()</code>.
+</Callout>
+
+## <span class="sec-tag">The project</span>An order model you can share
+
+A café's order passes through many hands: the till builds it, the kitchen screen shows it, the receipt printer prints it. If any of them could change it, a bug in the receipt code could change what the kitchen cooks. Built from records, the order can't change at all, so every part of the program can hold the same object safely.
+
+<Run title="6. An immutable order model">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Order draft = Order.open("A-1001", "Nadia")
+                .with(new LineItem("Flat white", 2, Money.of(3, 20)))
+                .with(new LineItem("Croissant", 1, Money.of(2, 75)));
+        Order paid = draft.withStatus(Status.PAID);
+
+        Receipt receipt = new Receipt(paid);        // two parts of the program
+        KitchenScreen kitchen = new KitchenScreen(paid);   // share one object
+        receipt.print();
+        kitchen.show();
+
+        try {
+            paid.items().add(new LineItem("Free cake", 1, Money.ZERO));
+        } catch (UnsupportedOperationException e) {
+            System.out.println("Nobody can sneak a free cake into a shared order.");
+        }
+        try {
+            paid.with(new LineItem("Tea", 1, Money.of(2, 10)));
+        } catch (IllegalStateException e) {
+            System.out.println("Refused: " + e.getMessage());
+        }
+        try {
+            new LineItem("Tea", 0, Money.of(2, 10));
+        } catch (IllegalArgumentException e) {
+            System.out.println("Refused: " + e.getMessage());
+        }
+        System.out.println("draft is still " + draft.status() + ", paid is " + paid.status());
+        System.out.println("equal by value: " + paid.equals(draft.withStatus(Status.PAID)));
+    }
+}
+
+enum Status { OPEN, PAID, SERVED }
+
+record Money(long cents) {
+    static final Money ZERO = new Money(0);
+
+    Money {
+        if (cents < 0) throw new IllegalArgumentException("money can't be negative");
+    }
+    static Money of(long units, long cents) { return new Money(units * 100 + cents); }
+    Money plus(Money other) { return new Money(Math.addExact(cents, other.cents)); }
+    Money times(int n) { return new Money(Math.multiplyExact(cents, n)); }
+
+    @Override
+    public String toString() { return String.format("%d.%02d", cents / 100, cents % 100); }
+}
+
+record LineItem(String product, int quantity, Money unitPrice) {
+    LineItem {
+        Objects.requireNonNull(product, "product");
+        Objects.requireNonNull(unitPrice, "unitPrice");
+        if (quantity < 1)
+            throw new IllegalArgumentException("quantity must be at least 1, was " + quantity);
+    }
+    Money total() { return unitPrice.times(quantity); }
+}
+
+record Order(String id, String customer, List<LineItem> items, Status status) {
+    Order {
+        Objects.requireNonNull(id, "id");
+        Objects.requireNonNull(customer, "customer");
+        Objects.requireNonNull(status, "status");
+        items = List.copyOf(items);                // unmodifiable, no nulls
+    }
+
+    static Order open(String id, String customer) {
+        return new Order(id, customer, List.of(), Status.OPEN);
+    }
+
+    Order with(LineItem item) {
+        if (status != Status.OPEN)
+            throw new IllegalStateException("order " + id + " is " + status + ", not OPEN");
+        List<LineItem> more = new ArrayList<>(items);
+        more.add(item);
+        return new Order(id, customer, more, status);
+    }
+
+    Order withStatus(Status next) { return new Order(id, customer, items, next); }
+
+    Money total() {
+        Money sum = Money.ZERO;
+        for (LineItem item : items) sum = sum.plus(item.total());
+        return sum;
+    }
+}
+
+record Receipt(Order order) {
+    void print() {
+        System.out.println("Receipt " + order.id() + " for " + order.customer());
+        for (LineItem item : order.items()) {
+            System.out.printf("  %d x %-11s %6s%n", item.quantity(), item.product(), item.total());
+        }
+        System.out.printf("  %-15s %6s%n", "Total", order.total());
+    }
+}
+
+record KitchenScreen(Order order) {
+    void show() {
+        System.out.println("Kitchen: " + order.items().size() + " lines for " + order.customer());
+    }
+}
+```
+
+```text
+Receipt A-1001 for Nadia
+  2 x Flat white    6.40
+  1 x Croissant     2.75
+  Total             9.15
+Kitchen: 2 lines for Nadia
+Nobody can sneak a free cake into a shared order.
+Refused: order A-1001 is PAID, not OPEN
+Refused: quantity must be at least 1, was 0
+draft is still OPEN, paid is PAID
+equal by value: true
+```
+
+</Run>
+
+The interesting parts:
+
+- **Every layer is immutable.** `Money` wraps a `long`, `LineItem` holds a string, an `int` and a `Money`, `Status` is an enum, and `Order` copies its list with `List.copyOf`. Nothing reachable from an `Order` can change, so it's deeply immutable, not only shallowly.
+- **Validation lives in one place per type.** There is no way to make a `LineItem` with zero cups or an `Order` with a null customer, because every constructor path ends in the compact constructor. The rest of the code never has to check again.
+- **"Changing" means making a new value.** `with` and `withStatus` return new orders. `draft` is still `OPEN` after `paid` was made from it, and the `IllegalStateException` shows a rule that depends on state: once paid, no more items.
+- **Money is counted in cents.** A `long` of cents can't lose a fraction the way `double` does (lesson f2), and `Math.addExact` and `multiplyExact` throw instead of silently overflowing.
+- **Equality is by value.** Two orders built separately with the same id, customer, items and status are `equals`, which is what you want when comparing an order from the database with one in memory.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Given record Book(String title, int pages) {}, how do you read the title of a Book b?", o:["b.getTitle()","b.title","b.title()","Book.title(b)"], a:2, w:"Each component gets a public accessor with exactly the component's name, so title(). There is no get prefix, and the field itself is private."},
+{q:"Inside a compact constructor record Name(String value) { Name { ... } }, how do you store a trimmed version of value?", o:["this.value = value.strip();","value = value.strip();","return new Name(value.strip());","You can't change a record's values in its constructor"], a:1, w:"In a compact constructor value is the parameter. Reassign it and javac assigns the field from it at the end. Assigning this.value there is a compile error."},
+{q:"Which of these can't appear in a record's body?", o:["static final int MAX = 10;","private int visits;","String shout() { return name().toUpperCase(); }","A constructor that calls this(...)"], a:1, w:"All of a record's instance state is declared in its header, so extra instance fields are not allowed. Static fields, methods and extra constructors are fine."},
+{q:"record Team(String name, List<String> players) {} is built from an ArrayList, and then the caller adds a name to that ArrayList. What does team.players() show?", o:["The new name too, because the record holds a reference to the same list","The old list, because records copy their components","Nothing: the add throws UnsupportedOperationException","It doesn't compile"], a:0, w:"Records are shallowly immutable. The field is final but points to the caller's mutable list. Copy it with List.copyOf in a compact constructor to stop this."},
+{q:"Why can't a local record declared inside a method use that method's local variables?", o:["Local records are slower","Local variables are always private","It can, if they are final","Local records are implicitly static, so they only see what is passed to their constructor"], a:3, w:"Local records, enums and interfaces are implicitly static. All their state must come in through the header, which keeps them true data carriers."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A point on a game map
+
+Write `record Point(int x, int y)` with a static `ORIGIN`, a method `Point move(int dx, int dy)` that returns a new point, and a method `double distanceTo(Point other)`. Move a player from the origin three times and print each position and the final distance from the origin.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Point">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Point p = Point.ORIGIN;
+        p = p.move(3, 0);
+        System.out.println(p);
+        p = p.move(0, 4);
+        System.out.println(p);
+        p = p.move(-1, -1);
+        System.out.println(p);
+        System.out.printf("distance from origin: %.3f%n", p.distanceTo(Point.ORIGIN));
+        System.out.println("origin unchanged: " + Point.ORIGIN);
+    }
+}
+
+record Point(int x, int y) {
+    static final Point ORIGIN = new Point(0, 0);
+
+    Point move(int dx, int dy) {
+        return new Point(x + dx, y + dy);
+    }
+
+    double distanceTo(Point other) {
+        return Math.hypot(x - other.x, y - other.y);
+    }
+}
+```
+
+```text
+Point[x=3, y=0]
+Point[x=3, y=4]
+Point[x=2, y=3]
+distance from origin: 3.606
+origin unchanged: Point[x=0, y=0]
+```
+
+</Run>
+
+Each `move` returns a new point and reassigns the variable `p`. The `ORIGIN` constant can never be moved by accident.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Opening hours that make sense
+
+Write `record Hours(int open, int close)` for a café's opening hours (24-hour clock). The compact constructor must refuse hours outside 0 to 24 and a closing time that isn't after the opening time. Add `boolean isOpenAt(int hour)`, `int length()` and `boolean overlaps(Hours other)`. Test it with a valid and an invalid value.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Hours">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Hours weekday = new Hours(7, 18);
+        Hours evening = new Hours(17, 23);
+        System.out.println(weekday + " lasts " + weekday.length() + " hours");
+        System.out.println("open at 6?  " + weekday.isOpenAt(6));
+        System.out.println("open at 12? " + weekday.isOpenAt(12));
+        System.out.println("overlaps evening? " + weekday.overlaps(evening));
+        try {
+            new Hours(20, 9);
+        } catch (IllegalArgumentException e) {
+            System.out.println("Refused: " + e.getMessage());
+        }
+    }
+}
+
+record Hours(int open, int close) {
+    Hours {
+        if (open < 0 || close > 24)
+            throw new IllegalArgumentException("hours must be within 0 to 24");
+        if (close <= open)
+            throw new IllegalArgumentException("closes at " + close + " before opening at " + open);
+    }
+
+    boolean isOpenAt(int hour) {
+        return hour >= open && hour < close;
+    }
+
+    int length() {
+        return close - open;
+    }
+
+    boolean overlaps(Hours other) {
+        return open < other.close && other.open < close;
+    }
+}
+```
+
+```text
+Hours[open=7, close=18] lasts 11 hours
+open at 6?  false
+open at 12? true
+overlaps evening? true
+Refused: closes at 9 before opening at 20
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix the leaky playlist
+
+This record leaks: changing the array after building the playlist changes the playlist, and two playlists with the same songs aren't equal. Change it so it stores an unmodifiable `List<String>` copied in the compact constructor, and show that both problems are gone.
+
+```java
+record Playlist(String name, String[] songs) {}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Safe playlist">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> songs = new ArrayList<>(List.of("Intro", "Rainy Café", "Night Bus"));
+        Playlist mine = new Playlist("Study", songs);
+        songs.set(0, "Something loud");
+
+        System.out.println(mine);
+        System.out.println("equal: " + mine.equals(
+                new Playlist("Study", List.of("Intro", "Rainy Café", "Night Bus"))));
+        try {
+            mine.songs().clear();
+        } catch (UnsupportedOperationException e) {
+            System.out.println("the playlist can't be cleared from outside");
+        }
+    }
+}
+
+record Playlist(String name, List<String> songs) {
+    Playlist {
+        Objects.requireNonNull(name, "name");
+        songs = List.copyOf(songs);
+    }
+}
+```
+
+```text
+Playlist[name=Study, songs=[Intro, Rainy Café, Night Bus]]
+equal: true
+the playlist can't be cleared from outside
+```
+
+</Run>
+
+A `List` compares its elements in `equals`, unlike an array, and `List.copyOf` takes a snapshot nobody else can change.
+
+</details>
+</div>

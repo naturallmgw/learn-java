@@ -1,0 +1,743 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Arrays"
+track: f
+module: f7
+meta: about 50 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "An array holds a fixed number of values of one type in numbered slots. You'll create and fill arrays, learn the default values every slot starts with, loop with an index and with the enhanced for, meet ArrayIndexOutOfBoundsException, build 2D and jagged arrays, and let the Arrays class sort, fill, copy, compare and print for you. The project is a seating chart for a small cinema."
+next:
+  href: lessons/console-io/
+  label: "Next: Input and output on the console"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Numbered slots in one object
+
+<Fig name="f7-arrays" wide caption="An array variable holds a <b>reference</b> to one object on the heap. The object knows its <code>length</code> and has slots numbered from 0. A 2D array is an array of references to other arrays, so each row can have its own length." />
+
+Three ideas carry this lesson:
+
+1. **An array has a fixed length, chosen when it is created.** `new int[5]` makes exactly five `int` slots, numbered 0 to 4, all starting at 0. You can change what is in a slot whenever you like, but you can never add a sixth slot to that array.
+2. **An array is an object, and the variable is a reference to it.** Writing `b = a` doesn't copy the slots; it makes two names for the same array. That is why a method can change the contents of an array you pass it, and why `==` on arrays is almost never what you want.
+3. **Java checks every index.** Reading `cups[5]` from a five-slot array never reads random memory, as it can in C. The JVM stops with `ArrayIndexOutOfBoundsException` and tells you the bad index and the length.
+
+## <span class="sec-tag">The theory</span>Creating, reading and copying arrays
+
+### Declaring and creating
+
+An array type is any type followed by `[]`: `int[]` is "array of int", `String[]` is "array of String". There are three ways to make one:
+
+```java
+int[] sales = new int[7];                      // 7 slots, all 0
+String[] drinks = {"Espresso", "Latte", "Mocha"};  // an initialiser: length 3
+double[] prices = new double[] {2.5, 3.2, 3.6};    // needed when it isn't a declaration
+
+prices = new double[] {1.0, 2.0};   // OK: a new array
+// prices = {1.0, 2.0};             // compile error: the short form only works in a declaration
+```
+
+The length can come from a variable worked out at run time (`new int[customers]`), but once the array exists its length is fixed. A negative length throws `NegativeArraySizeException`. When you need a collection that grows, you'll use `ArrayList` in the Library section; under the hood it is an array that gets replaced by a bigger copy when it fills up.
+
+Java also accepts the C style `int sales[]`. It means the same thing, but keep the brackets with the type: `int[] sales` reads as "sales is an int array", which is exactly what it is.
+
+### Default values
+
+Every slot of a new array starts at its type's default value, the same defaults that fields get. You never see leftover garbage from earlier programs, because the JVM zeroes the memory first.
+
+| Element type | Default |
+|---|---|
+| `byte`, `short`, `int`, `long` | `0` |
+| `float`, `double` | `0.0` |
+| `boolean` | `false` |
+| `char` | `'\u0000'` (the character with code 0, which prints as nothing visible) |
+| `String` and every other object type | `null` |
+
+The `null` row is the one that bites. `new String[3]` makes three empty slots, not three empty strings, and calling `drinks[0].length()` on such a slot throws `NullPointerException`.
+
+### length and indexes
+
+`a.length` is the number of slots. It is a field, not a method, so there are no brackets: compare `"latte".length()` for a `String` and, later, `list.size()` for a list. Java has three spellings for the same idea, and the compiler tells you when you pick the wrong one.
+
+Indexes run from `0` to `length - 1`. The last element is `a[a.length - 1]`. Counting from zero is not an accident: the index is the distance from the start of the array, so the first element is zero steps away.
+
+```java
+int[] cups = {4, 7, 2};
+cups[1] = cups[1] + 1;          // now {4, 8, 2}
+int last = cups[cups.length - 1];   // 2
+```
+
+### Two ways to loop
+
+The classic `for` loop gives you the index, so you can read, write, skip or look at neighbours:
+
+```java
+for (int i = 0; i < cups.length; i++) {
+    cups[i] = cups[i] * 2;
+}
+```
+
+The **enhanced for** (often called for-each) hands you each value in turn and hides the index:
+
+```java
+int total = 0;
+for (int c : cups) {
+    total += c;
+}
+```
+
+Read it as "for each `int c` in `cups`". It is shorter and can't go out of bounds, so use it whenever you only need the values. Its limit: `c` is a copy of the slot's value, so `c = 0` inside the loop changes the copy, not the array. When you need to write to the array or know where you are, use the index loop.
+
+### ArrayIndexOutOfBoundsException
+
+```java
+for (int i = 0; i <= cups.length; i++) {   // <= is one step too far
+    System.out.println(cups[i]);
+}
+```
+
+This is the most common array bug in every language: the **off-by-one error**. When `i` reaches `cups.length` the JVM throws `ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3`. The message gives you both numbers, so you can see at once that you went one past the end. The fix is nearly always `<` instead of `<=`, or `length - 1` instead of `length`.
+
+### Arrays are references
+
+```java
+int[] a = {1, 2, 3};
+int[] b = a;             // b points at the same array
+b[0] = 99;               // a[0] is now 99 too
+
+int[] c = {99, 2, 3};
+a == c                   // false: two different arrays
+Arrays.equals(a, c)      // true: same length, same values in the same order
+```
+
+The same rule applies to methods. Java passes the reference by value (lesson 5), so the method gets its own copy of the *reference* that points at *your* array. A method that writes `scores[0] = 0` changes your array; a method that writes `scores = new int[3]` only changes its own local variable.
+
+Printing an array directly is a classic surprise. `System.out.println(cups)` prints something like `[I@4e50df2e`: `[I` is the JVM's name for "array of int" and the rest is a hexadecimal hash that changes from run to run. Arrays don't override `toString`, so use `Arrays.toString(cups)` to see the values.
+
+<Callout kind="warn">
+<code>==</code> on two arrays asks "are these the same object?", never "do they hold the same values?". The same goes for <code>a.equals(b)</code>: arrays inherit <code>equals</code> from <code>Object</code>, which also compares references. Use <code>Arrays.equals(a, b)</code>, or <code>Arrays.deepEquals</code> for 2D arrays.
+</Callout>
+
+### 2D and jagged arrays
+
+Java has no special grid type. A 2D array is an **array of arrays**: `int[][]` is an array whose slots each hold a reference to an `int[]`.
+
+```java
+int[][] grid = new int[3][4];   // 3 rows, each an int[4]: a rectangle
+grid[2][1] = 5;                 // row 2, column 1
+grid.length                     // 3, the number of rows
+grid[0].length                  // 4, the length of row 0
+```
+
+Because each row is its own array, rows don't have to be the same length. Leave the second size out and fill in the rows yourself to make a **jagged** array:
+
+```java
+int[][] triangle = new int[4][];     // 4 rows, all null for now
+for (int r = 0; r < triangle.length; r++) {
+    triangle[r] = new int[r + 1];    // row r has r + 1 slots
+}
+char[][] rows = { {'A', 'B'}, {'A', 'B', 'C'} };   // initialisers can be jagged too
+```
+
+Loop over a 2D array with a loop inside a loop, using `grid[r].length` for the inner bound so that jagged rows work too. Rows first, then columns, is the usual order, and it is also the fast order, because each row's slots sit next to each other in memory.
+
+### The Arrays class
+
+`java.util.Arrays` is a class full of static helper methods. Import it once and you get:
+
+| Method | What it does |
+|---|---|
+| `Arrays.toString(a)` | `"[3, 1, 2]"`, for printing. `deepToString` does the same for 2D arrays |
+| `Arrays.sort(a)` | Sorts in place, smallest first. `sort(a, from, to)` sorts part of it |
+| `Arrays.fill(a, v)` | Sets every slot to `v` |
+| `Arrays.copyOf(a, n)` | A new array of length `n`: cut short, or padded with default values |
+| `Arrays.copyOfRange(a, from, to)` | A new array holding slots `from` up to, but not including, `to` |
+| `Arrays.equals(a, b)` | Same length and equal values in the same order. `deepEquals` for 2D |
+| `Arrays.binarySearch(a, v)` | Finds `v` quickly, but only in a sorted array |
+
+Notice the pattern in every "from, to" method of the JDK: `from` is included and `to` is not, so `copyOfRange(a, 2, 5)` gives three elements. That convention makes `to - from` the length and lets ranges join without overlapping.
+
+`sort` sorts strings alphabetically by their character codes, so capital letters come before small ones. Sorting objects in other orders needs a `Comparator`, which arrives with lambdas in the Library section.
+
+<Callout kind="core">
+At run time an array is a real object: a small header, a 4-byte <code>length</code>, then the slots side by side. Its class is made by the JVM on the fly and has names like <code>[I</code> for <code>int[]</code> and <code>[[C</code> for <code>char[][]</code>. Every <code>a[i]</code> compiles to one bytecode instruction (<code>iaload</code>, <code>iastore</code> and friends) that checks the index against the length first. The JIT removes the check when it can prove the index is always in range, as in a plain <code>for (int i = 0; i &lt; a.length; i++)</code> loop.
+</Callout>
+
+## <span class="sec-tag">The code</span>Arrays in action
+
+Start with the basics: create, fill in a loop, read with an index, and see the default values for yourself.
+
+<Run title="1. Create, fill and read">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        String[] days = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+        int[] cupsSold = new int[days.length];      // 7 zeros
+
+        System.out.println("Before: " + Arrays.toString(cupsSold));
+        for (int i = 0; i < cupsSold.length; i++) {
+            cupsSold[i] = 40 + i * 6;               // pretend sales
+        }
+        cupsSold[6] = 25;                           // Sunday was quiet
+
+        System.out.println("After:  " + Arrays.toString(cupsSold));
+        System.out.println("Days: " + days.length + ", first " + days[0]
+                + ", last " + days[days.length - 1]);
+        System.out.println("Saturday sold " + cupsSold[5]);
+
+        // default values
+        double[] prices = new double[2];
+        boolean[] open = new boolean[2];
+        String[] names = new String[2];
+        System.out.println(Arrays.toString(prices) + " " + Arrays.toString(open)
+                + " " + Arrays.toString(names));
+    }
+}
+```
+
+```text
+Before: [0, 0, 0, 0, 0, 0, 0]
+After:  [40, 46, 52, 58, 64, 70, 25]
+Days: 7, first Mon, last Sun
+Saturday sold 70
+[0.0, 0.0] [false, false] [null, null]
+```
+
+</Run>
+
+The enhanced for is the tidy way to add things up, but watch what happens when you try to change the array through its loop variable.
+
+<Run title="2. Index loop vs enhanced for">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int[] scores = {72, 85, 64, 90, 78};
+
+        int total = 0;
+        for (int s : scores) {          // values only
+            total += s;
+        }
+        System.out.println("Total " + total + ", average " + (double) total / scores.length);
+
+        for (int s : scores) {
+            s = s + 5;                  // changes the copy in s, not the array
+        }
+        System.out.println("After for-each bonus: " + Arrays.toString(scores));
+
+        for (int i = 0; i < scores.length; i++) {
+            scores[i] = scores[i] + 5;  // writes into the slot
+        }
+        System.out.println("After index bonus:    " + Arrays.toString(scores));
+
+        // the index also lets you compare neighbours
+        for (int i = 1; i < scores.length; i++) {
+            String trend = scores[i] > scores[i - 1] ? "up" : "down";
+            System.out.println("Test " + (i + 1) + ": " + trend);
+        }
+    }
+}
+```
+
+```text
+Total 389, average 77.8
+After for-each bonus: [72, 85, 64, 90, 78]
+After index bonus:    [77, 90, 69, 95, 83]
+Test 2: up
+Test 3: down
+Test 4: up
+Test 5: down
+```
+
+</Run>
+
+javac gives no warning about `s = s + 5`, because it is legal code. It only does something different from what it looks like.
+
+Here is the off-by-one error. The loop prints all three values, then asks for slot 3 of a three-slot array.
+
+<Run title="3. One step too far">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] queue = {"Ana", "Tom", "Nadia"};
+        for (int i = 0; i <= queue.length; i++) {
+            System.out.println("Serving " + queue[i]);
+        }
+        System.out.println("Queue empty");
+    }
+}
+```
+
+```text
+Serving Ana
+Serving Tom
+Serving Nadia
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 3 out of bounds for length 3
+	at Main.main(Main.java:5)
+```
+
+</Run>
+
+Read the message: `Index 3 out of bounds for length 3`, at line 5. "Index equals length" always means the loop went one too far. Change `<=` to `<` and it runs.
+
+Next, references. Two variables can share one array, `==` compares identity, and a method can change your array's contents but can't swap in a new array for you.
+
+<Run title="4. Arrays are references">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int[] mine = {3, 1, 2};
+        int[] alias = mine;              // same array, second name
+        alias[0] = 30;
+        System.out.println("mine:  " + Arrays.toString(mine));
+
+        int[] twin = {30, 1, 2};
+        System.out.println("mine == twin:              " + (mine == twin));
+        System.out.println("mine.equals(twin):         " + mine.equals(twin));
+        System.out.println("Arrays.equals(mine, twin): " + Arrays.equals(mine, twin));
+
+        doubleAll(mine);
+        System.out.println("after doubleAll: " + Arrays.toString(mine));
+        replace(mine);
+        System.out.println("after replace:   " + Arrays.toString(mine));
+
+        int[] copy = mine.clone();       // a real, separate copy
+        copy[0] = 0;
+        System.out.println("mine " + Arrays.toString(mine) + ", copy " + Arrays.toString(copy));
+    }
+
+    static void doubleAll(int[] values) {
+        for (int i = 0; i < values.length; i++) {
+            values[i] *= 2;              // reaches the caller's array
+        }
+    }
+
+    static void replace(int[] values) {
+        values = new int[] {7, 7, 7};    // only changes the local reference
+    }
+}
+```
+
+```text
+mine:  [30, 1, 2]
+mine == twin:              false
+mine.equals(twin):         false
+Arrays.equals(mine, twin): true
+after doubleAll: [60, 2, 4]
+after replace:   [60, 2, 4]
+mine [60, 2, 4], copy [0, 2, 4]
+```
+
+</Run>
+
+`clone()` and `Arrays.copyOf` make a new array with the same values. For an array of objects they copy the references, not the objects, which is called a *shallow* copy.
+
+Now the `Arrays` toolbox: sort, search, fill, copy and compare, all in one place.
+
+<Run title="5. The Arrays class">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int[] tips = {12, 5, 30, 8, 5, 21};
+        int[] sorted = Arrays.copyOf(tips, tips.length);
+        Arrays.sort(sorted);
+        System.out.println("tips   " + Arrays.toString(tips));
+        System.out.println("sorted " + Arrays.toString(sorted));
+        System.out.println("21 is at index " + Arrays.binarySearch(sorted, 21));
+
+        String[] menu = {"mocha", "Latte", "espresso", "Americano"};
+        Arrays.sort(menu);
+        System.out.println(Arrays.toString(menu));   // capitals sort first
+
+        int[] top3 = Arrays.copyOfRange(sorted, sorted.length - 3, sorted.length);
+        int[] longer = Arrays.copyOf(top3, 5);       // padded with zeros
+        int[] shorter = Arrays.copyOf(top3, 2);      // cut short
+        System.out.println(Arrays.toString(top3) + " " + Arrays.toString(longer)
+                + " " + Arrays.toString(shorter));
+
+        char[] line = new char[12];
+        Arrays.fill(line, '=');
+        System.out.println(new String(line));
+
+        int[] a = {1, 2, 3};
+        int[] b = {1, 2, 3};
+        System.out.println("equal? " + Arrays.equals(a, b) + ", same? " + (a == b));
+    }
+}
+```
+
+```text
+tips   [12, 5, 30, 8, 5, 21]
+sorted [5, 5, 8, 12, 21, 30]
+21 is at index 4
+[Americano, Latte, espresso, mocha]
+[12, 21, 30] [12, 21, 30, 0, 0] [12, 21]
+============
+equal? true, same? false
+```
+
+</Run>
+
+Notice that `Latte` and `Americano` come before `espresso`: upper-case letters have smaller character codes than lower-case ones. And `new String(line)` turns a `char[]` into a `String`, the reverse of `"text".toCharArray()`.
+
+Finally, two dimensions. A rectangular times table, then a jagged triangle where each row is one longer than the last.
+
+<Run title="6. 2D and jagged arrays">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int[][] table = new int[3][5];
+        for (int r = 0; r < table.length; r++) {
+            for (int c = 0; c < table[r].length; c++) {
+                table[r][c] = (r + 1) * (c + 1);
+            }
+        }
+        for (int[] row : table) {
+            for (int v : row) {
+                System.out.printf("%4d", v);
+            }
+            System.out.println();
+        }
+        System.out.println(Arrays.deepToString(table));
+
+        // Pascal's triangle: row r has r + 1 numbers
+        int[][] pascal = new int[6][];
+        for (int r = 0; r < pascal.length; r++) {
+            pascal[r] = new int[r + 1];
+            pascal[r][0] = 1;
+            pascal[r][r] = 1;
+            for (int c = 1; c < r; c++) {
+                pascal[r][c] = pascal[r - 1][c - 1] + pascal[r - 1][c];
+            }
+        }
+        for (int[] row : pascal) {
+            String text = Arrays.toString(row);
+            System.out.println(" ".repeat((22 - text.length()) / 2) + text);   // centred
+        }
+        System.out.println("rows: " + pascal.length + ", last row length: "
+                + pascal[pascal.length - 1].length);
+    }
+}
+```
+
+```text
+   1   2   3   4   5
+   2   4   6   8  10
+   3   6   9  12  15
+[[1, 2, 3, 4, 5], [2, 4, 6, 8, 10], [3, 6, 9, 12, 15]]
+         [1]
+        [1, 1]
+      [1, 2, 1]
+     [1, 3, 3, 1]
+   [1, 4, 6, 4, 1]
+ [1, 5, 10, 10, 5, 1]
+rows: 6, last row length: 6
+```
+
+</Run>
+
+`Arrays.toString(table)` would print the row references, not the numbers, which is why `deepToString` exists. And the enhanced for works on the outer array too: each `row` is an `int[]`.
+
+## <span class="sec-tag">The project</span>A seating chart for a small cinema
+
+The Bean Street Cinema has six rows. The front rows are narrower than the back ones, so the seats are a jagged `char[][]`: `'.'` for free, `'X'` for booked. The program books a list of requests like `"C5"`, refuses taken and impossible seats with a clear message instead of crashing, finds the best block of free seats for a group, and prints the chart with the screen at the top.
+
+<Run title="7. Cinema seating chart">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    static final int[] ROW_SIZES = {6, 8, 8, 10, 10, 10};   // front to back
+    static char[][] seats = new char[ROW_SIZES.length][];
+
+    public static void main(String[] args) {
+        for (int r = 0; r < seats.length; r++) {
+            seats[r] = new char[ROW_SIZES[r]];
+            Arrays.fill(seats[r], '.');
+        }
+        String[] requests = {"C5", "C6", "D4", "A1", "C5", "B9", "G2", "D5", "D6", "E5"};
+        for (String req : requests) {
+            System.out.printf("%-3s %s%n", req, book(req));
+        }
+        System.out.println();
+        print();
+        System.out.println("Free seats: " + countFree() + " of " + total());
+        System.out.println("Best block of 4: " + bestBlock(4));
+        System.out.println("Best block of 11: " + bestBlock(11));
+    }
+
+    static String book(String code) {
+        int row = code.charAt(0) - 'A';                       // 'C' -> 2
+        int seat = Integer.parseInt(code.substring(1)) - 1;   // "5" -> index 4
+        if (row < 0 || row >= seats.length) return "no such row";
+        if (seat < 0 || seat >= seats[row].length) return "row " + code.charAt(0)
+                + " has only " + seats[row].length + " seats";
+        if (seats[row][seat] == 'X') return "already taken";
+        seats[row][seat] = 'X';
+        return "booked";
+    }
+
+    static void print() {
+        int widest = ROW_SIZES[ROW_SIZES.length - 1];
+        System.out.println("   " + "-".repeat(widest * 2 - 1) + "  SCREEN");
+        for (int r = 0; r < seats.length; r++) {
+            String pad = " ".repeat(widest - seats[r].length);   // centre short rows
+            StringBuilder sb = new StringBuilder();
+            for (char s : seats[r]) sb.append(s).append(' ');
+            System.out.println((char) ('A' + r) + "  " + pad + sb.toString().strip());
+        }
+    }
+
+    static int countFree() {
+        int free = 0;
+        for (char[] row : seats)
+            for (char s : row)
+                if (s == '.') free++;
+        return free;
+    }
+
+    static int total() {
+        return Arrays.stream(ROW_SIZES).sum();
+    }
+
+    // Middle rows are best, so look at rows in this order: C, D, B, E, A, F.
+    static String bestBlock(int size) {
+        int[] order = {2, 3, 1, 4, 0, 5};
+        for (int r : order) {
+            int start = (seats[r].length - size) / 2;           // try the centre first
+            for (int shift = 0; start >= 0 && shift <= start; shift++) {
+                for (int s : new int[] {start - shift, start + shift}) {
+                    if (s + size <= seats[r].length && allFree(seats[r], s, size)) {
+                        return (char) ('A' + r) + "" + (s + 1) + "-" + (s + size);
+                    }
+                }
+            }
+        }
+        return "none";
+    }
+
+    static boolean allFree(char[] row, int from, int size) {
+        char[] part = Arrays.copyOfRange(row, from, from + size);
+        char[] free = new char[size];
+        Arrays.fill(free, '.');
+        return Arrays.equals(part, free);
+    }
+}
+```
+
+```text
+C5  booked
+C6  booked
+D4  booked
+A1  booked
+C5  already taken
+B9  row B has only 8 seats
+G2  no such row
+D5  booked
+D6  booked
+E5  booked
+
+   -------------------  SCREEN
+A      X . . . . .
+B    . . . . . . . .
+C    . . . . X X . .
+D  . . . X X X . . . .
+E  . . . . X . . . . .
+F  . . . . . . . . . .
+Free seats: 45 of 52
+Best block of 4: C1-4
+Best block of 11: none
+```
+
+</Run>
+
+A few things worth noticing:
+
+- **Turning a seat code into indexes.** `code.charAt(0) - 'A'` works because `char` is a number: `'C' - 'A'` is 2. The seat number is one-based for people and zero-based for the array, so the program subtracts 1 going in and adds 1 coming out. Keeping that conversion in one place (`book` and `bestBlock`) stops the off-by-one bugs from spreading.
+- **Checking before indexing.** `book` checks the row and seat against `seats.length` and `seats[row].length` before touching the array, so `"B9"` (row B has 8 seats) and `"G2"` (there is no row G) get a friendly message. An exception is for bugs; a customer asking for a seat that doesn't exist is normal input.
+- **The jagged rows.** Each row has its own length, so every loop uses `seats[r].length`, never a fixed 10. `print` pads short rows with spaces to centre them under the screen.
+- **Arrays helpers doing real work.** `fill` sets up each row, `copyOfRange` plus `equals` checks whether a block is free in two lines, and `Arrays.stream(ROW_SIZES).sum()` adds up the seats. Streams get a full lesson later; here it is one small, readable call.
+- **Searching from the middle.** `bestBlock` tries the middle rows first and, within a row, starts with the centred block and moves outwards one seat at a time. When no row is wide enough, as for 11 people, it says `none` instead of failing.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does new String[3] contain straight after it is created?", o:["Three empty strings \"\"","Three null references","Nothing: its length is 0","Random leftover values"], a:1, w:"Every slot starts at the default value for its type. For any object type, String included, that is null, so calling a method on a slot before filling it throws NullPointerException."},
+{q:"int[] a = {5, 6, 7}; Which expression gives the last element?", o:["a[3]","a[a.length]","a[a.length - 1]","a.last()"], a:2, w:"Indexes run from 0 to length - 1. a[3] and a[a.length] are both one past the end and throw ArrayIndexOutOfBoundsException, and arrays have no last() method."},
+{q:"int[] a = {1, 2}; int[] b = {1, 2}; What do a == b and Arrays.equals(a, b) give?", o:["true and true","false and true","true and false","false and false"], a:1, w:"== compares references, and a and b are two separate arrays. Arrays.equals compares the lengths and the values slot by slot."},
+{q:"After for (int s : scores) { s = 0; } what is in scores?", o:["The same values as before","All zeros","Only the first slot is zero","It doesn't compile"], a:0, w:"The loop variable s is a copy of each value. Assigning to it changes the copy only. To change the array, use an index loop and write scores[i] = 0."},
+{q:"int[][] g = new int[4][]; What is g[2] straight afterwards?", o:["An int[] of length 4","An int[] of length 0","0","null"], a:3, w:"Leaving out the second size makes only the outer array. Its four slots hold references to int arrays, and like all reference slots they start as null until you assign each row."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Reverse in place
+
+Write a method `static void reverse(int[] a)` that reverses an array without making a second array: swap the first and last, then the second and second-to-last, and stop in the middle. Test it on an array with an odd length and one with an even length.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reverse in place">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int[] odd = {1, 2, 3, 4, 5};
+        int[] even = {10, 20, 30, 40};
+        reverse(odd);
+        reverse(even);
+        System.out.println(Arrays.toString(odd));
+        System.out.println(Arrays.toString(even));
+    }
+
+    static void reverse(int[] a) {
+        for (int i = 0, j = a.length - 1; i < j; i++, j--) {
+            int tmp = a[i];
+            a[i] = a[j];
+            a[j] = tmp;
+        }
+    }
+}
+```
+
+```text
+[5, 4, 3, 2, 1]
+[40, 30, 20, 10]
+```
+
+</Run>
+
+Stopping when `i < j` fails handles both lengths: with an odd length the middle element is left where it is. Because the array is passed by reference, `main` sees the change without any return value.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Dice tally
+
+Here are 20 dice rolls: `{3, 6, 1, 6, 2, 5, 6, 4, 3, 6, 1, 2, 6, 5, 3, 4, 6, 2, 1, 6}`. Count how many times each face came up using an `int[]` as a tally (the face is the index), then print a small bar chart with one `#` per roll and say which face won.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Dice tally">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int[] rolls = {3, 6, 1, 6, 2, 5, 6, 4, 3, 6, 1, 2, 6, 5, 3, 4, 6, 2, 1, 6};
+        int[] count = new int[7];          // index 0 unused, faces 1..6
+        for (int r : rolls) {
+            count[r]++;
+        }
+        int best = 1;
+        for (int face = 1; face <= 6; face++) {
+            System.out.printf("%d | %-8s %d%n", face, "#".repeat(count[face]), count[face]);
+            if (count[face] > count[best]) best = face;
+        }
+        System.out.println("Most common face: " + best);
+    }
+}
+```
+
+```text
+1 | ###      3
+2 | ###      3
+3 | ###      3
+4 | ##       2
+5 | ##       2
+6 | #######  7
+Most common face: 6
+```
+
+</Run>
+
+Using the value itself as the index is a common trick for counting small whole numbers. Making the array one longer than needed and ignoring slot 0 keeps the code free of `- 1` corrections.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Rotate a picture
+
+A tiny picture is stored as a `char[][]` with 3 rows and 4 columns. Write `static char[][] rotate(char[][] p)` that returns a new array turned 90 degrees clockwise (it will have 4 rows and 3 columns). Print the picture before and after.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Rotate a picture">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        char[][] pic = {
+            {'#', '.', '.', '.'},
+            {'#', '#', '.', '.'},
+            {'#', '#', '#', '.'}
+        };
+        show(pic);
+        System.out.println();
+        show(rotate(pic));
+    }
+
+    static char[][] rotate(char[][] p) {
+        int rows = p.length, cols = p[0].length;
+        char[][] out = new char[cols][rows];
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < cols; c++) {
+                out[c][rows - 1 - r] = p[r][c];
+            }
+        }
+        return out;
+    }
+
+    static void show(char[][] p) {
+        for (char[] row : p) {
+            System.out.println(new String(row));
+        }
+    }
+}
+```
+
+```text
+#...
+##..
+###.
+
+###
+##.
+#..
+...
+```
+
+</Run>
+
+Work out where one cell goes and the rest follows: the top-left cell `p[0][0]` ends up in the top-right corner, `out[0][rows - 1]`. Sizing the new array as `[cols][rows]` is the step people forget.
+
+</details>
+</div>

@@ -1,0 +1,785 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Static, final and immutability"
+track: o
+module: o3
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Two small keywords change how objects behave. static puts a member on the class instead of on each object, so there's one shared copy. final means a variable or field is assigned once and never again, and it's the building block of immutable classes, whose objects can never change after they're made. You'll meet static fields, methods and initialisers, constants, final, defensive copies and the reasons String is immutable. The project is an immutable Money class and orders numbered by a shared counter."
+next:
+  href: lessons/inheritance/
+  label: "Next: Inheritance"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Shared by all, changed by none
+
+<Fig name="o3-static-immutable" wide caption="Left: a <b>static</b> field lives once, in the class, and every object shares it, while each object has its own instance fields. Right: an <b>immutable</b> Money never changes. <code>price.plus(tip)</code> builds a new object and leaves <code>price</code> exactly as it was." />
+
+Three ideas carry this lesson:
+
+1. **`static` belongs to the class, not to an object.** There's one copy of a static field however many objects exist, even zero. Static methods run without any object, so they have no `this`.
+2. **`final` means assigned exactly once.** A final local variable or field gets one value and keeps it. For a reference that means the variable always points at the same object, but the object itself may still change.
+3. **Immutable objects can be shared without fear.** If no method can change an object, you can hand it to any code, keep it in any list, and use it from any thread, and it will still hold the same value tomorrow. `String`, `Integer`, `LocalDate` and `BigDecimal` all work this way.
+
+## <span class="sec-tag">The theory</span>One copy, one assignment, no changes
+
+### Static fields: one per class
+
+An instance field is stored inside every object. A **static field** is stored once, with the class:
+
+```java
+class Enemy {
+    static int alive = 0;     // one number for the whole game
+    int health = 100;         // one number per enemy
+
+    Enemy() {
+        alive++;              // every new enemy bumps the shared count
+    }
+}
+```
+
+Read it through the class name, `Enemy.alive`. Java also lets you write `someEnemy.alive`, but don't: it looks as if the value belongs to that one enemy, and IntelliJ warns about it.
+
+Static fields are right for things that are genuinely about the whole class: a counter of objects made, the next free order number, a cache shared by everyone. They're wrong for anything that should differ per object, and a mutable static field is shared by the *whole program*, so any code anywhere can change it. Keep them private and change them only through the class's own methods.
+
+### Static methods
+
+A static method runs without an object. You've written them since Foundations 5, and the JDK is full of them: `Math.max`, `Integer.parseInt`, `List.of`, `String.valueOf`. Because there's no object, there's no `this`, and an instance field has no meaning on its own:
+
+```java
+class Main {
+    String name = "x";
+    static void hello() {
+        System.out.println(name);
+    }
+}
+```
+
+```shell
+Main.java:4: error: non-static variable name cannot be referenced from a static context
+        System.out.println(name);
+                           ^
+```
+
+The fix is never "make everything static". Either the method really needs an object (make it an instance method and call it on one) or it doesn't (pass the values it needs as parameters). A class made only of static helpers, like `Math`, usually also gets a `private` constructor so nobody can create a pointless `new Math()`.
+
+### Static initialisers
+
+Sometimes a static field needs more than one expression to set up: a table to fill, a file of settings to parse. A **static initialiser** is a block that runs once, when the class is initialised:
+
+```java
+class Menu {
+    private static final Map<String, Integer> PRICES = new HashMap<>();
+
+    static {
+        PRICES.put("espresso", 250);
+        PRICES.put("latte", 320);
+    }
+}
+```
+
+When is "when the class is initialised"? Lazily: the JVM initialises a class the first time the program really uses it (makes an object, calls a static method, reads or writes a static field that isn't a compile-time constant). Static field initialisers and static blocks then run once, top to bottom, in the order they're written. A class you never touch is never initialised at all.
+
+### Constants
+
+A constant is a `static final` field: one copy (static) that never changes (final). By convention its name is in UPPER_SNAKE_CASE:
+
+```java
+static final int MAX_SHOTS = 4;
+static final double VAT_RATE = 0.15;
+static final String SHOP = "Bean Bar";
+```
+
+Constants give a name to a number that would otherwise be a mystery in the middle of the code. `if (shots > MAX_SHOTS)` explains itself; `if (shots > 4)` doesn't. The JDK's own constants look the same: `Integer.MAX_VALUE`, `Math.PI`.
+
+### final variables and fields
+
+`final` on a variable means it's assigned exactly once.
+
+- A **final local variable** can't be reassigned after its first value. It's a promise to the reader that the name means one thing for the whole method.
+- A **final field** must be assigned exactly once, either where it's declared or in every constructor, and never after. If any constructor forgets it, javac refuses to compile the class.
+- A **final parameter** can't be reassigned inside the method.
+
+The trap: `final` freezes the *variable*, not the *object*. A `final int[] scores` will always point at the same array, but `scores[0] = 99` is perfectly legal. A `final StringBuilder` can still be appended to. "Final" and "immutable" are different things.
+
+### Immutable classes
+
+An **immutable** object never changes after its constructor finishes. To design an immutable class:
+
+1. Make all fields `private final`.
+2. Write no setters, and no method that changes a field.
+3. Make the class `final` so no subclass can add mutable behaviour (the inheritance lesson explains `final` classes).
+4. Operations that "change" the value **return a new object**: `price.plus(tip)`, like `name.toUpperCase()`.
+5. If a field refers to something mutable, such as an array or a list, make a **defensive copy** going in and going out.
+
+Why bother? Because an immutable object can be shared freely. If Ana's order and Rafi's order both refer to the same `Money` price, nothing Ana's code does can change Rafi's price. You never need to ask "who else is holding this?". Immutable objects are also safe across threads with no locks, and they make reliable keys in maps and members of sets, because their hash never changes under the collection's feet.
+
+The cost is creating new objects for every change. For small values like money, dates and points that cost is tiny, and the JVM's garbage collector is very good at short-lived objects.
+
+### Defensive copies
+
+A class can be `final` with `private final` fields and still leak. If its constructor stores a list it was given, the caller still holds that same list and can change it later. If its getter returns its own list, every caller can change it. The cure is to copy:
+
+```java
+final class Playlist {
+    private final List<String> songs;
+
+    Playlist(List<String> songs) {
+        this.songs = List.copyOf(songs);  // copy in: the caller's list is now separate
+    }
+
+    List<String> songs() {
+        return songs;                     // safe: List.copyOf made it unmodifiable
+    }
+}
+```
+
+`List.copyOf` makes an unmodifiable copy (and if the list was itself made by `List.of` or `List.copyOf`, it returns it as it is, so copying twice costs nothing). Arrays can't be made read-only, so for an array field copy it both ways: `values.clone()` in the constructor and again in the getter.
+
+### Why String is immutable
+
+`String` was designed immutable from Java 1.0, and a lot depends on it:
+
+- **Sharing literals.** Every `"latte"` literal in a program refers to one shared object in the *string pool*. That's only safe because no one can change it; otherwise one class changing its "latte" would change everyone's.
+- **Security and correctness.** Code checks a file name or a class name and then uses it. If the string could change between the check and the use, the check would be worthless.
+- **Hashing.** A `String` computes its hash code once and caches it, which makes strings fast `HashMap` keys. A string that could change would end up in the wrong bucket.
+- **Threads.** Strings are passed between threads constantly, with no locking at all.
+
+The price is that every "change" makes a new string. That's why building a long string with `+=` in a loop is slow, and `StringBuilder` (Foundations 6) exists: it's the mutable workbench, and `toString()` turns the result into an immutable `String`.
+
+<Callout kind="warn">
+<code>final List&lt;String&gt; names = new ArrayList&lt;&gt;();</code> is not an immutable list. <code>final</code> stops you pointing <code>names</code> at a different list, but <code>names.add("Tom")</code> works fine. For a list nobody can change, use <code>List.of(...)</code> or <code>List.copyOf(...)</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>static and final at work
+
+One shared counter, many enemies. The count lives in the private static field `alive`, and the static method `Enemy.alive()` reads it, even before any enemy exists. A field and a method may share a name; the brackets tell them apart.
+
+<Run title="1. A static counter">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("enemies alive: " + Enemy.alive());
+        Enemy a = new Enemy("slime");
+        Enemy b = new Enemy("bat");
+        Enemy c = new Enemy("ghost");
+        System.out.println("enemies alive: " + Enemy.alive());
+        b.hit(150);
+        a.hit(40);
+        System.out.println("enemies alive: " + Enemy.alive());
+        System.out.println(a.describe() + ", " + b.describe() + ", " + c.describe());
+    }
+}
+
+class Enemy {
+    private static int alive = 0;     // shared
+    private final String kind;        // per enemy, set once
+    private int health = 100;         // per enemy, changes
+
+    Enemy(String kind) {
+        this.kind = kind;
+        alive++;
+    }
+
+    void hit(int damage) {
+        if (health == 0) return;
+        health = Math.max(0, health - damage);
+        if (health == 0) alive--;
+    }
+
+    String describe() {
+        return kind + " " + health;
+    }
+
+    static int alive() {
+        return alive;
+    }
+}
+```
+
+```text
+enemies alive: 0
+enemies alive: 3
+enemies alive: 2
+slime 60, bat 0, ghost 100
+```
+
+</Run>
+
+When does a static block run? Watch the order. Reading the compile-time constant `Menu.SHOP` does **not** initialise the class, because javac copied the value into `Main` at compile time. The first call to a static method does, and the block never runs again.
+
+<Run title="2. When static initialisers run">
+
+```java
+import java.util.Map;
+import java.util.TreeMap;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("main starts");
+        System.out.println("shop: " + Menu.SHOP);
+        System.out.println("about to ask for a price");
+        System.out.println("latte: " + Menu.price("latte"));
+        System.out.println("mocha: " + Menu.price("mocha"));
+        System.out.println("items: " + Menu.count());
+    }
+}
+
+class Menu {
+    static final String SHOP = "Bean Bar";          // compile-time constant
+    private static final Map<String, Integer> PRICES = new TreeMap<>();
+
+    static {
+        System.out.println("  (loading the menu)");
+        PRICES.put("espresso", 250);
+        PRICES.put("latte", 320);
+        PRICES.put("mocha", 360);
+    }
+
+    static int price(String item) {
+        return PRICES.getOrDefault(item, 0);
+    }
+
+    static int count() {
+        return PRICES.size();
+    }
+}
+```
+
+```text
+main starts
+shop: Bean Bar
+about to ask for a price
+  (loading the menu)
+latte: 320
+mocha: 360
+items: 3
+```
+
+</Run>
+
+`final` is checked by the compiler, which follows every path through a constructor. This program makes both classic mistakes with final fields: a path that assigns one twice, and a constructor that never assigns the other. (Reassigning a final local variable gets a similar message.)
+
+<Run title="3. final means once" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Cup cup = new Cup(250);
+        System.out.println(cup.ml());
+    }
+}
+
+class Cup {
+    private final int ml;
+    private final String drink;
+
+    Cup(int ml) {
+        this.ml = ml;
+        if (ml > 500) {
+            this.ml = 500;          // a second assignment
+        }
+    }
+
+    int ml() {
+        return ml;
+    }
+}
+```
+
+```text
+Main.java:15: error: variable ml might already have been assigned
+            this.ml = 500;          // a second assignment
+                ^
+Main.java:17: error: variable drink might not have been initialized
+    }
+    ^
+2 errors
+```
+
+</Run>
+
+The second message points at the closing brace of the constructor: that's where javac noticed `drink` was still unassigned.
+
+Now the difference between a final variable and an unchangeable object.
+
+<Run title="4. final reference, changeable object">
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        final int[] scores = {10, 20, 30};
+        scores[0] = 99;                       // allowed: the array changes
+        System.out.println(scores[0] + " " + scores[1] + " " + scores[2]);
+
+        final StringBuilder note = new StringBuilder("order:");
+        note.append(" latte");                // allowed: the builder changes
+        System.out.println(note);
+
+        final List<String> queue = new ArrayList<>();
+        queue.add("Ana");
+        queue.add("Tom");
+        System.out.println(queue);
+
+        List<String> fixed = List.of("Ana", "Tom");
+        System.out.println(fixed);
+        try {
+            fixed.add("Rafi");                // this list really can't change
+        } catch (UnsupportedOperationException e) {
+            System.out.println("List.of refused add: " + e.getClass().getSimpleName());
+        }
+    }
+}
+```
+
+```text
+99 20 30
+order: latte
+[Ana, Tom]
+[Ana, Tom]
+List.of refused add: UnsupportedOperationException
+```
+
+</Run>
+
+Defensive copies. `LeakyBag` stores and returns the caller's list as it is; `SafeBag` copies in and hands out an unmodifiable list. Watch what the caller can do to each one after the fact.
+
+<Run title="5. Defensive copies">
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> items = new ArrayList<>(List.of("beans", "milk"));
+        LeakyBag leaky = new LeakyBag(items);
+        SafeBag safe = new SafeBag(items);
+
+        items.add("sugar");                       // change the caller's list
+        System.out.println("leaky: " + leaky.items());
+        System.out.println("safe:  " + safe.items());
+
+        leaky.items().clear();                    // change what the getter returned
+        System.out.println("leaky after clear: " + leaky.items());
+        try {
+            safe.items().clear();
+        } catch (UnsupportedOperationException e) {
+            System.out.println("safe refused clear: " + e.getClass().getSimpleName());
+        }
+        System.out.println("safe after clear:  " + safe.items());
+    }
+}
+
+final class LeakyBag {
+    private final List<String> items;
+    LeakyBag(List<String> items) { this.items = items; }
+    List<String> items() { return items; }
+}
+
+final class SafeBag {
+    private final List<String> items;
+    SafeBag(List<String> items) { this.items = List.copyOf(items); }
+    List<String> items() { return items; }
+}
+```
+
+```text
+leaky: [beans, milk, sugar]
+safe:  [beans, milk]
+leaky after clear: []
+safe refused clear: UnsupportedOperationException
+safe after clear:  [beans, milk]
+```
+
+</Run>
+
+`LeakyBag` has `final` everywhere and still changed twice behind its own back. `final` stopped nobody; the copy did.
+
+Strings never change. Every method that seems to change one returns a new string, and equal literals are one shared object.
+
+<Run title="6. Strings are immutable">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String drink = "latte";
+        String loud = drink.toUpperCase();
+        drink.concat(" with oat milk");            // result thrown away
+        System.out.println(drink + " / " + loud);
+
+        String a = "Bean Bar";
+        String b = "Bean Bar";
+        String c = "Bean " + "Bar";                // joined by javac: a constant
+        String d = new String("Bean Bar");         // forces a new object
+        System.out.println("a == b: " + (a == b));
+        System.out.println("a == c: " + (a == c));
+        System.out.println("a == d: " + (a == d));
+        System.out.println("a.equals(d): " + a.equals(d));
+        System.out.println("a == d.intern(): " + (a == d.intern()));
+
+        String s = "";
+        for (int i = 1; i <= 5; i++) {
+            s += i;                                // a new String every time
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 1; i <= 5; i++) {
+            sb.append(i);                          // one builder, changed in place
+        }
+        System.out.println(s + " " + sb);
+    }
+}
+```
+
+```text
+latte / LATTE
+a == b: true
+a == c: true
+a == d: false
+a.equals(d): true
+a == d.intern(): true
+12345 12345
+```
+
+</Run>
+
+`drink.concat(...)` built a new string and the program threw it away, so `drink` is unchanged. `intern()` looks the string up in the pool and returns the shared copy. You rarely need it; the point is that `==` on strings tests identity, which is why Foundations 6 told you to use `equals`.
+
+## <span class="sec-tag">The project</span>Immutable Money and numbered orders
+
+The project puts both halves of the lesson together. `Money` is immutable: a `final` class with `private final` fields, whose `plus`, `minus` and `times` return new objects. `Order` uses a **shared static counter** to give each order the next number, and a `Bill` keeps a defensive copy of the orders it was given.
+
+<Run title="7. Money and orders">
+
+```java
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        Money latte = Money.parse("3.20", "EUR");
+        Money cake = Money.parse("2.75", "EUR");
+        Money tip = Money.parse("0.50", "EUR");
+
+        List<Order> orders = new ArrayList<>();
+        orders.add(new Order("latte", latte));
+        orders.add(new Order("latte", latte));        // same Money object, safely shared
+        orders.add(new Order("carrot cake", cake));
+        Bill bill = new Bill("table 4", orders, tip);
+
+        orders.add(new Order("espresso", Money.parse("2.50", "EUR")));  // after the bill
+        bill.print();
+        System.out.println("orders taken today: " + Order.taken());
+        System.out.println("latte still costs " + latte);
+        System.out.println("three lattes: " + latte.times(3));
+
+        try {
+            latte.plus(Money.parse("100", "BDT"));
+        } catch (IllegalArgumentException e) {
+            System.out.println("refused: " + e.getMessage());
+        }
+    }
+}
+
+final class Money {
+    private static final int CENTS_PER_UNIT = 100;
+    private final long cents;
+    private final String currency;
+
+    Money(long cents, String currency) {
+        if (currency == null || currency.length() != 3) {
+            throw new IllegalArgumentException("currency must be a 3-letter code");
+        }
+        this.cents = cents;
+        this.currency = currency;
+    }
+
+    static Money parse(String amount, String currency) {
+        long c = new BigDecimal(amount).movePointRight(2).longValueExact();
+        return new Money(c, currency);
+    }
+
+    Money plus(Money other) { return new Money(Math.addExact(cents, same(other).cents), currency); }
+    Money minus(Money other) { return new Money(Math.subtractExact(cents, same(other).cents), currency); }
+    Money times(int n) { return new Money(Math.multiplyExact(cents, n), currency); }
+
+    private Money same(Money other) {
+        if (!currency.equals(other.currency)) {
+            throw new IllegalArgumentException("can't mix " + currency + " and " + other.currency);
+        }
+        return other;
+    }
+
+    public String toString() {
+        return String.format("%d.%02d %s", cents / CENTS_PER_UNIT, Math.abs(cents % CENTS_PER_UNIT), currency);
+    }
+}
+
+final class Order {
+    private static int nextNumber = 1;              // the shared counter
+    private final int number;
+    private final String item;
+    private final Money price;
+
+    Order(String item, Money price) {
+        this.number = nextNumber++;
+        this.item = item;
+        this.price = price;
+    }
+
+    static int taken() { return nextNumber - 1; }
+    Money price() { return price; }
+    String line() { return String.format("#%d %-12s %s", number, item, price); }
+}
+
+final class Bill {
+    private final String table;
+    private final List<Order> orders;
+    private final Money tip;
+
+    Bill(String table, List<Order> orders, Money tip) {
+        this.table = table;
+        this.orders = List.copyOf(orders);          // defensive copy
+        this.tip = tip;
+    }
+
+    void print() {
+        System.out.println("Bill for " + table);
+        Money total = Money.parse("0", "EUR");
+        for (Order o : orders) {
+            System.out.println("  " + o.line());
+            total = total.plus(o.price());          // a new Money each time
+        }
+        System.out.println("  tip             " + tip);
+        System.out.println("  total           " + total.plus(tip));
+    }
+}
+```
+
+```text
+Bill for table 4
+  #1 latte        3.20 EUR
+  #2 latte        3.20 EUR
+  #3 carrot cake  2.75 EUR
+  tip             0.50 EUR
+  total           9.65 EUR
+orders taken today: 4
+latte still costs 3.20 EUR
+three lattes: 9.60 EUR
+refused: can't mix EUR and BDT
+```
+
+</Run>
+
+What to notice:
+
+- **`total = total.plus(o.price())`.** Because `plus` returns a new object, you have to keep the result. Writing `total.plus(o.price());` on its own would compile and do nothing, exactly like `drink.concat(...)` in program 6.
+- **Two orders share one `latte` object.** That's safe only because `Money` is immutable. If `Money` had a `setCents` method, changing one order's price would silently change the other's, and the menu's too.
+- **The espresso isn't on the bill.** It was added to `orders` after the bill was made, and `Bill` had already taken its own copy with `List.copyOf`. It still counts in `Order.taken()`, because the counter is shared by every `Order`, wherever it ends up.
+- **Money stores cents in a `long`.** `parse` uses `BigDecimal` (Foundations 2) to turn `"3.20"` into exactly 320, and `longValueExact` throws if someone passes `"3.205"`, so a fraction of a cent can't sneak in. `Math.addExact` and friends throw on overflow instead of wrapping round to a negative balance.
+- **`CENTS_PER_UNIT` is a private constant.** It names the 100 so the formatting line explains itself, and it's private because it's an implementation detail nobody outside needs.
+
+`Money` has no `equals` method yet, so two separate `Money` objects for 3.20 EUR aren't equal. The lesson on equals, hashCode and toString fixes that, and the records lesson shows how a `record` gives you an immutable class like this in a few lines.
+
+<Callout kind="core">
+A <code>static final</code> field of a primitive type or <code>String</code>, set to a constant expression, is a <b>compile-time constant</b>. javac copies its value into every class that uses it, which is why program 2 read <code>Menu.SHOP</code> without initialising <code>Menu</code>. The catch: if a library changes such a constant, code compiled against the old value keeps the old value until it's recompiled.
+</Callout>
+
+<Callout kind="cs">
+C# splits Java's <code>final</code> in two: <code>const</code> for compile-time constants (Java's <code>static final</code> with a constant value, inlined the same way) and <code>readonly</code> for fields set once in the constructor (Java's <code>final</code> field). A Java <code>static final</code> field set to <code>new ...</code> is like C#'s <code>static readonly</code>.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A class has static int count and ten objects of it exist. How many count variables are there?", o:["Ten, one per object","One, shared by the class","None until a static method is called","Eleven: one per object plus the class's"], a:1, w:"A static field belongs to the class, so there is exactly one, however many objects exist (even zero)."},
+{q:"final int[] a = {1, 2}; Which line compiles?", o:["a = new int[3];","a[0] = 5;","Neither","Both"], a:1, w:"final stops the variable being pointed at another array. The array it points at can still be changed."},
+{q:"Why does a static method get a compile error when it reads an instance field directly?", o:["Static methods can't read any fields","There's no this: no object whose field it would read","Instance fields are always private","Because static methods run before the constructor"], a:1, w:"A static method runs on the class, not on an object, so an instance field name has no object to belong to. Pass an object in, or make the method an instance method."},
+{q:"Money price = ...; price.plus(tip); System.out.println(price); What does it print, if Money is immutable?", o:["price plus the tip","The original price","Nothing: it throws","A compile error"], a:1, w:"plus returns a new Money, which this code throws away. price still refers to the unchanged original. Write price = price.plus(tip) to keep the result."},
+{q:"Which is NOT a reason String is immutable?", o:["Literals can be shared through the string pool","Its hash code can be cached","Strings can be passed between threads without locks","It makes += in a loop fast"], a:3, w:"Immutability makes += in a loop slow, because each step creates a new String. That's why StringBuilder exists."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A ticket machine
+
+Write a class `Ticket` whose objects get ids `Q-001`, `Q-002` and so on from a shared static counter. The prefix `"Q-"` should be a constant, the id a `final` field, and a static method `issued()` should say how many tickets exist. Print three tickets and the count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tickets">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("issued: " + Ticket.issued());
+        Ticket a = new Ticket();
+        Ticket b = new Ticket();
+        Ticket c = new Ticket();
+        System.out.println(a.id() + " " + b.id() + " " + c.id());
+        System.out.println("issued: " + Ticket.issued());
+    }
+}
+
+final class Ticket {
+    static final String PREFIX = "Q-";
+    private static int next = 1;
+    private final String id;
+
+    Ticket() {
+        id = String.format("%s%03d", PREFIX, next++);
+    }
+
+    String id() { return id; }
+    static int issued() { return next - 1; }
+}
+```
+
+```text
+issued: 0
+Q-001 Q-002 Q-003
+issued: 3
+```
+
+</Run>
+
+`next` is private, so the only way to change it is by making a ticket. No outside code can skip numbers or reuse one.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Make Point immutable
+
+This `Point` has setters, so anyone holding a reference can move it. Rewrite it as an immutable class with `x()`, `y()`, `withX(int)` and `moveBy(int dx, int dy)` that return new points. Show that moving a copy leaves the original where it was.
+
+```java
+class Point {
+    int x, y;
+    void setX(int x) { this.x = x; }
+    void setY(int y) { this.y = y; }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Immutable Point">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Point start = new Point(2, 3);
+        Point moved = start.moveBy(5, -1);
+        Point lined = moved.withX(0);
+        System.out.println("start " + start);
+        System.out.println("moved " + moved);
+        System.out.println("lined " + lined);
+    }
+}
+
+final class Point {
+    private final int x;
+    private final int y;
+
+    Point(int x, int y) {
+        this.x = x;
+        this.y = y;
+    }
+
+    int x() { return x; }
+    int y() { return y; }
+
+    Point withX(int newX) { return new Point(newX, y); }
+    Point moveBy(int dx, int dy) { return new Point(x + dx, y + dy); }
+
+    public String toString() { return "(" + x + ", " + y + ")"; }
+}
+```
+
+```text
+start (2, 3)
+moved (7, 2)
+lined (0, 2)
+```
+
+</Run>
+
+Method names like `withX` are the usual way to say "a copy with one thing different". You'll see the same naming on `LocalDate`, `withYear` for example.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Plug the array leak
+
+`Team` below stores and returns its array directly. Show the leak: change the caller's array after creating the team, and change the array returned by `members()`. Then write `SafeTeam`, which copies the array in the constructor and in the getter, and show the same attacks fail.
+
+```java
+final class Team {
+    private final String[] members;
+    Team(String[] members) { this.members = members; }
+    String[] members() { return members; }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Array copies">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        String[] names = {"Ana", "Rafi", "Nadia"};
+        Team team = new Team(names);
+        SafeTeam safe = new SafeTeam(names);
+
+        names[0] = "Intruder";
+        team.members()[1] = "Intruder";
+        safe.members()[1] = "Intruder";
+
+        System.out.println("team: " + Arrays.toString(team.members()));
+        System.out.println("safe: " + Arrays.toString(safe.members()));
+    }
+}
+
+final class Team {
+    private final String[] members;
+    Team(String[] members) { this.members = members; }
+    String[] members() { return members; }
+}
+
+final class SafeTeam {
+    private final String[] members;
+    SafeTeam(String[] members) { this.members = members.clone(); }
+    String[] members() { return members.clone(); }
+}
+```
+
+```text
+team: [Intruder, Intruder, Nadia]
+safe: [Ana, Rafi, Nadia]
+```
+
+</Run>
+
+Arrays have no read-only version, so `SafeTeam` copies in both directions. If you can, store a `List` with `List.copyOf` instead: then one copy going in is enough.
+
+</details>
+</div>

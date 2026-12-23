@@ -1,0 +1,711 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Variables and primitive types"
+track: f
+module: f2
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every value in a Java program has a type, and the type decides how much memory it takes, what range it can hold and what happens when it runs out of room. You'll meet the eight primitive types, write literals the way Java reads them, use var and final, convert between types with and without casts, catch integer overflow before it bites, and use BigDecimal so money adds up to the cent. The project is a unit converter for a coffee shop that never loses a cent."
+next:
+  href: lessons/operators-and-expressions/
+  label: "Next: Operators and expressions"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Boxes of fixed size
+
+<Fig name="f2-primitives" wide caption="The eight primitive types and their sizes. Values flow along the arrows on their own (<b>widening</b>). Going the other way is <b>narrowing</b>: you must write a cast such as <code>(int)</code>, and bits may be thrown away." />
+
+Three ideas carry this lesson:
+
+1. **A variable is a named box with a fixed type.** `int cups = 120;` makes a 32-bit box called `cups` that can only ever hold `int` values. The compiler checks every assignment, so a whole class of mistakes never reaches your users.
+2. **Primitives have fixed sizes, so they can run out of room.** An `int` holds about 2.1 billion either way. Go past that and the number silently wraps round to the other end. A `double` holds huge numbers but only about 16 significant digits, and it can't store 0.1 exactly.
+3. **Small to big is automatic, big to small needs a cast.** Java widens an `int` to a `long` or a `double` for you because nothing is lost. Squeezing a `double` into an `int` might lose data, so Java makes you write `(int)` to show you meant it.
+
+## <span class="sec-tag">The theory</span>Types, literals and conversions
+
+### Declaring and assigning
+
+A declaration names a type and a variable; an assignment puts a value in it. You usually do both at once:
+
+```java
+int cups;            // declare
+cups = 120;          // assign
+double price = 3.20; // declare and assign together
+cups = cups + 1;     // read the old value, store a new one
+```
+
+Names start with a letter, `_` or `$`, then any letters, digits, `_` or `$`. Java style is **lowerCamelCase** for variables (`beansPerCup`), and names are case-sensitive, so `cups` and `Cups` are different variables.
+
+A local variable (one declared inside a method) has no value until you give it one, and the compiler refuses to let you read it before that:
+
+```java
+int total;
+System.out.println(total);   // error: variable total might not have been initialized
+```
+
+Fields in a class are different: they start at a default of `0`, `0.0`, `false` or the character with code 0. You'll meet fields properly in section 2.
+
+### The eight primitive types
+
+Java has exactly eight **primitive types**. Everything else (`String`, arrays, your own classes) is a *reference type*, which you'll meet later. Primitives are plain values stored directly in the variable, with no object around them.
+
+| Type | Size | Range or precision | Typical use |
+|---|---|---|---|
+| `byte` | 8 bits | -128 to 127 | raw bytes from files and networks |
+| `short` | 16 bits | -32,768 to 32,767 | rarely used today |
+| `int` | 32 bits | about -2.1 to 2.1 billion | the default whole number: counts, indexes, scores |
+| `long` | 64 bits | about ±9.2 × 10^18 | big counts, IDs, times in milliseconds, money in cents |
+| `float` | 32 bits | about 7 significant digits | graphics, huge arrays where memory matters |
+| `double` | 64 bits | about 16 significant digits | the default decimal: measurements, maths, science |
+| `char` | 16 bits | 0 to 65,535 | one UTF-16 code unit, such as `'A'` |
+| `boolean` | not fixed by the language | `true` or `false` | conditions and flags |
+
+In everyday code you mostly use four of them: `int`, `long`, `double` and `boolean`, plus `char` when you work with text. The sizes are the same on every computer. A C programmer has to wonder whether `int` is 16, 32 or 64 bits on a given machine; in Java it is always 32.
+
+The whole-number types are all **signed** and use *two's complement*: the top bit says whether the number is negative. That is why `byte` goes to 127 but down to -128. `char` is the one unsigned type, because it holds character codes.
+
+Each primitive has a matching class in `java.lang` with useful constants and methods: `Integer.MAX_VALUE`, `Long.MIN_VALUE`, `Double.MAX_VALUE`, `Character.isDigit('7')`. Those classes are called **wrapper classes**, and you'll lean on them again with collections in section 3.
+
+### Literals: writing values in code
+
+A **literal** is a value written straight into your source. Java reads each literal as a particular type:
+
+| You write | Java reads it as | Notes |
+|---|---|---|
+| `42` | `int` | any whole number without a suffix |
+| `42L` | `long` | always use a capital `L`; a small `l` looks like `1` |
+| `3.5` | `double` | any number with a point or exponent |
+| `3.5f` | `float` | `f` or `F` |
+| `1.6e-19` | `double` | scientific notation: 1.6 × 10^-19 |
+| `0xFF`, `0b1010`, `017` | `int` | hexadecimal, binary, and **octal** (a leading zero!) |
+| `'A'`, `'\n'`, `'\u00e9'` | `char` | single quotes; escapes for special characters |
+| `true`, `false` | `boolean` | |
+
+**Underscores** may go between digits to make big numbers readable: `1_000_000`, `0xFF_EC_DE_5E`, `100_000_000_000L`. The compiler ignores them. They can't go at the start or end, or next to the point.
+
+Two traps are worth naming now. First, a whole number with no suffix is an `int`, even when you're storing it in a `long`:
+
+```java
+long stars = 3_000_000_000;   // error: integer number too large
+long stars = 3_000_000_000L;  // fine
+```
+
+Second, a leading zero means octal (base 8), a leftover from C. `int code = 010;` stores eight, not ten. Never pad numbers with zeros in Java source.
+
+A decimal literal is a `double`, so `float sugar = 2.5;` fails with *possible lossy conversion from double to float*. Write `2.5f`. Whole-number constants are more relaxed: `byte b = 100;` compiles, because the compiler can see that the constant 100 fits in a byte.
+
+### var: let the compiler write the type
+
+Since Java 10, a local variable can be declared with `var`, and the compiler fills in the type from the value on the right:
+
+```java
+var cups = 120;          // int
+var price = 3.20;        // double
+var big = 120L;          // long
+var name = "Mahin";      // String
+```
+
+The variable still has a fixed type: `var` is not "any type". After `var cups = 120;`, writing `cups = 2.5;` is a compile error. Rules for `var`:
+
+- Only for local variables (and loop variables), never fields, parameters or return types.
+- It needs a value right away: `var x;` doesn't compile, and neither does `var y = null;`, because there is nothing to infer from.
+- Watch the literal: `var total = 0;` makes an `int`, even if you meant to add up decimals later.
+
+Use `var` when the type is obvious from the right-hand side or long and noisy to write. Write the type when it tells the reader something. In this course you'll see both.
+
+### final: assign once
+
+`final` on a local variable means it can be given a value once and never changed:
+
+```java
+final double vatRate = 0.20;
+vatRate = 0.25;   // error: cannot assign a value to final variable vatRate
+```
+
+It's documentation the compiler enforces: a reader knows the value at the top is the value all the way down. Constants that belong to a whole class are written `static final` with an UPPER_SNAKE_CASE name, such as `static final int MAX_CUPS = 12;`. You can combine the two keywords: `final var name = "Ana";`.
+
+### Widening and narrowing
+
+Java converts a value to a bigger type automatically. This is a **widening** conversion and it follows the arrows in the picture: `byte` to `short` to `int` to `long` to `float` to `double`, and `char` to `int`.
+
+```java
+int beans = 250;
+long many = beans;      // fine
+double grams = beans;   // fine: 250.0
+```
+
+Going the other way is a **narrowing** conversion, and you must ask for it with a **cast**, the target type in brackets:
+
+| Cast | Result | Why |
+|---|---|---|
+| `(int) 3.99` | `3` | decimals are chopped off toward zero, not rounded |
+| `(int) -3.99` | `-3` | toward zero again |
+| `(byte) 200` | `-56` | only the lowest 8 bits are kept |
+| `(int) 3_000_000_000L` | `-1294967296` | only the lowest 32 bits are kept |
+| `(int) 1e20` | `2147483647` | a too-big decimal is clamped to the int range |
+| `(char) 74` | `'J'` | a number becomes the character with that code |
+
+To round instead of chop, use `Math.round(3.99)`, which gives the `long` 4.
+
+One widening conversion can still lose information: `long` or `int` to `float`, and `long` to `double`. A `float` has 24 bits of precision and a `double` 53, so very large whole numbers get rounded to the nearest value they can hold. Java allows it without a cast because the *size* is kept, only the last digits go.
+
+Mixed arithmetic widens too. In `7 / 2.0` the `7` becomes a `double` first, so you get 3.5. In `7 / 2` both are `int`, so you get integer division and the answer 3. Lesson 3 covers this in full.
+
+### Integer overflow
+
+When an `int` calculation goes past `Integer.MAX_VALUE`, Java doesn't stop or warn. The result **wraps around**: `Integer.MAX_VALUE + 1` is `Integer.MIN_VALUE`. That's how the hardware adds 32-bit numbers, and Java chose speed and predictability over a check on every addition.
+
+Wrapping is rarely what you want. Three habits protect you:
+
+- Use `long` for anything that could grow large: totals, milliseconds, file sizes, population counts.
+- Make sure the *calculation* is done in `long`, not only the variable. In `long ms = 24 * 60 * 60 * 1000 * 1000;` every number is an `int`, the multiplication overflows as `int`, and the wrong answer is widened afterwards. Write `24L * ...` so the work starts in `long`.
+- Where an overflow would be a real bug, use the exact methods in `Math`: `addExact`, `subtractExact`, `multiplyExact`, `incrementExact`, `negateExact` and `toIntExact`. They do the same sum but throw an `ArithmeticException` instead of wrapping.
+
+Decimals overflow differently: a `double` that gets too big becomes `Infinity`, and `0.0 / 0.0` is `NaN` (not a number). No exception either way.
+
+### Why double is wrong for money
+
+A `double` stores numbers in binary. In the same way that 1/3 has no exact decimal form (0.3333...), 1/10 has no exact binary form. So `0.1` is stored as the nearest binary fraction, which is very slightly off, and the errors show up when you add:
+
+```java
+System.out.println(0.1 + 0.2);         // 0.30000000000000004
+System.out.println((int) (4.35 * 100)); // 434, not 435
+```
+
+For science that tiny error doesn't matter. For money it does: customers and tax offices count every cent. Java gives you two good options:
+
+- **Store cents in a `long`.** `435` cents is exact, adds exactly, and is fast. Convert to euros only when you print.
+- **Use `java.math.BigDecimal`**, a class that stores a decimal number exactly as digits plus a *scale* (how many digits sit after the point). It's slower than `double` but never surprises you.
+
+Rules for `BigDecimal`:
+
+```java
+new BigDecimal("0.10")          // from a String: exactly 0.10
+BigDecimal.valueOf(0.1)          // from a double via its shortest text form: 0.1
+new BigDecimal(0.1)              // the double's real binary value: 0.1000000000000000055511...
+a.add(b)  a.subtract(b)  a.multiply(b)
+a.divide(b, 2, RoundingMode.HALF_UP)   // say how many places and how to round
+a.setScale(2, RoundingMode.HALF_EVEN)  // round to cents
+a.compareTo(b) == 0             // equal in value: 2.0 and 2.00 are equal
+a.equals(b)                     // equal in value AND scale: 2.0 and 2.00 are not
+```
+
+`BigDecimal` values are objects, so you call methods instead of using `+` and `*`, and every method returns a new `BigDecimal` rather than changing the old one. A `divide` without a scale throws an exception if the answer never ends, such as 10 divided by 3, which is Java refusing to guess how you'd like to round.
+
+`HALF_UP` is the rounding you learned at school: 2.345 becomes 2.35. `HALF_EVEN` ("banker's rounding") sends exact halves to the even neighbour, so 2.345 becomes 2.34 and 2.355 becomes 2.36. Over many sums it doesn't drift upwards, which is why accountants like it. Pick one on purpose and use it everywhere.
+
+<Callout kind="cs">
+C# has a built-in <code>decimal</code> type and a <code>checked</code> keyword that turns overflow into an exception. Java has neither: use <code>BigDecimal</code> for exact decimals and <code>Math.addExact</code> and friends where overflow must be caught. Java also has no unsigned integer types except <code>char</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Primitives at work
+
+First, the limits. Each wrapper class knows its own range. Notice `(int)` in front of the `char` limits: without it, `println` would print the characters themselves, and those two are invisible.
+
+<Run title="1. The eight primitives and their limits">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("byte    " + Byte.MIN_VALUE + " to " + Byte.MAX_VALUE);
+        System.out.println("short   " + Short.MIN_VALUE + " to " + Short.MAX_VALUE);
+        System.out.println("int     " + Integer.MIN_VALUE + " to " + Integer.MAX_VALUE);
+        System.out.println("long    " + Long.MIN_VALUE + " to " + Long.MAX_VALUE);
+        System.out.println("float   up to " + Float.MAX_VALUE);
+        System.out.println("double  up to " + Double.MAX_VALUE);
+        System.out.println("char    " + (int) Character.MIN_VALUE + " to "
+                + (int) Character.MAX_VALUE);
+        System.out.println("boolean " + true + " or " + false);
+
+        int cups = 120;
+        double price = 3.20;
+        boolean open = true;
+        char size = 'M';
+        System.out.println(cups + " cups, size " + size + ", " + price
+                + " each, open: " + open);
+    }
+}
+```
+
+```text
+byte    -128 to 127
+short   -32768 to 32767
+int     -2147483648 to 2147483647
+long    -9223372036854775808 to 9223372036854775807
+float   up to 3.4028235E38
+double  up to 1.7976931348623157E308
+char    0 to 65535
+boolean true or false
+120 cups, size M, 3.2 each, open: true
+```
+
+</Run>
+
+`3.20` printed as `3.2`: a `double` stores a number, not the way you typed it, so trailing zeros are gone. Keep that in mind for prices; `BigDecimal` and `printf` both fix it.
+
+Now literals. Every line here is legal Java, including the octal trap.
+
+<Run title="2. Literals, underscores and suffixes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int population = 21_741_000;          // underscores are only for your eyes
+        long starsInGalaxy = 100_000_000_000L; // L makes a long literal
+        float sugar = 2.5f;                    // f makes a float literal
+        double milk = 0.25;                    // a plain decimal is a double
+        double charge = 1.6e-19;               // scientific notation
+        int red = 0xFF;                        // hexadecimal
+        int flags = 0b1010_0001;               // binary
+        int octalTrap = 010;                   // a leading 0 means octal
+        char letter = 'J';
+        char viaCode = '\u0041';               // a Unicode escape
+        char tab = '\t';
+
+        System.out.println(population + " " + starsInGalaxy);
+        System.out.println(sugar + " " + milk + " " + charge);
+        System.out.println(red + " " + flags + " " + octalTrap);
+        System.out.println(letter + "" + viaCode + tab + "|");
+        System.out.println(letter + 1);              // char + int is an int
+        System.out.println((char) (letter + 1));     // cast back to see the letter
+    }
+}
+```
+
+```text
+21741000 100000000000
+2.5 0.25 1.6E-19
+255 161 8
+JA	|
+75
+K
+```
+
+</Run>
+
+Look at the last two lines. Arithmetic on a `char` works on its number, so `'J' + 1` is the `int` 75. Casting back with `(char)` gives the next letter, `K`. On the line before, `letter + ""` starts a string, so the characters are joined instead of added.
+
+`final` and `var` are both checked by the compiler. This program breaks both rules, and javac reports each one with the line number:
+
+<Run title="3. final and var are enforced" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        final double vatRate = 0.20;
+        var total = 12;
+        total = total * (1 + vatRate);
+        vatRate = 0.25;
+        System.out.println(total);
+    }
+}
+```
+
+```text
+Main.java:5: error: incompatible types: possible lossy conversion from double to int
+        total = total * (1 + vatRate);
+                      ^
+Main.java:6: error: cannot assign a value to final variable vatRate
+        vatRate = 0.25;
+        ^
+2 errors
+```
+
+</Run>
+
+`var total = 12` made `total` an `int`, so storing a `double` result back in it is a narrowing conversion that needs a cast. The fix is `var total = 12.0;` or `double total = 12;`. The second error is the `final` rule.
+
+Casts in both directions, with the results the picture predicted:
+
+<Run title="4. Widening and narrowing casts">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int beans = 250;
+        long bigBeans = beans;            // widening: automatic
+        double grams = beans;             // int to double: automatic
+        System.out.println(bigBeans + " " + grams);
+
+        double price = 3.99;
+        int whole = (int) price;          // narrowing: chops toward zero
+        System.out.println(whole + " " + (int) -3.99);
+        System.out.println(Math.round(price) + " " + Math.round(-3.5));
+
+        int big = 200;
+        byte small = (byte) big;          // keeps only the lowest 8 bits
+        System.out.println(small);
+        System.out.println((int) 3_000_000_000L);
+        System.out.println((int) 1e20 + " " + (int) Double.NaN);
+
+        int twoTo24PlusOne = 16_777_217;
+        float f = twoTo24PlusOne;         // widening, but float has 24 bits of precision
+        System.out.println((int) f);
+
+        System.out.println(7 / 2 + " " + 7 / 2.0 + " " + (double) 7 / 2);
+    }
+}
+```
+
+```text
+250 250.0
+3 -3
+4 -3
+-56
+-1294967296
+2147483647 0
+16777216
+3 3.5 3.5
+```
+
+</Run>
+
+Four things to notice. `Math.round(-3.5)` gives -3, because `Math.round` rounds halves *up*, toward positive infinity. The float line prints 16777216: the widening was allowed, yet the last digit is gone. And a decimal that can't fit is clamped to the `int` range, while `NaN` becomes 0. And `(double) 7 / 2` casts the 7 first (a cast binds tighter than `/`), so the division is done in `double`.
+
+Overflow wraps silently, and a `long` variable doesn't help if the sum was done in `int`. `Math.addExact` turns the silent wrap into an exception. The `try` and `catch` here catch that exception so the program can print its message and carry on; the Exceptions lesson in section 2 explains them properly.
+
+<Run title="5. Integer overflow and Math.addExact">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int max = Integer.MAX_VALUE;
+        System.out.println(max + 1);                  // wraps round to the minimum
+        System.out.println(Integer.MIN_VALUE - 1);    // and the other way
+
+        long microsWrong = 24 * 60 * 60 * 1000 * 1000;  // int maths, widened too late
+        long microsRight = 24L * 60 * 60 * 1000 * 1000; // long maths from the start
+        System.out.println(microsWrong + " vs " + microsRight);
+
+        int points = 2_000_000_000;
+        System.out.println(Math.addExact(points, 147_483_647));   // exactly MAX_VALUE
+        try {
+            System.out.println(Math.addExact(points, 147_483_648));
+        } catch (ArithmeticException e) {
+            System.out.println("Caught: " + e.getMessage());
+        }
+        System.out.println(Math.addExact(2_000_000_000L, 2_000_000_000L)); // long version
+        System.out.println(1e308 * 10 + " " + 0.0 / 0.0);
+    }
+}
+```
+
+```text
+-2147483648
+2147483647
+500654080 vs 86400000000
+2147483647
+Caught: integer overflow
+4000000000
+Infinity NaN
+```
+
+</Run>
+
+The wrong value, 500654080, looks like a perfectly ordinary number. That's what makes overflow dangerous: nothing crashes, the answer is quietly wrong. The last line shows that `double` doesn't wrap: it goes to `Infinity`, and a meaningless division gives `NaN`.
+
+Finally, decimals and money. Compare what `double` does with what `BigDecimal` does with the same values.
+
+<Run title="6. double versus BigDecimal">
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(0.1 + 0.2);
+        System.out.println(1.10 * 3);
+        System.out.println((int) (4.35 * 100));
+
+        System.out.println(new BigDecimal(0.1));       // the double's exact value
+        System.out.println(new BigDecimal("0.1"));     // what you meant
+        System.out.println(BigDecimal.valueOf(0.1));   // also fine
+
+        BigDecimal a = new BigDecimal("0.10");
+        BigDecimal b = new BigDecimal("0.20");
+        System.out.println(a.add(b));
+        System.out.println(new BigDecimal("1.10").multiply(BigDecimal.valueOf(3)));
+
+        BigDecimal bill = new BigDecimal("10.00");
+        System.out.println(bill.divide(BigDecimal.valueOf(3), 2, RoundingMode.HALF_UP));
+
+        BigDecimal x = new BigDecimal("2.345");
+        System.out.println(x.setScale(2, RoundingMode.HALF_UP) + " "
+                + x.setScale(2, RoundingMode.HALF_EVEN));
+
+        BigDecimal two = new BigDecimal("2.0");
+        BigDecimal twoPointZeroZero = new BigDecimal("2.00");
+        System.out.println(two.equals(twoPointZeroZero) + " "
+                + (two.compareTo(twoPointZeroZero) == 0));
+    }
+}
+```
+
+```text
+0.30000000000000004
+3.3000000000000003
+434
+0.1000000000000000055511151231257827021181583404541015625
+0.1
+0.1
+0.30
+3.30
+3.33
+2.35 2.34
+false true
+```
+
+</Run>
+
+`new BigDecimal(0.1)` reveals the long binary fraction hiding behind the literal `0.1`. Building from a `String` gives exactly the decimal you wrote. Note also that `0.10 + 0.20` printed as `0.30`: a `BigDecimal` keeps its scale, which is perfect for prices. And because `equals` compares the scale too, compare money values with `compareTo`.
+
+<Callout kind="core">
+javac works out constant expressions such as <code>24 * 60 * 60 * 1000 * 1000</code> at compile time, using the same <code>int</code> rules as the running program, so the wrapped value 500654080 is baked straight into the class file. Run <code>javap -c</code> on program 5 and you'll find a single <code>ldc2_w</code> instruction loading the long 500654080, with no multiplication left at all.
+</Callout>
+
+## <span class="sec-tag">The project</span>A unit converter that never loses a cent
+
+A coffee shop buys beans priced per kilogram and sells bags in grams and in ounces for visitors. The converter turns money into cents, grams into ounces and back, and per-kilogram prices into per-bag prices, without a single rounding surprise. It uses `BigDecimal` for every money and weight value, and `long` cents with `Math.addExact` for the till.
+
+The conversion factors are exact by international definition: one pound is exactly 453.59237 grams, and an ounce is exactly one sixteenth of that. Because they are exact, they go in as `String`s.
+
+<Run title="7. Bean Bar unit converter">
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Main {
+    // Exact by definition: 1 lb = 453.59237 g, and 1 oz = 1/16 lb
+    static final BigDecimal GRAMS_PER_POUND = new BigDecimal("453.59237");
+    static final BigDecimal GRAMS_PER_OUNCE = new BigDecimal("28.349523125");
+    static final BigDecimal GRAMS_PER_KG = new BigDecimal("1000");
+
+    public static void main(String[] args) {
+        System.out.println("== Bean Bar unit converter ==");
+
+        // 1. Money to cents: the classic lost cent, then the fix
+        double priceD = 4.35;
+        int centsD = (int) (priceD * 100);
+        BigDecimal price = new BigDecimal("4.35");
+        long cents = price.movePointRight(2).longValueExact();
+        System.out.println("4.35 to cents with double: " + centsD);
+        System.out.println("4.35 to cents exactly:     " + cents);
+        System.out.println("and back again:            " + BigDecimal.valueOf(cents, 2));
+
+        // 2. Weights in both directions
+        BigDecimal twelveOz = new BigDecimal("12").multiply(GRAMS_PER_OUNCE);
+        BigDecimal ozIn250g = new BigDecimal("250").divide(GRAMS_PER_OUNCE, 3, RoundingMode.HALF_UP);
+        System.out.println("12 oz = " + twelveOz + " g");
+        System.out.println("250 g = " + ozIn250g + " oz");
+
+        // 3. A per-kilogram price turned into per-bag prices
+        BigDecimal perKg = new BigDecimal("26.75");
+        System.out.println("Beans at " + perKg + " per kg:");
+        bag("250 g", new BigDecimal("250"), perKg);
+        bag("12 oz", twelveOz, perKg);
+        bag("1 lb", GRAMS_PER_POUND, perKg);
+        bag("1 kg", GRAMS_PER_KG, perKg);
+
+        // 4. The till counts in long cents, with overflow checked
+        long till = 0;
+        till = Math.addExact(till, cents);
+        till = Math.addExact(till, bagCents(GRAMS_PER_POUND, perKg));
+        till = Math.addExact(till, bagCents(GRAMS_PER_KG, perKg));
+        System.out.println("Till: " + till + " cents = " + BigDecimal.valueOf(till, 2));
+
+        // 5. The same three sales added as doubles
+        double tillD = 4.35 + 12.13 + 26.75;
+        System.out.println("Same till as a double: " + tillD);
+    }
+
+    static BigDecimal bagPrice(BigDecimal grams, BigDecimal perKg) {
+        return perKg.multiply(grams).divide(GRAMS_PER_KG).setScale(2, RoundingMode.HALF_UP);
+    }
+
+    static long bagCents(BigDecimal grams, BigDecimal perKg) {
+        return bagPrice(grams, perKg).movePointRight(2).longValueExact();
+    }
+
+    static void bag(String label, BigDecimal grams, BigDecimal perKg) {
+        BigDecimal g = grams.setScale(1, RoundingMode.HALF_UP);
+        System.out.printf("  %-6s %7s g  costs %6s%n", label, g, bagPrice(grams, perKg));
+    }
+}
+```
+
+```text
+== Bean Bar unit converter ==
+4.35 to cents with double: 434
+4.35 to cents exactly:     435
+and back again:            4.35
+12 oz = 340.194277500 g
+250 g = 8.818 oz
+Beans at 26.75 per kg:
+  250 g    250.0 g  costs   6.69
+  12 oz    340.2 g  costs   9.10
+  1 lb     453.6 g  costs  12.13
+  1 kg    1000.0 g  costs  26.75
+Till: 4323 cents = 43.23
+Same till as a double: 43.230000000000004
+```
+
+</Run>
+
+The first block is the bug that the whole project exists to avoid. `4.35 * 100` in `double` is a hair under 435, and the cast chops it to 434: a customer charged one cent too little, thousands of times a day. `movePointRight(2)` on a `BigDecimal` shifts the decimal point exactly, and `longValueExact()` converts to `long` but throws if any fraction is left over, so a half-cent can never slip through unnoticed. `BigDecimal.valueOf(cents, 2)` goes back the other way: 435 with a scale of 2 is 4.35.
+
+In `bagPrice`, `divide(GRAMS_PER_KG)` has no rounding mode, and that's safe here because dividing by 1000 always gives a finite decimal. Dividing by an ounce (in the weights block) has no finite answer, so that call says it wants 3 decimal places. The prices are rounded only once, at the very end, with `setScale(2, HALF_UP)`; rounding in the middle of a calculation is how cents go missing.
+
+The till is a `long` count of cents updated with `Math.addExact`. A `long` won't overflow from a coffee shop's takings, but the habit costs nothing and the same code is correct in a bank. The last line adds the same three amounts as `double`s, and the result has picked up a stray tail. Print that on a receipt and someone will ask questions.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which of these declarations compiles?", o:["long stars = 3_000_000_000;","float sugar = 2.5;","long stars = 3_000_000_000L;","int code = 3_000_000_000;"], a:2, w:"A whole-number literal without a suffix is an int, and 3 billion is too big for an int. The L suffix makes it a long literal. 2.5 is a double literal, so a float needs 2.5f."},
+{q:"What does (byte) 200 evaluate to?", o:["200","127","-56","It doesn't compile"], a:2, w:"A cast to byte keeps only the lowest 8 bits. 200 in binary is 11001000, and as a signed byte that pattern means -56."},
+{q:"int x = Integer.MAX_VALUE; x = x + 1; What is x now?", o:["An ArithmeticException is thrown","Integer.MIN_VALUE, with no error","Integer.MAX_VALUE, because it stops at the top","2147483648"], a:1, w:"Plain int arithmetic wraps around silently. Use Math.addExact if you want an exception instead."},
+{q:"Why write new BigDecimal(\"0.1\") rather than new BigDecimal(0.1)?", o:["The String version is exactly 0.1; the double version captures the double's tiny binary error","The double version doesn't compile","They are the same, the String version is only faster","BigDecimal can't store numbers smaller than 1 from a double"], a:0, w:"0.1 as a double is really 0.1000000000000000055511151231257827... and new BigDecimal(double) keeps all of that. Use the String constructor or BigDecimal.valueOf(double)."},
+{q:"Which line does not compile?", o:["var cups = 120;","var name = \"Ana\";","final var rate = 0.2;","var total;"], a:3, w:"var needs a value on the same line so the compiler can work out the type. var total; gives it nothing to infer from."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Seconds in a century
+
+Work out how many seconds there are in 100 years of 365 days, first with plain `int` arithmetic, then correctly with `long`. Then use `Math.multiplyExact` on `int` values to show that the `int` version really overflows instead of trusting your eyes.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Seconds in a century">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int wrong = 100 * 365 * 24 * 60 * 60;
+        long right = 100L * 365 * 24 * 60 * 60;
+        System.out.println("int:  " + wrong);
+        System.out.println("long: " + right);
+
+        int perYear = 365 * 24 * 60 * 60;
+        System.out.println("One year fits in an int: " + perYear);
+        try {
+            System.out.println(Math.multiplyExact(perYear, 100));
+        } catch (ArithmeticException e) {
+            System.out.println("multiplyExact says: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+int:  -1141367296
+long: 3153600000
+One year fits in an int: 31536000
+multiplyExact says: integer overflow
+```
+
+</Run>
+
+One year (31,536,000 seconds) fits easily in an `int`; a century doesn't. Moving the `L` to the first number makes every multiplication happen in `long`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A loyalty discount to the cent
+
+A customer buys a flat white at 3.20, a croissant at 2.75 and a bag of beans at 6.69. Loyalty members get 7.5% off. Use `BigDecimal` to print the subtotal, the discount rounded to cents with `HALF_UP`, and the total. Then do the same with `double` and print both totals side by side.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Loyalty discount">
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Main {
+    public static void main(String[] args) {
+        BigDecimal subtotal = new BigDecimal("3.20")
+                .add(new BigDecimal("2.75"))
+                .add(new BigDecimal("6.69"));
+        BigDecimal discount = subtotal.multiply(new BigDecimal("0.075"))
+                .setScale(2, RoundingMode.HALF_UP);
+        BigDecimal total = subtotal.subtract(discount);
+        System.out.println("Subtotal: " + subtotal);
+        System.out.println("Discount: " + discount);
+        System.out.println("Total:    " + total);
+
+        double subD = 3.20 + 2.75 + 6.69;
+        double totalD = subD - subD * 0.075;
+        System.out.println("double total: " + totalD);
+    }
+}
+```
+
+```text
+Subtotal: 12.64
+Discount: 0.95
+Total:    11.69
+double total: 11.692
+```
+
+</Run>
+
+The `BigDecimal` version rounds the discount once and the total follows exactly. The `double` total has digits no till can charge.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Letters are numbers
+
+Store `'J'` in a `char`. Print its code, the letter five places after it, and its lower-case form by adding 32 (the gap between `'A'` and `'a'` in Unicode). Then turn the digit character `'7'` into the `int` 7 by subtracting `'0'`, and multiply it by 6.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="char arithmetic">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        char letter = 'J';
+        System.out.println("Code of J: " + (int) letter);
+        System.out.println("Five later: " + (char) (letter + 5));
+        System.out.println("Lower case: " + (char) (letter + 32));
+        System.out.println("Gap a - A: " + ('a' - 'A'));
+
+        char digit = '7';
+        int value = digit - '0';
+        System.out.println(value * 6);
+        System.out.println(digit * 6);
+    }
+}
+```
+
+```text
+Code of J: 74
+Five later: O
+Lower case: j
+Gap a - A: 32
+42
+330
+```
+
+</Run>
+
+The last line is the trap: `'7' * 6` multiplies the character code 55, not the digit. `digit - '0'` works because the digits 0 to 9 have consecutive codes. For real code, `Character.getNumericValue` and `Character.toLowerCase` handle every alphabet, not only English.
+
+</details>
+</div>

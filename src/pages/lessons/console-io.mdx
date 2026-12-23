@@ -1,0 +1,788 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Input and output on the console"
+track: f
+module: f8
+meta: about 50 minutes · 8 programs · 5-question quiz · 3 exercises
+lede: "A console program talks to the world through three streams and one number. You'll print to System.out and System.err, read with Scanner and learn its famous traps, read lines with BufferedReader, turn text into numbers without crashing, take command-line arguments and finish with an exit code the shell can check. The project is a quiz that reads answers, keeps score and reports pass or fail."
+next:
+  href: lessons/packages-and-jars/
+  label: "Next: Packages, the classpath and JARs"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Three streams and an exit code
+
+<Fig name="f8-streams" wide caption="Input arrives on <b>System.in</b>, from the keyboard or from a file. Normal output goes to <b>System.out</b>, problems to <b>System.err</b>, and when the program ends it hands the shell an <b>exit code</b>. Below: why <code>nextLine()</code> after <code>nextInt()</code> returns an empty string." />
+
+Three ideas carry this lesson:
+
+1. **Input is a stream of characters, not a form.** The user types `3`, Enter, `Ana`, Enter, and your program sees `3\nAna\n`. Every reading method takes some of those characters and leaves the rest for the next call. Most input bugs come from forgetting what was left behind.
+2. **Never trust input.** People type `two` where you wanted `2`, press Enter on an empty line, or stop typing altogether. A good program checks before it converts, and asks again or explains instead of crashing.
+3. **Output has two channels and a final verdict.** Results go to `System.out`, complaints go to `System.err`, and the exit code (0 for success) tells scripts and other programs whether it worked.
+
+## <span class="sec-tag">The theory</span>Reading, writing and reporting back
+
+### The three standard streams
+
+Every program the operating system starts gets three streams already open. Java exposes them as static fields of `System`:
+
+| Field | Type | Used for |
+|---|---|---|
+| `System.in` | `InputStream` | Raw bytes typed on the keyboard or fed from a file or another program |
+| `System.out` | `PrintStream` | Normal output: results, prompts, reports |
+| `System.err` | `PrintStream` | Error messages and warnings |
+
+Why two output streams? Because they can be sent to different places. In a terminal, `java Main > report.txt` sends `System.out` into the file while `System.err` still appears on screen, so you see the problem even when the output is being saved. `2> errors.txt` redirects the error stream instead. When neither is redirected, both go to the same screen.
+
+Input can be redirected too: `java Main < answers.txt` makes the file look like typing. That's how this site's **Run** button feeds input to programs, and it's a great way to test your own: write the answers once in a file and replay them as often as you like.
+
+You already know `print`, `println` and `printf` from lesson 1. They all live on `PrintStream`, so they work the same on `System.err`. Use `%n` in `printf` rather than `\n`: it writes the right line ending for the system.
+
+### Reading with Scanner
+
+`java.util.Scanner` wraps an input stream and splits it into **tokens**: pieces of text separated by whitespace (spaces, tabs and new lines).
+
+```java
+Scanner in = new Scanner(System.in);
+String word = in.next();          // the next token: "Ana"
+int cups = in.nextInt();          // the next token, as an int
+double price = in.nextDouble();   // the next token, as a double
+String line = in.nextLine();      // everything up to the end of the current line
+```
+
+Each `nextX` has a matching `hasNextX` that looks at the next token without using it up: `hasNext()`, `hasNextInt()`, `hasNextDouble()`, `hasNextLine()`. They answer "is there one, and is it the right kind?", so you can decide before you read.
+
+| Method | Reads | When the input is wrong |
+|---|---|---|
+| `next()` | one token | waits for more, or `NoSuchElementException` at the end |
+| `nextInt()`, `nextDouble()` | one token, converted | `InputMismatchException`, token left unread |
+| `nextLine()` | the rest of this line, without the `\n` | `NoSuchElementException` at the end |
+| `hasNextInt()` and friends | nothing, only looks | returns `false` |
+
+### The traps in Scanner
+
+Scanner is the first input class most people meet, and it has a reputation. Every trap below comes from the same fact: **token methods stop at the end of the token, line methods stop at the end of the line.**
+
+1. **The leftover newline.** The user types `3` and Enter. `nextInt()` reads `3` and stops, leaving the `\n` in the input. The next `nextLine()` finds that `\n` straight away and returns an empty string, so your program seems to skip a question. The fix is to call `nextLine()` once to finish the line, or better, to read *everything* with `nextLine()` and convert it yourself.
+2. **A wrong token isn't consumed.** If the next token is `two`, `nextInt()` throws `InputMismatchException` and leaves `two` exactly where it was. A loop that catches the exception and calls `nextInt()` again will fail forever. Check with `hasNextInt()` first, and throw away a bad token with `next()`.
+3. **Input can run out.** When the user presses Ctrl+D (Ctrl+Z then Enter on Windows) or the file ends, `nextLine()` throws `NoSuchElementException: No line found`. Loop on `hasNextLine()` and the loop ends politely.
+4. **One Scanner per input.** A Scanner reads ahead in chunks of up to 1024 characters and keeps them in its own buffer. If you make a new `Scanner(System.in)` in every method, the first one may already have swallowed input that the second one needed. Make one Scanner in `main` and pass it around.
+5. **Decimal commas.** `nextDouble()` follows the computer's locale, so on a machine set to German or French it expects `3,5`, not `3.5`. Call `in.useLocale(Locale.US)` when the input format is fixed.
+
+<Callout kind="warn">
+Don't close a Scanner that wraps <code>System.in</code>, and don't put it in try-with-resources. Closing the Scanner closes <code>System.in</code> too, and nothing in the program can read from the keyboard again. IntelliJ may suggest closing it; for <code>System.in</code>, ignore that hint.
+</Callout>
+
+### BufferedReader: lines and nothing else
+
+For reading line by line, especially lots of lines, `BufferedReader` is simpler and faster than Scanner:
+
+```java
+BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+String line;
+while ((line = reader.readLine()) != null) {   // null means the input has ended
+    ...
+}
+```
+
+`InputStreamReader` turns bytes into characters (using UTF-8, the default since Java 18), and `BufferedReader` gathers them into lines. `readLine()` returns `null` at the end instead of throwing, which makes the loop above the standard pattern. The one extra bit of ceremony: `readLine()` can throw `IOException`, a *checked* exception, so a method that calls it must either handle it or say `throws IOException` in its header. Writing `public static void main(String[] args) throws IOException` is fine for small programs; the Objects section explains checked exceptions properly.
+
+Which one should you use? Scanner when the input is a mix of words and numbers and a crash on bad input is acceptable, BufferedReader (or Scanner with only `nextLine()`) when you want full control. Java 25's `IO.readln("prompt")`, from lesson 1, is a third option for quick programs: it prints the prompt, reads one line and returns `null` at the end of input.
+
+### Turning text into numbers safely
+
+Every reading method ends with a `String`. To use it as a number you convert it:
+
+```java
+int cups = Integer.parseInt("3");
+double price = Double.parseDouble("3.20");
+long big = Long.parseLong("9000000000");
+```
+
+When the text isn't a valid number they all throw `NumberFormatException`. Some surprises from a real run:
+
+| Text | `Integer.parseInt` | `Double.parseDouble` |
+|---|---|---|
+| `"42"`, `"+7"` | 42, 7 | 42.0, 7.0 |
+| `" 42"` (a space) | fails | 42.0 (it ignores spaces at the ends) |
+| `"4.5"` | fails | 4.5 |
+| `"1e3"` | fails | 1000.0 |
+| `"12_000"` | fails | fails (underscores are only for source code) |
+| `""` | fails | fails |
+
+So: `strip()` the text first, and decide what should happen when it fails. Java has no `tryParse`, so the usual move is a small helper with `try` and `catch`. `try` runs some code; if it throws the named exception, the `catch` block runs instead of the program crashing:
+
+```java
+static int parseOr(String text, int fallback) {
+    try {
+        return Integer.parseInt(text.strip());
+    } catch (NumberFormatException e) {
+        return fallback;            // not a number: use the fallback instead
+    }
+}
+```
+
+That's all the exception handling you need for now. The Exceptions lesson in the Objects section covers the whole story.
+
+<Callout kind="cs">
+In C#, <code>Console.ReadLine()</code> returns <code>null</code> at the end of input, like Java's <code>readLine()</code>, and <code>int.TryParse</code> reports failure with a <code>bool</code>. Java has no <code>TryParse</code>: you either check first (Scanner's <code>hasNextInt()</code>) or catch <code>NumberFormatException</code> in a helper like <code>parseOr</code>.
+</Callout>
+
+### Command-line arguments
+
+Words typed after the class name arrive in `main`'s `args` array, already split at spaces: `java Main 3 latte` gives `args` the two strings `"3"` and `"latte"`. Quotes keep spaces together, so `java Main 2 "flat white"` gives `"2"` and `"flat white"`. They are always strings, so convert them with the same care as typed input, and check `args.length` before you index, or a user who types nothing gets `ArrayIndexOutOfBoundsException` instead of help.
+
+The habit of command-line tools everywhere: when the arguments are wrong, print a short **usage** line to `System.err` showing how the program should be called, and exit with a non-zero code.
+
+### Exit codes
+
+When a program ends it hands the operating system a small whole number, its **exit code** (or exit status). By convention:
+
+| Code | Means |
+|---|---|
+| `0` | success |
+| `1` | general failure; also what the JVM uses when an uncaught exception ends the program |
+| `2` | the program was used wrongly, for example bad arguments |
+| other small numbers | whatever the program documents |
+
+`main` returning normally gives 0. `System.exit(n)` ends the program at once with code `n`; nothing after it runs. Shells read the code: `echo $?` prints it in bash and zsh, `echo %ERRORLEVEL%` in Windows cmd, and `a && b` runs `b` only when `a` exits with 0. Build tools and CI servers decide pass or fail the same way.
+
+Call `System.exit` only from `main`-level code of a program, never from a helper or library method: code that calls your method can't recover from the whole program vanishing.
+
+<Callout kind="core">
+On Linux and macOS the exit code is one byte, 0 to 255. <code>System.exit(256)</code> reaches the shell as 0 and <code>System.exit(-1)</code> as 255, which is why tools stick to small positive numbers. Before the process ends, <code>System.exit</code> runs any shutdown hooks the program registered, so a program can tidy up even when it exits early.
+</Callout>
+
+## <span class="sec-tag">The code</span>Talking to the user
+
+First, the two output streams. On this page the output box shows everything printed to `System.out` first and then everything printed to `System.err`, because the two streams are collected separately. In a terminal both appear on the same screen, usually in the order they were printed.
+
+<Run title="1. System.out and System.err">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] orders = {"latte", "", "mocha", "tea"};
+        int made = 0;
+        for (int i = 0; i < orders.length; i++) {
+            if (orders[i].isEmpty()) {
+                System.err.println("warning: order " + (i + 1) + " is blank, skipped");
+                continue;
+            }
+            System.out.printf("Order %d: one %s%n", i + 1, orders[i]);
+            made++;
+        }
+        System.out.println(made + " drinks made");
+        System.err.println("1 problem found");
+    }
+}
+```
+
+```text
+Order 1: one latte
+Order 3: one mocha
+Order 4: one tea
+3 drinks made
+warning: order 2 is blank, skipped
+1 problem found
+```
+
+</Run>
+
+Now Scanner reading a mix of a line, words and numbers. The **Run** button feeds the program's input from a box instead of a keyboard, so what you'd type doesn't appear in the output: you see only what the program printed, prompts included.
+
+<Run title="2. Reading with Scanner" stdin="Nadia Rahman\n3\n2.50 3.20 1.75\nend">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+
+        System.out.print("Full name? ");
+        String name = in.nextLine();                 // the whole line, spaces and all
+        System.out.print("How many items? ");
+        int items = in.nextInt();
+        System.out.print("Prices? ");
+        double total = 0;
+        int read = 0;
+        while (read < items && in.hasNextDouble()) {
+            total += in.nextDouble();                // tokens may share a line
+            read++;
+        }
+        String last = in.next();                     // the next token: "end"
+        System.out.println();
+        System.out.printf("%s bought %d items for %.2f (then typed '%s')%n",
+                name, read, total, last);
+    }
+}
+```
+
+```text
+Full name? How many items? Prices? 
+Nadia Rahman bought 3 items for 7.45 (then typed 'end')
+```
+
+</Run>
+
+Here is trap number 1 in action. The input is `3`, Enter, `Ana`, Enter, but the name comes back empty.
+
+<Run title="3. The leftover newline" stdin="3\nAna">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        int cups = in.nextInt();
+        String name = in.nextLine();          // finds the \n after 3: returns ""
+        System.out.println("cups=" + cups + ", name=[" + name + "]");
+
+        name = in.nextLine();                 // now the real next line
+        System.out.println("second try: name=[" + name + "]");
+    }
+}
+```
+
+```text
+cups=3, name=[]
+second try: name=[Ana]
+```
+
+</Run>
+
+The square brackets make the empty string visible. In a real program you'd either add one `in.nextLine();` right after `nextInt()`, or read the number as a line and parse it, which is what the project does.
+
+When the input isn't a number at all, `nextInt()` throws. The stack trace runs through Scanner's own code before it reaches your line.
+
+<Run title="4. When the input isn't a number" stdin="two">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        System.out.println("How many sugars?");
+        int sugars = in.nextInt();
+        System.out.println("You take " + sugars);
+    }
+}
+```
+
+```text
+How many sugars?
+Exception in thread "main" java.util.InputMismatchException
+	at java.base/java.util.Scanner.throwFor(Scanner.java:977)
+	at java.base/java.util.Scanner.next(Scanner.java:1632)
+	at java.base/java.util.Scanner.nextInt(Scanner.java:2297)
+	at java.base/java.util.Scanner.nextInt(Scanner.java:2251)
+	at Main.main(Main.java:7)
+```
+
+</Run>
+
+Look for the first line that mentions your own code: `Main.main(Main.java:7)` is the `nextInt()` line. Everything above it is inside the JDK, showing how Scanner got from your call to the `throw` (the line numbers inside `Scanner.java` depend on the exact JDK build). Lesson 10 reads stack traces in detail.
+
+The cure is to look before you read. `hasNextInt()` says whether the next token is a valid `int`; if it isn't, `next()` throws it away so the loop can move on.
+
+<Run title="5. Checking with hasNextInt" stdin="4\ntwo\n7 -1\n3.5 12\n">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        int total = 0, good = 0;
+        while (in.hasNext()) {                   // stops when input ends
+            if (in.hasNextInt()) {
+                int n = in.nextInt();
+                if (n < 0) {
+                    System.out.println("skipping negative " + n);
+                    continue;
+                }
+                total += n;
+                good++;
+            } else {
+                String bad = in.next();          // throw the bad token away
+                System.out.println("not a whole number: " + bad);
+            }
+        }
+        System.out.println(good + " numbers, total " + total);
+    }
+}
+```
+
+```text
+not a whole number: two
+skipping negative -1
+not a whole number: 3.5
+3 numbers, total 23
+```
+
+</Run>
+
+`BufferedReader` reads whole lines and returns `null` at the end. Combined with the `parseOr` helper from the theory, it can survive any input at all. Look at which lines count as numbers.
+
+<Run title="6. BufferedReader and safe parsing" stdin="12\n 7 \nseven\n\n4.5\n-3\n">
+
+```java
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
+        String line;
+        int lineNo = 0, sum = 0, bad = 0;
+        while ((line = reader.readLine()) != null) {
+            lineNo++;
+            int n = parseOr(line, Integer.MIN_VALUE);
+            if (n == Integer.MIN_VALUE) {
+                System.out.println("line " + lineNo + ": [" + line + "] is not a whole number");
+                bad++;
+            } else {
+                sum += n;
+            }
+        }
+        System.out.println(lineNo + " lines, sum " + sum + ", " + bad + " rejected");
+    }
+
+    static int parseOr(String text, int fallback) {
+        try {
+            return Integer.parseInt(text.strip());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+```text
+line 3: [seven] is not a whole number
+line 4: [] is not a whole number
+line 5: [4.5] is not a whole number
+6 lines, sum 16, 3 rejected
+```
+
+</Run>
+
+`" 7 "` is accepted because `parseOr` strips it first, while the empty line, `seven` and `4.5` are rejected. Using `Integer.MIN_VALUE` as the "failed" signal works here because no real input will be that number; in later lessons `Optional` gives a cleaner way to say "no value".
+
+Finally, command-line arguments, with a usage message and exit codes. The **Run** button passes `3 latte`.
+
+<Run title="7. Arguments and exit codes" args="3 latte">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        if (args.length != 2) {
+            System.err.println("Usage: java Main <cups> <drink>");
+            System.exit(2);                    // 2: used wrongly
+        }
+        int cups = parseOr(args[0], -1);
+        if (cups < 1 || cups > 20) {
+            System.err.println("Cups must be a whole number from 1 to 20, not: " + args[0]);
+            System.exit(2);
+        }
+        String drink = args[1];
+        System.out.println("Order: " + cups + " x " + drink);
+        System.out.printf("Total: %.2f%n", cups * 3.20);
+        // falling off the end of main means exit code 0
+    }
+
+    static int parseOr(String text, int fallback) {
+        try {
+            return Integer.parseInt(text.strip());
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+```text
+Order: 3 x latte
+Total: 9.60
+```
+
+</Run>
+
+The exit code is invisible in that box, so here is the same program in a real terminal (bash, JDK 25), checking `$?` after each run, redirecting the streams and chaining with `&&` and `||`:
+
+```shell
+$ javac Main.java
+$ java Main 3 latte; echo "exit $?"
+Order: 3 x latte
+Total: 9.60
+exit 0
+$ java Main; echo "exit $?"
+Usage: java Main <cups> <drink>
+exit 2
+$ java Main lots mocha; echo "exit $?"
+Cups must be a whole number from 1 to 20, not: lots
+exit 2
+$ java Main x y > out.txt 2> err.txt; echo $?
+2
+$ cat err.txt
+Cups must be a whole number from 1 to 20, not: x
+$ java Main 3 latte && echo "it worked"
+Order: 3 x latte
+Total: 9.60
+it worked
+$ java Main 0 tea || echo "it failed"
+Cups must be a whole number from 1 to 20, not: 0
+it failed
+```
+
+And an uncaught exception, for comparison: the JVM prints the stack trace to `System.err` and exits with 1.
+
+```shell
+$ java Boom.java; echo "exit $?"
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 2 out of bounds for length 2
+	at Boom.main(Boom.java:4)
+exit 1
+```
+
+## <span class="sec-tag">The project</span>A quiz that reads answers and keeps score
+
+The quiz asks five questions about this course so far. It reads every answer as a whole line, so the leftover-newline trap can't happen, accepts `a`, `A` or ` a ` alike, gives three tries when the answer is nonsense, stops politely if the input runs out, and prints a score and a review of the misses. The pass mark comes from the command line (70 here; 60 if you give none), and the exit code says pass (0) or fail (1).
+
+<Run title="8. The quiz" args="70" stdin="b\n\nz\n c \nd\nA\n">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    static final String[] QUESTIONS = {
+        "Which tool turns Main.java into Main.class?",
+        "What does a slot of new int[3] hold before you fill it?",
+        "Which stream should error messages go to?",
+        "Which exit code means success?",
+        "Which Scanner method reads the rest of the line?"
+    };
+    static final String[][] OPTIONS = {
+        {"java", "javac", "jar", "jshell"},
+        {"null", "-1", "0", "a random value"},
+        {"System.out", "System.in", "System.log", "System.err"},
+        {"0", "1", "-1", "200"},
+        {"next()", "nextInt()", "nextLine()", "readLine()"}
+    };
+    static final char[] ANSWERS = {'B', 'C', 'D', 'A', 'C'};
+
+    public static void main(String[] args) {
+        int passMark = args.length > 0 ? parseOr(args[0], 60) : 60;
+        Scanner in = new Scanner(System.in);         // one Scanner for the whole program
+        int score = 0;
+        StringBuilder review = new StringBuilder();
+
+        for (int q = 0; q < QUESTIONS.length; q++) {
+            System.out.println("Q" + (q + 1) + ". " + QUESTIONS[q]);
+            for (int o = 0; o < OPTIONS[q].length; o++) {
+                System.out.println("    " + (char) ('A' + o) + ") " + OPTIONS[q][o]);
+            }
+            char answer = ask(in);
+            if (answer == 0) {
+                System.out.println("No more answers, so the quiz ends here.");
+                for (int rest = q; rest < QUESTIONS.length; rest++) {
+                    review.append("  Q").append(rest + 1).append(": not answered\n");
+                }
+                break;
+            }
+            if (answer == ANSWERS[q]) {
+                score++;
+                System.out.println("    " + answer + " is correct!");
+            } else {
+                System.out.println("    " + answer + " is not it. The answer is " + ANSWERS[q] + ".");
+                review.append("  Q").append(q + 1).append(": you said ").append(answer)
+                      .append(", answer ").append(ANSWERS[q]).append('\n');
+            }
+        }
+
+        int percent = score * 100 / QUESTIONS.length;
+        boolean passed = percent >= passMark;
+        System.out.println();
+        System.out.printf("Score: %d/%d (%d%%), pass mark %d%%: %s%n",
+                score, QUESTIONS.length, percent, passMark, passed ? "PASS" : "FAIL");
+        if (!review.isEmpty()) System.out.print("To review:\n" + review);
+        System.exit(passed ? 0 : 1);
+    }
+
+    // Returns 'A' to 'D', or 0 if the input ends or three answers in a row are unusable.
+    static char ask(Scanner in) {
+        for (int tries = 1; tries <= 3; tries++) {
+            System.out.println("    Your answer (A-D)?");
+            if (!in.hasNextLine()) {
+                return 0;
+            }
+            String text = in.nextLine().strip().toUpperCase();
+            if (text.length() == 1 && text.charAt(0) >= 'A' && text.charAt(0) <= 'D') {
+                return text.charAt(0);
+            }
+            System.out.println(text.isEmpty() ? "    A blank line is not an answer."
+                    : "    \"" + text + "\" is not one of A, B, C or D.");
+        }
+        return 0;
+    }
+
+    static int parseOr(String text, int fallback) {
+        try {
+            int n = Integer.parseInt(text.strip());
+            return n >= 0 && n <= 100 ? n : fallback;
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+```text
+Q1. Which tool turns Main.java into Main.class?
+    A) java
+    B) javac
+    C) jar
+    D) jshell
+    Your answer (A-D)?
+    B is correct!
+Q2. What does a slot of new int[3] hold before you fill it?
+    A) null
+    B) -1
+    C) 0
+    D) a random value
+    Your answer (A-D)?
+    A blank line is not an answer.
+    Your answer (A-D)?
+    "Z" is not one of A, B, C or D.
+    Your answer (A-D)?
+    C is correct!
+Q3. Which stream should error messages go to?
+    A) System.out
+    B) System.in
+    C) System.log
+    D) System.err
+    Your answer (A-D)?
+    D is correct!
+Q4. Which exit code means success?
+    A) 0
+    B) 1
+    C) -1
+    D) 200
+    Your answer (A-D)?
+    A is correct!
+Q5. Which Scanner method reads the rest of the line?
+    A) next()
+    B) nextInt()
+    C) nextLine()
+    D) readLine()
+    Your answer (A-D)?
+No more answers, so the quiz ends here.
+
+Score: 4/5 (80%), pass mark 70%: PASS
+To review:
+  Q5: not answered
+```
+
+</Run>
+
+What makes it sturdy:
+
+- **One reading method.** `ask` only ever calls `hasNextLine()` and `nextLine()`, then decides for itself whether the text is acceptable. There's no `nextInt()` to leave a newline behind and no token-level exception to catch. Reading lines and parsing them yourself is the pattern professionals use for exactly this reason.
+- **Forgiving, then firm.** `strip()` and `toUpperCase()` mean `" c "` counts as `C`. A blank line or `z` gets a clear message and another try, but only three tries, so a broken input file can't trap the program in a loop forever.
+- **Running out is normal.** When `hasNextLine()` says the input is over, `ask` returns `0` (the `char` with code zero, never a real answer) and `main` marks the rest as not answered instead of crashing with `NoSuchElementException`.
+- **Arrays from lesson 7 hold the data.** Questions, a jagged-ready `String[][]` of options and a `char[]` of answers line up by index, so adding a question means adding one entry to each.
+- **The exit code is the verdict.** A script could run `java Main 70 < answers.txt && echo "Well done"`. Here is the same quiz in a real terminal with a file of answers that fails. Piping into `tail -5` shows only the last five lines; the second run throws the output away to show the exit code on its own (after a pipe, `$?` would be `tail`'s code, not Java's):
+
+```shell
+$ printf 'a\nc\nd\nb\nc\n' > answers.txt
+$ java Main.java 70 < answers.txt | tail -5
+
+Score: 3/5 (60%), pass mark 70%: FAIL
+To review:
+  Q1: you said A, answer B
+  Q4: you said B, answer A
+$ java Main.java 70 < answers.txt > /dev/null; echo "exit $?"
+exit 1
+```
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"The input is 25, Enter, Rafi, Enter. A program calls nextInt() then nextLine(). What does nextLine() return?", o:["\"Rafi\"","\"25\"","An empty string","null"], a:2, w:"nextInt() reads 25 and stops before the newline. nextLine() then reads up to that newline and returns the empty rest of the first line. A second nextLine() would return Rafi."},
+{q:"Integer.parseInt(\" 42\") with a leading space...", o:["returns 42","throws NumberFormatException","returns 0","returns -1"], a:1, w:"parseInt accepts an optional sign and digits only, so the space makes it fail. strip() the text first. (Double.parseDouble, by contrast, ignores spaces at the ends.)"},
+{q:"How does BufferedReader.readLine() tell you the input has ended?", o:["It returns null","It returns an empty string","It throws NoSuchElementException","It returns \"EOF\""], a:0, w:"readLine() returns null at the end of the stream, which is why the standard loop is while ((line = reader.readLine()) != null). An empty string is a real, blank line."},
+{q:"You run java Main > out.txt and the program prints with both System.out and System.err. What do you see on screen?", o:["Nothing","Everything","Only what went to System.out","Only what went to System.err"], a:3, w:"> redirects only standard output into the file. System.err is a separate stream and still goes to the screen, which is exactly why error messages belong there."},
+{q:"A program ends because of an uncaught ArithmeticException. What exit code does the shell see?", o:["0","1","2","255"], a:1, w:"The JVM prints the stack trace to System.err and exits with status 1. Returning normally from main gives 0, and only System.exit chooses another number."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Average of the marks
+
+Read exam marks, one per line, until the input ends. Ignore blank lines, report lines that aren't whole numbers or aren't between 0 and 100, and print how many valid marks there were, their average with one decimal, and the highest mark. Use `BufferedReader` or Scanner with `nextLine()` only.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Marks" stdin="72\n\n88\nninety\n105\n64\n 91 \n">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        int count = 0, sum = 0, best = -1;
+        while (in.hasNextLine()) {
+            String text = in.nextLine().strip();
+            if (text.isEmpty()) continue;
+            int mark = parseOr(text, -1);
+            if (mark < 0 || mark > 100) {
+                System.out.println("ignored: " + text);
+                continue;
+            }
+            count++;
+            sum += mark;
+            best = Math.max(best, mark);
+        }
+        if (count == 0) {
+            System.out.println("No valid marks.");
+        } else {
+            System.out.printf("%d marks, average %.1f, best %d%n", count, (double) sum / count, best);
+        }
+    }
+
+    static int parseOr(String text, int fallback) {
+        try {
+            return Integer.parseInt(text);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+```text
+ignored: ninety
+ignored: 105
+4 marks, average 78.8, best 91
+```
+
+</Run>
+
+Using `-1` as the fallback works because the range check that follows rejects it along with `105`, so one `if` handles both kinds of bad line.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A tip calculator from the command line
+
+Write `java Main <bill> <percent>` that prints the tip and the total. With the wrong number of arguments print a usage line to `System.err` and exit with 2; with a bill or percent that isn't a number, or is negative, print a clear error to `System.err` and exit with 2. Use `Double.parseDouble` for both.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tip calculator" args="48.50 12.5">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        if (args.length != 2) {
+            System.err.println("Usage: java Main <bill> <percent>");
+            System.exit(2);
+        }
+        double bill = parseOr(args[0], -1);
+        double percent = parseOr(args[1], -1);
+        if (bill < 0 || percent < 0) {
+            System.err.println("Bill and percent must be numbers of 0 or more.");
+            System.exit(2);
+        }
+        double tip = bill * percent / 100;
+        System.out.printf("Bill  %8.2f%n", bill);
+        System.out.printf("Tip   %8.2f  (%.1f%%)%n", tip, percent);
+        System.out.printf("Total %8.2f%n", bill + tip);
+    }
+
+    static double parseOr(String text, double fallback) {
+        try {
+            return Double.parseDouble(text);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+}
+```
+
+```text
+Bill     48.50
+Tip       6.06  (12.5%)
+Total    54.56
+```
+
+</Run>
+
+`%%` in a `printf` format prints a single percent sign. Try editing the arguments to `48.50 lots` or a single word and see the error and usage messages.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix the skipped question
+
+This sign-up program never lets the user type their name: it prints both prompts and stores an empty name. Explain why, then fix it so that, given the input `17` and `Tom Ahmed` on two lines, it prints `Welcome, Tom Ahmed (17)`.
+
+```java
+Scanner in = new Scanner(System.in);
+System.out.print("Age? ");
+int age = in.nextInt();
+System.out.print("Name? ");
+String name = in.nextLine();
+System.out.println("Welcome, " + name + " (" + age + ")");
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`nextInt()` stops after `17` and leaves the newline in the input, so `nextLine()` returns the empty rest of that line straight away. Reading both answers as lines and parsing the age avoids the problem completely.
+
+<Run title="Sign-up fixed" stdin="17\nTom Ahmed\n">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        System.out.print("Age? ");
+        int age = Integer.parseInt(in.nextLine().strip());
+        System.out.print("Name? ");
+        String name = in.nextLine().strip();
+        System.out.println();
+        System.out.println("Welcome, " + name + " (" + age + ")");
+    }
+}
+```
+
+```text
+Age? Name? 
+Welcome, Tom Ahmed (17)
+```
+
+</Run>
+
+The other fix, an extra `in.nextLine();` straight after `nextInt()`, also works, but it is easy to forget the next time you add a question.
+
+</details>
+</div>

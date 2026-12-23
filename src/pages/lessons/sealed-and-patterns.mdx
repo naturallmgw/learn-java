@@ -1,0 +1,789 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Sealed types and pattern matching"
+track: o
+module: o10
+meta: about 65 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "A sealed type lists exactly which kinds of thing it can be, and pattern matching lets a switch take each kind apart and handle it. Together with records they let you model data as a closed set of shapes that the compiler checks for you. You'll learn sealed, permits and non-sealed, type and record patterns in switch, nesting, guards with when, exhaustiveness and the unnamed variable _. The project is a parser and evaluator for a tiny calculator language."
+next:
+  href: lessons/nested-classes/
+  label: "Next: Nested, inner and anonymous classes"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A closed set of shapes
+
+<Fig name="o10-sealed" wide caption="A <b>sealed</b> interface lists its permitted subtypes. Because the list is closed, a <code>switch</code> with one arm per subtype is <b>exhaustive</b>: it needs no <code>default</code>, and if a kind is missing, or a new one is added later, javac refuses to compile until every switch handles it." />
+
+Three ideas carry this lesson:
+
+1. **Sealed types close a hierarchy.** `sealed interface Expr permits Num, Add, Mul, Neg` says that every `Expr` in the program is one of those four, and nothing else can ever join. It's like an enum, except each kind carries its own data.
+2. **Patterns test and take apart in one step.** `case Add(var l, var r)` checks that the value is an `Add` and hands you its two parts as variables. Patterns nest, so `case Add(Num(var a), Num(var b))` matches "an addition of two plain numbers" in one line.
+3. **The compiler checks you covered everything.** A switch over a sealed type must handle every permitted kind. Forget one, or add a new kind next month, and javac points at every switch that needs updating. That turns a whole class of runtime bugs into compile errors.
+
+## <span class="sec-tag">The theory</span>Sealing, patterns and exhaustiveness
+
+### Why seal a type?
+
+An interface is normally open: anyone, anywhere, can write a new class that implements it. That's right for something like `Comparable`, where you can't know every implementation. But many types in a program describe a **fixed set of alternatives**:
+
+- a payment is cash, card or voucher;
+- a game event is a move, a score or a quit;
+- a calculator expression is a number, a variable, or an operation on other expressions;
+- the result of parsing is a success with a value or a failure with a message.
+
+An `enum` (lesson o8) fixes the *values*, so every `CARD` is the same object. Here each alternative carries *different data*: a card payment has a fee, a voucher has a code. A **sealed** type fixes the *kinds* and lets each kind be a full class or record with its own fields. Some languages call this an algebraic data type or a sum type.
+
+### sealed, permits, final and non-sealed
+
+```java
+sealed interface Payment permits Cash, Card, Voucher {}
+
+record Cash(double amount) implements Payment {}
+record Card(double amount, boolean contactless) implements Payment {}
+record Voucher(String code, double amount) implements Payment {}
+```
+
+The rules:
+
+- `sealed` goes on a class or interface; `permits` lists the direct subtypes allowed.
+- Each permitted subtype must itself say how it continues: **`final`** (no further subclasses), **`sealed`** (its own closed list) or **`non-sealed`** (open again, anyone may extend it). Records and enums are implicitly final, which is why they fit so well.
+- The permitted subtypes must be in the same module, or in the same package if you don't use modules. If they're all in the same file as the sealed type, you may leave out `permits` and javac infers the list.
+
+Classes can be sealed too, and `non-sealed` lets one branch stay open on purpose:
+
+```java
+sealed abstract class Account permits Savings, Current, Partner {}
+final class Savings extends Account {}            // closed
+sealed class Current extends Account permits Student {}   // its own list
+final class Student extends Current {}
+non-sealed class Partner extends Account {}       // banks' partners may extend this
+```
+
+Sealing doesn't restrict who can *use* the type, only who can *extend* it. `Payment` is as easy to pass around as any interface.
+
+### Patterns in switch
+
+You met the type pattern with `instanceof` in lesson o6: `if (shape instanceof Circle c)`. Since Java 21 the same patterns work in `switch`, on any reference type:
+
+```java
+double area(Shape s) {
+    return switch (s) {
+        case Circle c -> Math.PI * c.radius() * c.radius();
+        case Square q -> q.side() * q.side();
+        case Rect r   -> r.width() * r.height();
+    };
+}
+```
+
+Each `case` is tried **in order** from the top; the first that matches wins. A switch over an `Object` can mix patterns, a `default`, and `case null`. Without `case null`, a switch on `null` throws `NullPointerException`, as switches always have.
+
+### Record patterns and nesting
+
+A **record pattern** matches a record and binds its components, in header order:
+
+```java
+case Add(Expr l, Expr r) -> ...      // explicit types
+case Add(var l, var r)   -> ...      // let the compiler infer them
+```
+
+The parts are patterns themselves, so they **nest**. This arm matches only an addition whose left side is the number zero:
+
+```java
+case Add(Num(var value), var right) when value == 0 -> right
+```
+
+Record patterns work with `instanceof` too: `if (event instanceof Scored(var who, var points))`. They make the record's accessors unnecessary at the point of use, and the nesting reads like a picture of the data you're looking for.
+
+### Guards with when
+
+A **guard** adds a boolean condition to a pattern, for anything a pattern can't say by itself: a range, a comparison between two parts, a method call.
+
+```java
+case Integer i when i < 0 -> "negative"
+case Integer i            -> "zero or positive"
+```
+
+The variables bound by the pattern are in scope in the guard. If the guard is false, the switch moves on to the next case.
+
+### Order and dominance
+
+Because the first match wins, a general case placed before a more specific one would hide it forever. javac refuses that:
+
+```java
+case Integer i -> "int";
+case Integer i when i > 0 -> "positive";    // can never match
+```
+
+```text
+Main.java:5: error: this case label is dominated by a preceding case label
+            case Integer i when i > 0 -> "positive";
+                 ^
+```
+
+Rule of thumb: guarded cases before unguarded ones, subclasses before superclasses, and `default` last.
+
+### Exhaustiveness
+
+A switch **expression** must produce a value for every possible input, so it must be **exhaustive**. So must any switch *statement* that uses patterns or `case null`. For an `Object`, that usually means a `default`. For a sealed type, one arm per permitted subtype is enough, and you should **not** add a `default`: leaving it out is what lets the compiler warn you later.
+
+Exhaustiveness looks inside nested patterns too. This switch over `sealed interface Expr permits Num, Add` doesn't compile, because an `Add` whose sides aren't both numbers matches neither arm:
+
+```java
+return switch (e) {
+    case Add(Num(var a), Num(var b)) -> a + b;
+    case Num n -> n.value();
+};   // error: the switch expression does not cover all possible input values
+```
+
+What if a class file changes after you compiled, so a subtype appears that your switch has never heard of? Then the hidden default that javac adds to an exhaustive pattern switch throws a `MatchException` at run time. You don't write it; you only need to know where it would come from.
+
+### Unnamed variables and patterns: _
+
+Often a pattern binds a part you don't need. Since Java 22 you can write `_` for it, and it means "I am deliberately ignoring this":
+
+```java
+case Mul(Num(var z), _) when z == 0 -> new Num(0);   // right side ignored
+case Single(_, var seat) -> "seat " + seat;          // film ignored
+case Num _, Var _ -> e;                              // several patterns, no bindings
+```
+
+`_` also works outside patterns, anywhere a variable must be declared but is never used: `for (var _ : list) count++;`, `catch (NumberFormatException _)`, and lambda parameters you ignore. Using `_` tells the reader and the compiler that the value is unused on purpose, and you can use it more than once in the same scope.
+
+### Switch or polymorphism?
+
+Lesson o6 showed the other way to handle "one operation, several kinds": put a method on each class and let dynamic dispatch choose. Both are good, for different jobs:
+
+| Put a method in each class when | Use a sealed type and switch when |
+|---|---|
+| new *kinds* get added often (plug-ins, power-ups) | the kinds are fixed but new *operations* keep coming (evaluate, print, simplify) |
+| the behaviour belongs to the object | the operation needs to look at several objects or nested structure at once |
+| other people extend your types | you own the whole set of types |
+
+The calculator in the project is the classic case: the kinds of expression are fixed, and each operation (evaluate, simplify, show) is a function written in one place.
+
+<Callout kind="note">
+Java 25 also has <b>primitive patterns</b>, such as <code>case int i when i > 9</code> on an <code>int</code> selector, but in 25 they are still a <em>preview</em> feature that needs <code>--enable-preview</code>. This course doesn't use preview features. Everything else in this lesson is final and standard: sealed classes since Java 17, record patterns and pattern switch since Java 21, and <code>_</code> since Java 22.
+</Callout>
+
+## <span class="sec-tag">The code</span>Patterns at work
+
+A sealed interface with three record kinds and a switch that covers them. There's no `default`, and none is needed.
+
+<Run title="1. A sealed interface and a pattern switch">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Shape[] shapes = { new Circle(1), new Square(2), new Rect(2, 3.5) };
+        for (Shape s : shapes) {
+            System.out.printf("%-32s area %6.2f%n", s, area(s));
+        }
+    }
+
+    static double area(Shape s) {
+        return switch (s) {
+            case Circle c -> Math.PI * c.radius() * c.radius();
+            case Square q -> q.side() * q.side();
+            case Rect r   -> r.width() * r.height();
+        };
+    }
+}
+
+sealed interface Shape permits Circle, Square, Rect {}
+record Circle(double radius) implements Shape {}
+record Square(double side) implements Shape {}
+record Rect(double width, double height) implements Shape {}
+```
+
+```text
+Circle[radius=1.0]               area   3.14
+Square[side=2.0]                 area   4.00
+Rect[width=2.0, height=3.5]      area   7.00
+```
+
+</Run>
+
+Now add a fourth kind, `Triangle`, to the `permits` list, but forget to update `area`. The program no longer compiles, and the message points at the exact switch that needs a new arm.
+
+<Run title="2. A forgotten case is a compile error" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(area(new Triangle(3, 4)));
+    }
+
+    static double area(Shape s) {
+        return switch (s) {
+            case Circle c -> Math.PI * c.radius() * c.radius();
+            case Square q -> q.side() * q.side();
+            case Rect r   -> r.width() * r.height();
+        };
+    }
+}
+
+sealed interface Shape permits Circle, Square, Rect, Triangle {}
+record Circle(double radius) implements Shape {}
+record Square(double side) implements Shape {}
+record Rect(double width, double height) implements Shape {}
+record Triangle(double base, double height) implements Shape {}
+```
+
+```text
+Main.java:7: error: the switch expression does not cover all possible input values
+        return switch (s) {
+               ^
+1 error
+```
+
+</Run>
+
+Record patterns take events apart, nested ones reach inside the points, and the same patterns work with `instanceof`.
+
+<Run title="3. Record patterns and nesting">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Event> log = List.of(
+                new Moved("Ana", new Point(0, 0), new Point(3, 4)),
+                new Scored("Ana", 120),
+                new Moved("Tom", new Point(2, 2), new Point(2, 2)),
+                new Scored("Tom", 40),
+                new Quit("Tom"));
+        for (Event e : log) {
+            System.out.println(describe(e));
+        }
+        int big = 0;
+        for (Event e : log) {
+            if (e instanceof Scored(var who, var points) && points >= 100) {
+                System.out.println("High score by " + who);
+                big++;
+            }
+        }
+        System.out.println(big + " high score(s)");
+    }
+
+    static String describe(Event e) {
+        return switch (e) {
+            case Moved(var who, Point(var x1, var y1), Point(var x2, var y2)) ->
+                    who + " moved " + (Math.abs(x2 - x1) + Math.abs(y2 - y1)) + " squares";
+            case Scored(var who, var points) -> who + " scored " + points;
+            case Quit(var who) -> who + " left the game";
+        };
+    }
+}
+
+record Point(int x, int y) {}
+
+sealed interface Event permits Moved, Scored, Quit {}
+record Moved(String player, Point from, Point to) implements Event {}
+record Scored(String player, int points) implements Event {}
+record Quit(String player) implements Event {}
+```
+
+```text
+Ana moved 7 squares
+Ana scored 120
+Tom moved 0 squares
+Tom scored 40
+Tom left the game
+High score by Ana
+1 high score(s)
+```
+
+</Run>
+
+Guards, `case null` and a `default` on an `Object` selector. Read the arms top to bottom: the guarded ones come first, because an unguarded `case Integer i` above them would dominate them.
+
+<Run title="4. Guards, null and order">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Object[] things = { -3, 0, 42, "", "flat white", new Order("latte", 2),
+                            new Order("mocha", 14), 2.5, null };
+        for (Object o : things) {
+            System.out.println(classify(o));
+        }
+    }
+
+    static String classify(Object o) {
+        return switch (o) {
+            case null -> "nothing at all";
+            case Integer i when i < 0 -> "a negative int";
+            case Integer i when i == 0 -> "zero";
+            case Integer i -> "a positive int, doubled " + i * 2;
+            case String s when s.isBlank() -> "a blank string";
+            case String s -> "the text '" + s + "'";
+            case Order(var drink, var cups) when cups > 10 -> "a BIG order of " + drink;
+            case Order(var drink, var cups) -> cups + " x " + drink;
+            default -> "something else: " + o.getClass().getSimpleName();
+        };
+    }
+}
+
+record Order(String drink, int cups) {}
+```
+
+```text
+a negative int
+zero
+a positive int, doubled 84
+a blank string
+the text 'flat white'
+2 x latte
+a BIG order of mocha
+something else: Double
+nothing at all
+```
+
+</Run>
+
+A `non-sealed` branch reopens the hierarchy, so the switch needs a `case Promo _` to cover kinds it can't know about. Enum constants can appear as qualified case labels, and `_` marks every part that isn't used.
+
+<Run title="5. non-sealed, enums and _">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Ticket> tickets = List.of(
+                new Single("Dune", 14), new Season("Nadia", 3), new Season("Rafi", 0),
+                Freebie.BIRTHDAY, Freebie.STAFF, new Voucher("SUMMER25"));
+        for (Ticket t : tickets) {
+            System.out.println(check(t));
+        }
+        int count = 0;
+        for (Ticket _ : tickets) count++;       // the element itself isn't needed
+        System.out.println(count + " tickets checked");
+    }
+
+    static String check(Ticket t) {
+        return switch (t) {
+            case Single(_, var seat) -> "single, seat " + seat;
+            case Season(var who, var left) when left == 0 -> who + ": season used up";
+            case Season(var who, var left) -> who + ": " + left + " visits left";
+            case Freebie.BIRTHDAY -> "free: happy birthday";
+            case Freebie.STAFF -> "free: staff";
+            case Promo _ -> "some other promotion";
+        };
+    }
+}
+
+sealed interface Ticket permits Single, Season, Promo {}
+record Single(String film, int seat) implements Ticket {}
+record Season(String holder, int visitsLeft) implements Ticket {}
+non-sealed interface Promo extends Ticket {}          // open: anyone may add promotions
+enum Freebie implements Promo { BIRTHDAY, STAFF }
+record Voucher(String code) implements Promo {}
+```
+
+```text
+single, seat 14
+Nadia: 3 visits left
+Rafi: season used up
+free: happy birthday
+free: staff
+some other promotion
+6 tickets checked
+```
+
+</Run>
+
+<Callout kind="core">
+A pattern switch compiles to an <code>invokedynamic</code> call to <code>java.lang.runtime.SwitchBootstraps.typeSwitch</code>. Given the value and the case number to start from, it returns the index of the first case whose <em>type</em> matches; the code at that case then checks the record parts and the guard, and if they fail it calls again starting from the next case. Record patterns read the components through the accessor methods. The permitted subtypes of a sealed type are stored in the class file in a <code>PermittedSubclasses</code> attribute, and the JVM itself refuses to load a class that tries to extend a sealed type without being on that list.
+</Callout>
+
+## <span class="sec-tag">The project</span>A tiny calculator language
+
+The calculator reads text such as `-x * 2 + 10`, turns it into a tree of records, simplifies the tree with nested patterns, prints it with every bracket shown, and evaluates it. Each of those three operations is one switch over the sealed `Expr` type.
+
+<Run title="6. Parse, simplify, show and evaluate">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Map<String, Double> vars = Map.of("x", 4.0, "price", 2.5);
+        String[] inputs = { "1 + 2 * 3", "(1 + 2) * 3", "-x * 2 + 10", "price * 3 + 0",
+                            "1 * (x - 0) + 0 * price", "--7", "10 / (x - 4)", "2 * (3 +", "y + 1" };
+        for (String text : inputs) {
+            try {
+                Expr tree = simplify(new Parser(text).parse());
+                System.out.printf("%-24s %-16s = %s%n", text, show(tree), fmt(eval(tree, vars)));
+            } catch (IllegalArgumentException | ArithmeticException e) {
+                System.out.printf("%-24s error: %s%n", text, e.getMessage());
+            }
+        }
+    }
+
+    static double eval(Expr e, Map<String, Double> vars) {
+        return switch (e) {
+            case Num(var v) -> v;
+            case Var(var name) -> {
+                Double v = vars.get(name);
+                if (v == null) throw new IllegalArgumentException("unknown variable " + name);
+                yield v;
+            }
+            case Neg(var x) -> -eval(x, vars);
+            case Add(var l, var r) -> eval(l, vars) + eval(r, vars);
+            case Sub(var l, var r) -> eval(l, vars) - eval(r, vars);
+            case Mul(var l, var r) -> eval(l, vars) * eval(r, vars);
+            case Div(var l, var r) -> {
+                double divisor = eval(r, vars);
+                if (divisor == 0) throw new ArithmeticException("division by zero");
+                yield eval(l, vars) / divisor;
+            }
+        };
+    }
+
+    static Expr simplify(Expr e) {
+        Expr s = switch (e) {                       // simplify the children first
+            case Add(var l, var r) -> new Add(simplify(l), simplify(r));
+            case Sub(var l, var r) -> new Sub(simplify(l), simplify(r));
+            case Mul(var l, var r) -> new Mul(simplify(l), simplify(r));
+            case Div(var l, var r) -> new Div(simplify(l), simplify(r));
+            case Neg(var x) -> new Neg(simplify(x));
+            case Num _, Var _ -> e;
+        };
+        return switch (s) {                         // then this node
+            case Add(Num(var z), var r) when z == 0 -> r;
+            case Add(var l, Num(var z)) when z == 0 -> l;
+            case Sub(var l, Num(var z)) when z == 0 -> l;
+            case Mul(Num(var z), _) when z == 0 -> new Num(0);
+            case Mul(_, Num(var z)) when z == 0 -> new Num(0);
+            case Mul(Num(var one), var r) when one == 1 -> r;
+            case Mul(var l, Num(var one)) when one == 1 -> l;
+            case Neg(Neg(var x)) -> x;
+            default -> s;
+        };
+    }
+
+    static String show(Expr e) {
+        return switch (e) {
+            case Num(var v) -> fmt(v);
+            case Var(var name) -> name;
+            case Neg(var x) -> "-" + show(x);
+            case Add(var l, var r) -> "(" + show(l) + " + " + show(r) + ")";
+            case Sub(var l, var r) -> "(" + show(l) + " - " + show(r) + ")";
+            case Mul(var l, var r) -> "(" + show(l) + " * " + show(r) + ")";
+            case Div(var l, var r) -> "(" + show(l) + " / " + show(r) + ")";
+        };
+    }
+
+    static String fmt(double v) {
+        return v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
+    }
+}
+
+sealed interface Expr permits Num, Var, Neg, Add, Sub, Mul, Div {}
+record Num(double value) implements Expr {}
+record Var(String name) implements Expr {}
+record Neg(Expr operand) implements Expr {}
+record Add(Expr left, Expr right) implements Expr {}
+record Sub(Expr left, Expr right) implements Expr {}
+record Mul(Expr left, Expr right) implements Expr {}
+record Div(Expr left, Expr right) implements Expr {}
+
+class Parser {                 // expr := term (+|- term)*   term := factor (*|/ factor)*
+    private final String src;  // factor := number | name | -factor | ( expr )
+    private int pos;
+
+    Parser(String src) { this.src = src; }
+
+    Expr parse() {
+        Expr e = expr();
+        if (more()) throw error("unexpected '" + src.charAt(pos) + "'");
+        return e;
+    }
+
+    private Expr expr() {
+        Expr left = term();
+        while (true) {
+            if (eat('+')) left = new Add(left, term());
+            else if (eat('-')) left = new Sub(left, term());
+            else return left;
+        }
+    }
+
+    private Expr term() {
+        Expr left = factor();
+        while (true) {
+            if (eat('*')) left = new Mul(left, factor());
+            else if (eat('/')) left = new Div(left, factor());
+            else return left;
+        }
+    }
+
+    private Expr factor() {
+        if (eat('-')) return new Neg(factor());
+        if (eat('(')) {
+            Expr inside = expr();
+            if (!eat(')')) throw error("missing )");
+            return inside;
+        }
+        if (!more()) throw error("unexpected end of input");
+        int start = pos;
+        char c = src.charAt(pos);
+        if (Character.isDigit(c)) {
+            while (pos < src.length() && isNumberChar(src.charAt(pos))) pos++;
+            return new Num(Double.parseDouble(src.substring(start, pos)));
+        }
+        if (Character.isLetter(c)) {
+            while (pos < src.length() && Character.isLetterOrDigit(src.charAt(pos))) pos++;
+            return new Var(src.substring(start, pos));
+        }
+        throw error("unexpected '" + c + "'");
+    }
+
+    private static boolean isNumberChar(char c) { return Character.isDigit(c) || c == '.'; }
+
+    private boolean more() {               // skips spaces, then: anything left?
+        while (pos < src.length() && src.charAt(pos) == ' ') pos++;
+        return pos < src.length();
+    }
+
+    private boolean eat(char c) {
+        if (more() && src.charAt(pos) == c) { pos++; return true; }
+        return false;
+    }
+
+    private IllegalArgumentException error(String message) {
+        return new IllegalArgumentException(message + " at position " + pos);
+    }
+}
+```
+
+```text
+1 + 2 * 3                (1 + (2 * 3))    = 7
+(1 + 2) * 3              ((1 + 2) * 3)    = 9
+-x * 2 + 10              ((-x * 2) + 10)  = 2
+price * 3 + 0            (price * 3)      = 7.5
+1 * (x - 0) + 0 * price  x                = 4
+--7                      7                = 7
+10 / (x - 4)             error: division by zero
+2 * (3 +                 error: unexpected end of input at position 8
+y + 1                    error: unknown variable y
+```
+
+</Run>
+
+The interesting parts:
+
+- **The data is a closed tree.** Seven records implement the sealed `Expr`. `eval` and `show` each have exactly seven arms and no `default`, so if you add an eighth kind (say `Pow` for powers), javac lists both methods as broken until you teach them about it.
+- **The parser builds the tree; it doesn't calculate.** It's a *recursive descent* parser: one method per grammar rule. `expr` handles `+` and `-`, `term` handles `*` and `/`, and because `expr` calls `term`, multiplication binds tighter, which is why `1 + 2 * 3` becomes `(1 + (2 * 3))`.
+- **Simplifying is pattern matching on shape.** `Add(Num(var z), var r) when z == 0` reads as "zero plus anything". The first switch rebuilds the node from simplified children (`case Num _, Var _` uses unnamed patterns because a leaf has nothing to simplify), the second applies the rules to that node. `default` is right in the second switch: most nodes match no rule and stay as they are.
+- **Errors are values the caller can handle.** Bad syntax and unknown variables throw `IllegalArgumentException` with a position, division by zero throws `ArithmeticException`, and the loop in `main` catches both with one multi-catch, so one bad line doesn't stop the others. Lesson o12 is all about this.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"sealed interface Drink permits Tea, Coffee {}. Coffee is a class. How must it be declared?", o:["public, so the interface can see it","abstract","final, sealed or non-sealed","In its own file"], a:2, w:"Every permitted subtype must say how the hierarchy continues: final (stops), sealed (its own closed list) or non-sealed (open again). Records and enums are implicitly final."},
+{q:"A switch expression over a sealed interface has one arm for each permitted record and no default. Someone adds a new record to the permits list. What happens?", o:["It throws MatchException as soon as the program starts","The new record goes to the first arm","Nothing until a value of the new record reaches the switch","The switch no longer compiles: it doesn't cover all possible input values"], a:3, w:"Exhaustiveness is checked at compile time. With no default, the compiler knows the switch is now incomplete and reports it. That's exactly why you leave the default out for sealed types."},
+{q:"What does case Add(Num(var a), var b) when a == 0 -> b match?", o:["An Add whose left side is a Num with value zero; it returns the right side","Any Add, returning its right side","Any Num equal to zero","An Add whose right side is zero"], a:0, w:"The record pattern Add(...) nests Num(var a) for the left component, binds the right component to b, and the guard requires a == 0."},
+{q:"Why doesn't this compile? case Integer i -> ...; case Integer i when i > 0 -> ...;", o:["Guards can't be used with Integer","The second label is dominated: every Integer already matched the first one","Two cases can't bind the same name","A default is missing"], a:1, w:"Cases are tried top to bottom, so a general case above a more specific one makes the specific one unreachable. Put guarded cases first."},
+{q:"What does _ mean in case Single(_, var seat)?", o:["A variable called _ you can read later","Match only an empty film title","Any value for that component, deliberately not bound to a name","A wildcard that also matches null records"], a:2, w:"_ is the unnamed pattern (final since Java 22): it matches the component, whatever it is, and declares no variable. It tells readers the value is ignored on purpose."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Card, cash or voucher
+
+Model `sealed interface Payment` with three records: `Cash(double amount)`, `Card(double amount, boolean contactless)` and `Voucher(String code, double amount)`. Write `double fee(Payment p)` with a switch: cash has no fee, cards cost 1.5% (contactless cards over 100 are refused with an exception), and vouchers starting with `"STAFF"` are free while others cost a flat 0.20. Print the fee for six payments.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Payment fees">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Payment> payments = List.of(new Cash(8.40), new Card(20, false), new Card(64, true),
+                new Voucher("STAFF-7", 5), new Voucher("SPRING", 10), new Card(150, true));
+        for (Payment p : payments) {
+            try {
+                System.out.printf("%-40s fee %.2f%n", p, fee(p));
+            } catch (IllegalArgumentException e) {
+                System.out.printf("%-40s refused: %s%n", p, e.getMessage());
+            }
+        }
+    }
+
+    static double fee(Payment p) {
+        return switch (p) {
+            case Cash _ -> 0;
+            case Card(var amount, var contactless) when contactless && amount > 100 ->
+                    throw new IllegalArgumentException("contactless limit is 100");
+            case Card(var amount, _) -> amount * 0.015;
+            case Voucher(var code, _) when code.startsWith("STAFF") -> 0;
+            case Voucher _ -> 0.20;
+        };
+    }
+}
+
+sealed interface Payment permits Cash, Card, Voucher {}
+record Cash(double amount) implements Payment {}
+record Card(double amount, boolean contactless) implements Payment {}
+record Voucher(String code, double amount) implements Payment {}
+```
+
+```text
+Cash[amount=8.4]                         fee 0.00
+Card[amount=20.0, contactless=false]     fee 0.30
+Card[amount=64.0, contactless=true]      fee 0.96
+Voucher[code=STAFF-7, amount=5.0]        fee 0.00
+Voucher[code=SPRING, amount=10.0]        fee 0.20
+Card[amount=150.0, contactless=true]     refused: contactless limit is 100
+```
+
+</Run>
+
+An arm of a switch expression may `throw` instead of producing a value. Notice that the guarded `Card` arm comes before the plain one.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fold the constants
+
+Take a smaller language, `sealed interface Expr permits Num, Add, Mul` with `Num(int value)`, and write two functions: `int size(Expr e)`, which counts the nodes in the tree, and `Expr fold(Expr e)`, which replaces any `Add` or `Mul` of two numbers with a single `Num`, working from the leaves up. Use nested record patterns for the folding.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Constant folding">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        // (2 + 3) * (4 + (1 * 5))
+        Expr e = new Mul(new Add(new Num(2), new Num(3)),
+                         new Add(new Num(4), new Mul(new Num(1), new Num(5))));
+        System.out.println("before folding: " + size(e) + " nodes");
+        Expr folded = fold(e);
+        System.out.println("after folding:  " + size(folded) + " node, " + folded);
+    }
+
+    static int size(Expr e) {
+        return switch (e) {
+            case Num _ -> 1;
+            case Add(var l, var r) -> 1 + size(l) + size(r);
+            case Mul(var l, var r) -> 1 + size(l) + size(r);
+        };
+    }
+
+    static Expr fold(Expr e) {
+        Expr s = switch (e) {
+            case Num n -> n;
+            case Add(var l, var r) -> new Add(fold(l), fold(r));
+            case Mul(var l, var r) -> new Mul(fold(l), fold(r));
+        };
+        return switch (s) {
+            case Add(Num(var a), Num(var b)) -> new Num(a + b);
+            case Mul(Num(var a), Num(var b)) -> new Num(a * b);
+            default -> s;
+        };
+    }
+}
+
+sealed interface Expr permits Num, Add, Mul {}
+record Num(int value) implements Expr {}
+record Add(Expr left, Expr right) implements Expr {}
+record Mul(Expr left, Expr right) implements Expr {}
+```
+
+```text
+before folding: 9 nodes
+after folding:  1 node, Num[value=45]
+```
+
+</Run>
+
+Because the children are folded first, a whole tree of constants collapses to one `Num` in a single pass.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>From an instanceof ladder to a switch
+
+Rewrite this method as a single switch expression with type patterns, guards and `case null`, then check that it prints the same results for `null`, `"  "`, `"tea"`, `7`, `-7`, `List.of(1, 2)` and `3.0`.
+
+```java
+static String label(Object o) {
+    if (o == null) return "missing";
+    if (o instanceof String s) {
+        if (s.isBlank()) return "blank text";
+        return "text of length " + s.length();
+    }
+    if (o instanceof Integer i) {
+        if (i < 0) return "below zero";
+        return "count " + i;
+    }
+    if (o instanceof List<?> list) return "list of " + list.size();
+    return "unknown " + o.getClass().getSimpleName();
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ladder to switch">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Object[] samples = { null, "  ", "tea", 7, -7, List.of(1, 2), 3.0 };
+        for (Object o : samples) {
+            System.out.println(label(o));
+        }
+    }
+
+    static String label(Object o) {
+        return switch (o) {
+            case null -> "missing";
+            case String s when s.isBlank() -> "blank text";
+            case String s -> "text of length " + s.length();
+            case Integer i when i < 0 -> "below zero";
+            case Integer i -> "count " + i;
+            case List<?> list -> "list of " + list.size();
+            default -> "unknown " + o.getClass().getSimpleName();
+        };
+    }
+}
+```
+
+```text
+missing
+blank text
+text of length 3
+count 7
+below zero
+list of 2
+unknown Double
+```
+
+</Run>
+
+The switch reads as a table, the compiler checks the order of the arms, and the `default` is required here because `Object` is not sealed.
+
+</details>
+</div>

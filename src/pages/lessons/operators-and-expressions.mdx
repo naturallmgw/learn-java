@@ -1,0 +1,713 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Operators and expressions"
+track: f
+module: f3
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Operators turn values into new values: a price times a quantity, a total split between friends, a flag switched on. You'll learn Java's arithmetic and its integer division, the remainder operator, compound assignment, ++ and --, comparisons, the short-circuit && and ||, bitwise operators and shifts, the ternary operator, precedence, and the Math class. The project is a bill splitter that adds a tip and shares the total so that every cent is paid."
+next:
+  href: lessons/control-flow/
+  label: "Next: Control flow"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>How Java reads an expression
+
+<Fig name="f3-precedence" wide caption="Left: Java's operators from tightest to loosest. Right: the tree that precedence builds from one line of a bill splitter. Operands are worked out left to right, and <b>&amp;&amp;</b> stops early when its answer is already known." />
+
+Three ideas carry this lesson:
+
+1. **An expression has a type as well as a value.** `7 / 2` is an `int` expression, so its value is 3, not 3.5. Java picks the type from the operands before it does any arithmetic, and that type decides the answer.
+2. **Precedence decides the shape, then evaluation runs left to right.** `*` binds tighter than `+`, so `a + b * c` means `a + (b * c)`. Once the shape is fixed, Java always works out the left operand before the right one.
+3. **`&&` and `||` may skip their right side.** If the left side of `&&` is `false`, the whole thing is `false` and the right side never runs. That's not only faster: it lets you guard a risky check with a safe one.
+
+## <span class="sec-tag">The theory</span>Every operator you'll use
+
+### Arithmetic and integer division
+
+Java has the usual five: `+`, `-`, `*`, `/` and `%`. Before it applies one, it promotes both operands to a common type:
+
+- If either is `double`, both become `double`. Otherwise if either is `float`, both become `float`.
+- Otherwise if either is `long`, both become `long`.
+- Otherwise both become `int`, **even if they were `byte`, `short` or `char`**.
+
+So `byte a = 10, b = 20; byte c = a + b;` doesn't compile: `a + b` is an `int`, and storing an `int` in a `byte` needs a cast.
+
+When both operands are whole numbers, `/` is **integer division**: it divides and throws the fraction away, cutting toward zero.
+
+```java
+17 / 5      // 3
+-17 / 5     // -3   (toward zero, not down)
+17 / 5.0    // 3.4  (one double makes it decimal division)
+(double) 17 / 5   // 3.4
+(double) (17 / 5) // 3.0  (the int division already happened)
+```
+
+Integer division by zero throws `ArithmeticException: / by zero`. Decimal division by zero doesn't throw: `1.0 / 0` is `Infinity`, which you saw in lesson 2.
+
+Integer division is a tool, not only a trap. Splitting 17 cups into boxes of 6 gives `17 / 6` full boxes. To round up instead (how many boxes do I need?), use `Math.ceilDiv(17, 6)` or the classic `(17 + 6 - 1) / 6`.
+
+### The remainder operator %
+
+`a % b` is what's left after integer division: `17 % 5` is 2, because 17 is 3 fives and 2 more. It answers a surprising number of everyday questions:
+
+| Question | Expression |
+|---|---|
+| Is `n` even? | `n % 2 == 0` |
+| What's the last digit of `n`? | `n % 10` |
+| Which seat in a row of 8 is ticket 19? | `19 % 8` |
+| How many cents beyond whole euros? | `cents % 100` |
+| What hour is it 30 hours after 22:00? | `(22 + 30) % 24` |
+
+The sign of the result follows the left operand: `-17 % 5` is `-2`. That breaks "is it odd?" checks written as `n % 2 == 1`, which is false for -3. Write `n % 2 != 0`, or use `Math.floorMod(-17, 5)`, which always gives a result with the sign of the divisor (here 3). `%` also works on decimals: `5.5 % 2` is 1.5.
+
+### Compound assignment
+
+`x += 5` means "add 5 to `x`", and the same shape works for every binary operator: `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=` and `>>>=`.
+
+There's one hidden extra: a compound assignment **casts the result back to the type of the variable**. That makes `byte b = 10; b += 5;` legal although `b = b + 5;` isn't. It also hides mistakes:
+
+```java
+int stamps = 10;
+stamps += 2.7;    // compiles! 10 + 2.7 = 12.7, cast to int: 12
+stamps = stamps + 2.7;   // error: possible lossy conversion from double to int
+```
+
+Since Java 20, compiling with `javac -Xlint:all` turns on a warning for the first line, but plain `javac` stays silent.
+
+### Increment and decrement
+
+`++` adds one and `--` takes one away. Each has two forms, and they differ only in the value the expression gives back:
+
+```java
+int x = 5;
+int a = x++;   // a is 5, x is 6: postfix gives the old value, then adds
+int b = ++x;   // b is 7, x is 7: prefix adds first, then gives the new value
+```
+
+On a line of its own, `count++;` and `++count;` do exactly the same thing. The difference only matters when the expression is used inside something bigger, and that's exactly where bugs hide. `x = x++;` leaves `x` unchanged, because the old value is saved, `x` is incremented, and then the old value is assigned back. Keep `++` and `--` on their own lines or in a `for` header and you'll never need to think about it.
+
+### Comparisons
+
+`==`, `!=`, `<`, `>`, `<=` and `>=` compare two values and give a `boolean`. Two cautions:
+
+- **Don't use `==` on decimals that came from arithmetic.** `0.1 + 0.2 == 0.3` is `false`, for the reasons in lesson 2. Compare with a tolerance instead: `Math.abs(a - b) < 1e-9`. And `NaN` is not equal to anything, not even itself, so test it with `Double.isNaN(x)`.
+- **`==` on objects compares whether they are the same object**, not whether they hold the same text. For strings, use `equals`. Lesson 6 shows why.
+
+### Logical operators and short-circuiting
+
+`&&` (and), `||` (or) and `!` (not) combine booleans. `&&` and `||` are **short-circuit** operators: they evaluate the left side first and skip the right side if the answer is already decided.
+
+| Expression | Left side is | Right side |
+|---|---|---|
+| `a && b` | `false` | skipped, result `false` |
+| `a && b` | `true` | evaluated, result is `b` |
+| `a \|\| b` | `true` | skipped, result `true` |
+| `a \|\| b` | `false` | evaluated, result is `b` |
+
+This lets the left side protect the right:
+
+```java
+boolean busy = orders != 0 && minutes / orders < 2;   // never divides by zero
+```
+
+The single-character `&` and `|` also work on booleans, but always evaluate both sides. `^` on booleans is "exclusive or": true when exactly one side is true. You'll rarely want `&` or `|` on booleans; if you see one, check it's not a typo for `&&` or `||`.
+
+### Bitwise operators and shifts
+
+On whole numbers, `&`, `|`, `^` and `~` work on each bit separately. They're how you pack several on/off options into one `int`, as file permissions, network protocols and game engines do:
+
+```java
+static final int EXTRA_SHOT = 1;     // 0001
+static final int OAT_MILK   = 2;     // 0010
+static final int DECAF      = 4;     // 0100
+int order = EXTRA_SHOT | OAT_MILK;   // switch on:   0011
+boolean oat = (order & OAT_MILK) != 0;  // test:     true
+order ^= DECAF;                       // toggle:     0111
+order &= ~EXTRA_SHOT;                 // switch off: 0110
+```
+
+Shifts move bits left or right. `x << n` multiplies by 2 to the power `n`. `x >> n` divides by 2 to the power `n`, rounding down, and keeps the sign by copying the top bit in. `x >>> n` is the *unsigned* shift: it always fills with zeros, so a negative number turns into a large positive one. Only the low 5 bits of the shift distance are used for an `int` (6 for a `long`), so `1 << 32` is 1, not 0.
+
+Use bitwise code when you need it (flags, hashing, binary formats) and plain arithmetic otherwise. `x * 2` is as fast as `x << 1` once the JIT has compiled it, and much clearer.
+
+### The ternary operator
+
+`condition ? a : b` is an expression that gives `a` when the condition is true and `b` otherwise. It's perfect for choosing between two values:
+
+```java
+String word = cups == 1 ? "cup" : "cups";
+int fee = member ? 0 : 50;
+```
+
+Both branches must give compatible types, and mixed numbers are promoted: `true ? 1 : 2.0` is `1.0`. Nesting ternaries quickly gets hard to read; once there are more than two choices, use `if` or a `switch` expression from lesson 4.
+
+### Precedence and associativity
+
+The table in the picture lists every operator from tightest to loosest. You don't need to memorise it. Remember four things and add brackets everywhere else:
+
+1. `*`, `/` and `%` beat `+` and `-`.
+2. Comparisons beat `&&`, which beats `||`. So `a > 0 && b > 0 || c` means `((a > 0) && (b > 0)) || c`.
+3. Assignment comes last, and it groups from the right: `a = b = 0` sets `b` first, then `a`.
+4. Operators of the same level group from the left: `10 - 4 - 3` is `(10 - 4) - 3`, which is 3.
+
+The fourth rule explains a classic string surprise: `"Total: " + 2 + 3` is `"Total: 23"` because the string comes first, while `2 + 3 + " cups"` is `"5 cups"`.
+
+Precedence decides how an expression is grouped; it does **not** decide the order of side effects. Java guarantees that operands are evaluated left to right, so `f() + g() * h()` calls `f` first even though the multiplication happens before the addition.
+
+### The Math class
+
+`java.lang.Math` holds the maths you'd find on a calculator, as static methods:
+
+| Method | Gives |
+|---|---|
+| `Math.abs(x)`, `Math.max(a, b)`, `Math.min(a, b)` | size, larger, smaller |
+| `Math.pow(2, 10)`, `Math.sqrt(x)`, `Math.cbrt(x)`, `Math.hypot(a, b)` | powers and roots, always `double` |
+| `Math.round(x)`, `Math.floor(x)`, `Math.ceil(x)`, `Math.rint(x)` | rounding: nearest, down, up, nearest-even |
+| `Math.floorDiv(a, b)`, `Math.floorMod(a, b)`, `Math.ceilDiv(a, b)` | integer division that rounds down or up |
+| `Math.clamp(v, lo, hi)` | `v` forced into the range lo to hi (Java 21 and later) |
+| `Math.PI`, `Math.E` | constants |
+| `Math.addExact`, `Math.multiplyExact`, `Math.absExact` | arithmetic that throws on overflow |
+
+`Math.floor` and `Math.ceil` return a `double`, so `(int) Math.ceil(x)` is a common sight. And beware `Math.abs(Integer.MIN_VALUE)`: there is no positive `int` that big, so it returns `Integer.MIN_VALUE`, still negative. `Math.absExact` throws instead.
+
+## <span class="sec-tag">The code</span>Operators in action
+
+Integer division, remainder and promotion. Read each output line against the code before moving on.
+
+<Run title="1. Division, remainder and promotion">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(17 / 5 + " remainder " + 17 % 5);
+        System.out.println(-17 / 5 + " remainder " + -17 % 5);
+        System.out.println("floorMod: " + Math.floorMod(-17, 5));
+        System.out.println(17 / 5.0 + " " + (double) (17 / 5));
+        System.out.println(5.5 % 2);
+
+        int cups = 17;
+        System.out.println(cups / 6 + " full boxes, " + cups % 6 + " cups left");
+        System.out.println(Math.ceilDiv(cups, 6) + " boxes needed");
+        System.out.println("30 hours after 22:00 it is " + (22 + 30) % 24 + ":00");
+
+        byte a = 100;
+        byte b = 100;
+        int sum = a + b;               // byte + byte is an int
+        System.out.println(sum + " " + (byte) (a + b));
+        System.out.println(1.0 / 0 + " " + -1.0 / 0);
+    }
+}
+```
+
+```text
+3 remainder 2
+-3 remainder -2
+floorMod: 3
+3.4 3.0
+1.5
+2 full boxes, 5 cups left
+3 boxes needed
+30 hours after 22:00 it is 4:00
+200 -56
+Infinity -Infinity
+```
+
+</Run>
+
+`(byte) (a + b)` shows why Java promotes to `int` before adding: 200 doesn't fit in a byte, and an addition that silently wrapped every time two small numbers met would be far worse.
+
+Compound assignment and the two forms of `++`:
+
+<Run title="2. Compound assignment, ++ and --" check="nowarn">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int stamps = 8;
+        stamps += 2;
+        stamps *= 3;
+        stamps -= 1;
+        stamps /= 4;
+        stamps %= 5;
+        System.out.println("stamps: " + stamps);
+
+        int hidden = 10;
+        hidden += 2.7;                 // cast back to int without a word
+        System.out.println("hidden cast: " + hidden);
+
+        byte level = 120;
+        level += 10;                   // also cast: 130 doesn't fit in a byte
+        System.out.println("byte level: " + level);
+
+        int x = 5;
+        int a = x++;
+        System.out.println("a = " + a + ", x = " + x);
+        int b = ++x;
+        System.out.println("b = " + b + ", x = " + x);
+        int c = x--;
+        System.out.println("c = " + c + ", x = " + x);
+
+        int y = 5;
+        y = y++;                       // saves 5, increments, assigns 5 back
+        System.out.println("y = " + y);
+    }
+}
+```
+
+```text
+stamps: 2
+hidden cast: 12
+byte level: -126
+a = 5, x = 6
+b = 7, x = 7
+c = 7, x = 6
+y = 5
+```
+
+</Run>
+
+Follow `stamps`: 8, 10, 30, 29, 7 (integer division), then 2. The `byte` line went from 120 to -126 because `+=` cast 130 to a byte without asking. Both compound-assignment lines compile, and plain `javac` says nothing about either. Since Java 20, `javac -Xlint:all` (or `-Xlint:lossy-conversions`) warns about the `hidden` line: *implicit cast from double to int in compound assignment is possibly lossy*. That's a good reason to compile with warnings on. (The `byte` line escapes the warning because 10 is a constant that fits in a byte.)
+
+Comparisons and short-circuiting. The method `check` prints its name before returning its answer, so you can see which sides actually run. (Lesson 5 covers methods that return values.)
+
+<Run title="3. Comparisons and short-circuit logic">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(0.1 + 0.2 == 0.3);
+        System.out.println(Math.abs((0.1 + 0.2) - 0.3) < 1e-9);
+        double nothing = 0.0 / 0.0;
+        System.out.println(nothing == nothing);
+        System.out.println(Double.isNaN(nothing));
+
+        System.out.println("&& with a false left side:");
+        boolean r1 = check("left", false) && check("right", true);
+        System.out.println("  result " + r1);
+        System.out.println("|| with a true left side:");
+        boolean r2 = check("left", true) || check("right", false);
+        System.out.println("  result " + r2);
+        System.out.println("& always runs both:");
+        boolean r3 = check("left", false) & check("right", true);
+        System.out.println("  result " + r3);
+
+        int orders = 0;
+        int minutes = 30;
+        boolean busy = orders != 0 && minutes / orders < 2;
+        System.out.println("busy: " + busy);
+        System.out.println(true ^ true);
+    }
+
+    static boolean check(String name, boolean answer) {
+        System.out.println("  checking " + name);
+        return answer;
+    }
+}
+```
+
+```text
+false
+true
+false
+true
+&& with a false left side:
+  checking left
+  result false
+|| with a true left side:
+  checking left
+  result true
+& always runs both:
+  checking left
+  checking right
+  result false
+busy: false
+false
+```
+
+</Run>
+
+The `busy` line would throw `ArithmeticException` if `&&` evaluated both sides. Because `orders != 0` is `false`, the division never happens.
+
+Flags and shifts. `Integer.toBinaryString` shows the bits, so you can watch each operator work:
+
+<Run title="4. Bitwise flags and shifts">
+
+```java
+public class Main {
+    static final int EXTRA_SHOT = 1;   // 0001
+    static final int OAT_MILK = 2;     // 0010
+    static final int DECAF = 4;        // 0100
+    static final int TO_GO = 8;        // 1000
+
+    public static void main(String[] args) {
+        int order = EXTRA_SHOT | OAT_MILK;
+        System.out.println("order:  " + Integer.toBinaryString(order));
+        System.out.println("oat?    " + ((order & OAT_MILK) != 0));
+        System.out.println("decaf?  " + ((order & DECAF) != 0));
+        order ^= TO_GO;                      // toggle on
+        order &= ~EXTRA_SHOT;                // switch off
+        System.out.println("now:    " + Integer.toBinaryString(order));
+
+        System.out.println(5 << 3);          // 5 * 8
+        System.out.println(-40 >> 2);        // -40 / 4, sign kept
+        System.out.println(-40 >>> 28);      // zeros shifted in from the left
+        System.out.println(1 << 32);         // shift distance is taken mod 32
+        System.out.println(1L << 32);
+        System.out.println(~0 + " " + (12 ^ 10) + " " + (12 & 10) + " " + (12 | 10));
+    }
+}
+```
+
+```text
+order:  11
+oat?    true
+decaf?  false
+now:    1010
+40
+-10
+15
+1
+4294967296
+-1 6 8 14
+```
+
+</Run>
+
+`toBinaryString` drops leading zeros, so 3 prints as `11`. `~0` flips all 32 zero bits to ones, which is -1 in two's complement. And `12 ^ 10` is 6 because 1100 and 1010 differ in exactly the bits 0110.
+
+The ternary operator and precedence, with some lines that look like trick questions until you apply the four rules:
+
+<Run title="5. Ternary and precedence">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int cups = 1;
+        String word = cups == 1 ? "cup" : "cups";
+        System.out.println(cups + " " + word);
+        boolean member = false;
+        int fee = member ? 0 : 50;
+        System.out.println("fee " + fee);
+        System.out.println(true ? 1 : 2.0);          // promoted to double
+
+        System.out.println(2 + 3 * 4);
+        System.out.println((2 + 3) * 4);
+        System.out.println(10 - 4 - 3);
+        System.out.println(2 * 3 % 4);
+        System.out.println("Total: " + 2 + 3);
+        System.out.println(2 + 3 + " cups");
+        System.out.println(5 > 3 && 2 > 4 || 1 < 2);
+
+        int a;
+        int b;
+        a = b = 7;                                   // right to left
+        System.out.println(a + " " + b);
+
+        int score = 85;
+        String grade = score >= 90 ? "A" : score >= 80 ? "B" : "C";
+        System.out.println("grade " + grade);
+    }
+}
+```
+
+```text
+1 cup
+fee 50
+1.0
+14
+20
+3
+2
+Total: 23
+5 cups
+true
+7 7
+grade B
+```
+
+</Run>
+
+The last ternary is nested. It works because the ternary groups from the right, so it reads as `score >= 90 ? "A" : (score >= 80 ? "B" : "C")`, but two levels is about the limit before a reader has to stop and think. In lesson 4 you'll write grades with a `switch` expression instead.
+
+The `Math` class. Notice which methods give a `double` and which give whole numbers.
+
+<Run title="6. The Math class">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(Math.pow(2, 10) + " " + Math.sqrt(144) + " " + Math.cbrt(27));
+        System.out.println(Math.hypot(3, 4));        // the long side of a 3-4-5 triangle
+        System.out.println(Math.floor(2.7) + " " + Math.ceil(2.1) + " " + Math.round(2.5));
+        System.out.println(Math.round(-2.5) + " " + Math.rint(2.5) + " " + Math.rint(3.5));
+        System.out.println(Math.max(4, 9) + " " + Math.min(-1, 3) + " " + Math.abs(-7));
+        System.out.println(Math.clamp(130, 0, 100) + " " + Math.clamp(-5, 0, 100));
+        System.out.println(Math.floorDiv(-7, 2) + " " + -7 / 2 + " " + Math.ceilDiv(7, 2));
+
+        double radius = 4.5;
+        double area = Math.PI * radius * radius;
+        System.out.printf("Pizza area: %.2f cm2%n", area);
+
+        System.out.println(Math.abs(Integer.MIN_VALUE));
+        try {
+            System.out.println(Math.absExact(Integer.MIN_VALUE));
+        } catch (ArithmeticException e) {
+            System.out.println("absExact: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+1024.0 12.0 3.0
+5.0
+2.0 3.0 3
+-2 2.0 4.0
+9 -1 7
+100 0
+-4 -3 4
+Pizza area: 63.62 cm2
+-2147483648
+absExact: Overflow to represent absolute value of Integer.MIN_VALUE
+```
+
+</Run>
+
+`Math.round` rounds halves up (toward positive infinity), so -2.5 becomes -2, while `Math.rint` rounds halves to the even neighbour. `Math.clamp` is new enough (Java 21) that older tutorials write `Math.max(0, Math.min(100, v))` instead; you'll see both.
+
+<Callout kind="warn">
+<code>Math.abs</code> doesn't always give a positive number. For <code>Integer.MIN_VALUE</code> it gives <code>Integer.MIN_VALUE</code> back, because +2147483648 doesn't fit in an <code>int</code>. This turns up in real code as <code>Math.abs(hash) % buckets</code> producing a negative index once in four billion times. Use <code>Math.floorMod(hash, buckets)</code> instead.
+</Callout>
+
+## <span class="sec-tag">The project</span>A bill splitter with tips and rounding
+
+Four friends share a meal at a café. The splitter adds a tip, divides the total, and makes sure the shares add up to the total *exactly*, no cent lost or invented. It also offers a tidier option where everyone rounds up to the next 50 cents and the extra goes to the tip.
+
+Following lesson 2, all money is held as `long` cents. That turns the problem into integer division and remainder, which is exactly what this lesson is about.
+
+<Run title="7. Bill splitter">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        split("Table 4", 8745, 12, 4);
+        split("Table 7", 10000, 10, 3);
+        split("Rafi alone", 455, 15, 1);
+    }
+
+    static void split(String table, long billCents, int tipPercent, int people) {
+        // Rounding to the nearest cent with whole numbers: add half the divisor, then divide
+        long tipCents = (billCents * tipPercent + 50) / 100;
+        long total = billCents + tipCents;
+
+        long share = total / people;
+        long leftover = total % people;       // this many people pay one cent more
+
+        System.out.println("== " + table + ": " + people + (people == 1 ? " person" : " people"));
+        System.out.printf("  bill %d.%02d + tip %d%% %d.%02d = %d.%02d%n",
+                billCents / 100, billCents % 100, tipPercent,
+                tipCents / 100, tipCents % 100, total / 100, total % 100);
+        System.out.printf("  each pays %d.%02d%s%n", share / 100, share % 100,
+                leftover == 0 ? "" : ", and " + leftover + " of them pay 0.01 more");
+
+        boolean exact = share * people + leftover == total;
+        System.out.println("  shares add up exactly: " + exact);
+
+        // The tidy option: round each share up to the next 50 cents
+        long tidy = Math.ceilDiv(Math.ceilDiv(total, people), 50) * 50;
+        long extraTip = tidy * people - total;
+        System.out.printf("  tidy option: each pays %d.%02d, extra tip %d.%02d%n",
+                tidy / 100, tidy % 100, extraTip / 100, extraTip % 100);
+
+        boolean generous = extraTip > 0 && extraTip * 100 / total >= 5;
+        System.out.println("  tidy option adds 5% or more: " + generous);
+    }
+}
+```
+
+```text
+== Table 4: 4 people
+  bill 87.45 + tip 12% 10.49 = 97.94
+  each pays 24.48, and 2 of them pay 0.01 more
+  shares add up exactly: true
+  tidy option: each pays 24.50, extra tip 0.06
+  tidy option adds 5% or more: false
+== Table 7: 3 people
+  bill 100.00 + tip 10% 10.00 = 110.00
+  each pays 36.66, and 2 of them pay 0.01 more
+  shares add up exactly: true
+  tidy option: each pays 37.00, extra tip 1.00
+  tidy option adds 5% or more: false
+== Rafi alone: 1 person
+  bill 4.55 + tip 15% 0.68 = 5.23
+  each pays 5.23
+  shares add up exactly: true
+  tidy option: each pays 5.50, extra tip 0.27
+  tidy option adds 5% or more: true
+```
+
+</Run>
+
+Four details are worth a second look.
+
+**Rounding with integers.** `(billCents * tipPercent + 50) / 100` rounds to the nearest cent. Integer division always cuts the fraction off, so adding half of the divisor first pushes anything at .5 or above over the next whole number. For 8745 cents at 12% the exact tip is 1049.4 cents, and the expression gives 1049. The same trick works for any positive divisor `d`: `(x + d / 2) / d`.
+
+**Splitting without losing a cent.** `total / people` gives the share and `total % people` gives the cents that don't divide evenly. Exactly `leftover` people pay one extra cent, so `share * people + leftover == total` is always true. That's why the program can print `true` with confidence: it's a property of integer division, not luck.
+
+**Printing money.** `%d.%02d` with `cents / 100` and `cents % 100` prints euros and cents with a zero-padded two-digit cents part, so 5 cents prints as `.05`, not `.5`. `%%` prints a literal percent sign.
+
+**Choosing text with the ternary.** `people == 1 ? " person" : " people"` and the `leftover == 0 ? ...` part pick a phrase without any `if`. The `generous` line uses `&&` to make sure the extra tip is positive before working out its percentage.
+
+<Callout kind="core">
+The JVM has separate bytecode instructions for each type: <code>iadd</code> and <code>idiv</code> for <code>int</code>, <code>ladd</code> and <code>ldiv</code> for <code>long</code>, <code>dadd</code> and <code>ddiv</code> for <code>double</code>. There are no instructions for adding two bytes or two shorts at all, which is the real reason Java promotes them to <code>int</code> first. javac picks the instruction from the promoted type, so the type of an expression is settled before the program ever runs.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does 17 / 4 * 4.0 evaluate to?", o:["17.0","16.0","4.25","16"], a:1, w:"/ and * have the same precedence and group left to right. 17 / 4 is integer division, giving 4. Then 4 * 4.0 promotes to double: 16.0."},
+{q:"int x = 10; x += 2.9; What is x?", o:["12.9","13","12","It doesn't compile"], a:2, w:"Compound assignment casts the result back to the variable's type. 12.9 cast to int is 12: the fraction is cut off, not rounded."},
+{q:"Why doesn't orders != 0 && total / orders > 3 throw when orders is 0?", o:["Integer division by zero gives 0","&& skips its right side when the left side is false","Java catches the exception for you","The compiler removes the division"], a:1, w:"&& short-circuits: once the left side is false, the result is false and the right side is never evaluated."},
+{q:"What is -7 % 3 in Java?", o:["2","-2","1","-1"], a:3, w:"The remainder takes the sign of the left operand: -7 is -2 threes and -1 more. Math.floorMod(-7, 3) gives 2 if you need a non-negative answer."},
+{q:"What does System.out.println(1 + 2 + \"3\" + 4 + 5) print?", o:["15","3345","12345","339"], a:1, w:"+ groups from the left. 1 + 2 is 3 (numbers), then 3 + \"3\" is the string \"33\", and every + after that joins strings: \"3345\"."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Minutes to hours and minutes
+
+A marathon of three films lasts 437 minutes. Use `/` and `%` to print it as hours and minutes, then as days, hours and minutes for 4000 minutes. Use `printf` with `%02d` so 7 minutes prints as `07`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Hours and minutes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int total = 437;
+        System.out.printf("%d minutes = %d h %02d min%n", total, total / 60, total % 60);
+
+        int big = 4000;
+        int days = big / (24 * 60);
+        int hours = big % (24 * 60) / 60;
+        int minutes = big % 60;
+        System.out.printf("%d minutes = %d days %d h %02d min%n", big, days, hours, minutes);
+    }
+}
+```
+
+```text
+437 minutes = 7 h 17 min
+4000 minutes = 2 days 18 h 40 min
+```
+
+</Run>
+
+`big % (24 * 60) / 60` reads left to right as `(big % 1440) / 60`: first the minutes left over after whole days, then how many whole hours those make.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Even, odd and the last digit
+
+Without `if`, print for each of 14, -3 and 2025: whether it's even (use `%`), its last digit (use `Math.abs` with `%`), and the word "even" or "odd" chosen with a ternary. Make sure -3 is reported as odd.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Even and odd">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        describe(14);
+        describe(-3);
+        describe(2025);
+    }
+
+    static void describe(int n) {
+        boolean even = n % 2 == 0;
+        int lastDigit = Math.abs(n % 10);
+        String word = even ? "even" : "odd";
+        System.out.println(n + " is " + word + ", last digit " + lastDigit
+                + ", n % 2 == 1 says " + (n % 2 == 1));
+    }
+}
+```
+
+```text
+14 is even, last digit 4, n % 2 == 1 says false
+-3 is odd, last digit 3, n % 2 == 1 says false
+2025 is odd, last digit 5, n % 2 == 1 says true
+```
+
+</Run>
+
+The last column shows the trap: `-3 % 2` is -1, so the check `n % 2 == 1` wrongly says -3 isn't odd. Testing `n % 2 == 0` for even avoids the sign problem altogether.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Game permissions in one int
+
+A game stores a player's abilities in one `int`: `JUMP = 1`, `SWIM = 2`, `FLY = 4`, `SHIELD = 8`. Start Ana with jump and swim. Give her fly, take away swim, toggle shield twice, and print the bits and the answer to "can she fly and not swim?" after each change.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ability flags">
+
+```java
+public class Main {
+    static final int JUMP = 1;
+    static final int SWIM = 2;
+    static final int FLY = 4;
+    static final int SHIELD = 8;
+
+    public static void main(String[] args) {
+        int ana = JUMP | SWIM;
+        show("start", ana);
+        ana |= FLY;
+        show("+fly", ana);
+        ana &= ~SWIM;
+        show("-swim", ana);
+        ana ^= SHIELD;
+        show("^shield", ana);
+        ana ^= SHIELD;
+        show("^shield", ana);
+    }
+
+    static void show(String step, int bits) {
+        boolean flyNotSwim = (bits & FLY) != 0 && (bits & SWIM) == 0;
+        System.out.printf("%-8s %4s  fly and not swim: %b%n",
+                step, Integer.toBinaryString(bits), flyNotSwim);
+    }
+}
+```
+
+```text
+start      11  fly and not swim: false
++fly      111  fly and not swim: false
+-swim     101  fly and not swim: true
+^shield  1101  fly and not swim: true
+^shield   101  fly and not swim: true
+```
+
+</Run>
+
+`|=` switches a bit on, `&= ~` switches it off and `^=` flips it. Toggling twice puts it back where it was.
+
+</details>
+</div>

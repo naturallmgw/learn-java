@@ -1,0 +1,746 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Classes and objects"
+track: o
+module: o1
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "A class is a type you design: it bundles data (fields) with the code that works on that data (methods). Every object you make with new is one instance of that class, living on the heap, and your variables hold references to it. You'll learn fields, methods, new, references, null, why two variables can point at one object, and the difference between instance and static members. The project is a BankAccount class with deposits, withdrawals that refuse overdrafts, and a transaction history."
+next:
+  href: lessons/constructors-and-encapsulation/
+  label: "Next: Constructors and encapsulation"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Blueprints, objects and references
+
+<Fig name="o1-heap" wide caption="Local variables live in the method's frame on the <b>stack</b>. Objects made with <code>new</code> live on the <b>heap</b>. A variable of a class type holds a <b>reference</b> (an arrow), not the object, so <code>ana</code> and <code>alias</code> can point at the same account. Balances here are in cents." />
+
+Three ideas carry this lesson:
+
+1. **A class is a type you design.** It lists *fields*, the data every object carries, and *methods*, what every object can do. Once you declare `BankAccount`, it's a type like `int` or `String`: you can make variables, arrays and parameters of it.
+2. **`new` makes an object on the heap.** Each object has its own copy of every field, so Ana's balance and Rafi's balance are separate numbers that never mix.
+3. **A variable of a class type holds a reference.** `BankAccount alias = ana;` copies the arrow, not the account. Both names now lead to one object, and a change made through either one is seen through both.
+
+## <span class="sec-tag">The theory</span>Fields, methods, new and references
+
+### From types you use to types you make
+
+In Foundations you used types someone else wrote: `String`, `Scanner`, `StringBuilder`. Each one is a class. A class is a blueprint: it says what data an object of that type holds and what it can do. An **object** (also called an *instance*) is one thing built from that blueprint.
+
+```java
+class Cup {
+    // fields: the data each Cup carries
+    String drink;
+    int ml;
+    boolean sugar;
+
+    // a method: something each Cup can do
+    String describe() {
+        return ml + " ml of " + drink + (sugar ? " with sugar" : "");
+    }
+}
+```
+
+There's one blueprint, `Cup`, and as many cups as you like. A café's order system might have three hundred `Cup` objects by lunchtime, each with its own drink and size.
+
+### Fields and their default values
+
+A **field** is a variable declared inside the class but outside any method. Unlike a local variable, a field always has a value: if you don't set it, Java fills it with a default.
+
+| Field type | Default |
+|---|---|
+| `int`, `long`, `short`, `byte` | `0` |
+| `double`, `float` | `0.0` |
+| `boolean` | `false` |
+| `char` | `'\u0000'` (the zero character) |
+| any class type: `String`, `Cup`, arrays | `null` |
+
+Local variables get no default. `int x; System.out.println(x);` inside a method is a compile error ("variable x might not have been initialized"). Fields are different because an object can be created long before anyone sets them, so the JVM makes sure every field starts at a known value.
+
+### Methods and the dot
+
+An **instance method** is a method without `static`. You call it *on* an object with a dot: `cup.describe()`. Inside the method, a field name like `ml` means "the `ml` of the object this method was called on". Call `describe()` on a small espresso and it reads the espresso's fields; call it on a large latte and it reads the latte's.
+
+```java
+Cup a = new Cup();
+a.drink = "espresso";
+a.ml = 30;
+
+Cup b = new Cup();
+b.drink = "latte";
+b.ml = 350;
+
+System.out.println(a.describe());   // 30 ml of espresso
+System.out.println(b.describe());   // 350 ml of latte
+```
+
+Inside every instance method there's a hidden parameter called `this`: the object the method was called on. `ml` inside `describe` is short for `this.ml`. You'll write `this` yourself in the next lesson, mostly to tell a field apart from a parameter with the same name.
+
+### new and the heap
+
+`new Cup()` does four things: it finds room for a `Cup` on the **heap**, sets every field to its default, runs the class's constructor (here an empty one Java wrote for you), and gives back a reference to the new object.
+
+The heap in a sentence: it's the large area of memory where every object lives for as long as some variable can still reach it, and once nothing can, the **garbage collector** reclaims the space for you. You never free memory by hand in Java. That's why there's no `delete`.
+
+Local variables are different. They live in the method's *frame* on the **stack**, which is created when the method is called and thrown away when it returns. For an `int` the frame holds the number itself; for a `Cup` it holds only the reference.
+
+### References: the arrow, not the object
+
+This is the most important idea in the lesson. A variable of a class type never contains an object. It contains a **reference**: something that says where the object is. Think of a reference as an arrow or as a locker key. Copying the variable copies the key, not the locker.
+
+```java
+Cup mine = new Cup();
+mine.drink = "mocha";
+Cup yours = mine;          // copies the reference: one cup, two names
+yours.drink = "cortado";
+System.out.println(mine.drink);   // cortado
+```
+
+| | Primitive (`int`, `double`, ...) | Reference (`Cup`, `String`, arrays) |
+|---|---|---|
+| What the variable holds | the value itself | a reference to an object on the heap |
+| `b = a` copies | the number | the arrow, so both point at one object |
+| `a == b` asks | are the values equal? | are these the *same object*? |
+| Default as a field | `0`, `0.0`, `false` | `null` |
+
+You met this already: arrays are objects, which is why `int[] b = a;` in Foundations 7 made two names for one array, and Strings are objects, which is why `==` on strings was a trap in Foundations 6.
+
+### Two variables, one object
+
+When two variables hold the same reference they're called *aliases*. Aliasing is useful (a method can update the caller's object, a list can hold the same player as a team roster) and dangerous (code you've forgotten about can change an object you're holding). Two rules sort it out:
+
+- **Changing the object** through one name (`yours.drink = "cortado"`) is seen through every name, because there's only one object.
+- **Changing the variable** (`yours = new Cup()`) moves only that one arrow. The other variable still points where it did.
+
+The same rules apply to method parameters. Java always passes by value (Foundations 5), and for an object the value passed is the reference. So a method can change the caller's object through its copy of the reference, but if it points its parameter at a new object, the caller never notices.
+
+### null: a reference to nothing
+
+`null` means "this variable refers to no object". It's the default for fields of class type, and you can assign it yourself. Calling a method or reading a field through `null` throws a `NullPointerException`, the most common runtime exception in Java:
+
+```java
+Cup nothing = null;
+nothing.describe();   // NullPointerException
+```
+
+Check before you use a reference that might be null (`if (cup != null)`), or better, design classes so their fields are never null in the first place. The next lesson's constructors are the main tool for that.
+
+### Instance members and static members
+
+Everything so far has been an **instance** member: each object gets its own copy of an instance field, and an instance method runs on one particular object. A member marked `static` belongs to the **class itself**, and there's exactly one of it, shared by everyone.
+
+```java
+class Cup {
+    static int poured = 0;   // one counter for the whole café
+    int ml;                  // one size per cup
+
+    void pour() {
+        poured++;            // instance methods can use static fields
+    }
+
+    static String unit() {   // no object needed: Cup.unit()
+        return "ml";
+    }
+}
+```
+
+Use static for things that aren't about any one object: a count of all cups, a helper that formats money, `Math.max`. You call them through the class name, `Cup.unit()`. A static method has no `this`, so it can't read an instance field without being told which object to read it from. That's why `main` is static: when the program starts, no object exists yet. Lesson 3 of this section goes deeper.
+
+<Callout kind="warn">
+<code>==</code> on two references asks whether they point at the <b>same object</b>, not whether the objects look alike. Two separate cups that both hold 30 ml of espresso are <code>!=</code>. To compare contents you write an <code>equals</code> method, which this section covers in its lesson on equals, hashCode and toString.
+</Callout>
+
+## <span class="sec-tag">The code</span>Objects in action
+
+Start with one class and two objects. Notice the second cup: nothing was set, so every field has its default.
+
+<Run title="1. A class and its objects">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Cup a = new Cup();
+        a.drink = "espresso";
+        a.ml = 30;
+
+        Cup b = new Cup();
+        b.drink = "latte";
+        b.ml = 350;
+        b.sugar = true;
+
+        Cup blank = new Cup();
+
+        System.out.println(a.describe());
+        System.out.println(b.describe());
+        System.out.println(blank.describe());
+        System.out.println("blank fields: " + blank.drink + ", " + blank.ml + ", " + blank.sugar);
+    }
+}
+
+class Cup {
+    String drink;
+    int ml;
+    boolean sugar;
+
+    String describe() {
+        return ml + " ml of " + drink + (sugar ? " with sugar" : "");
+    }
+}
+```
+
+```text
+30 ml of espresso
+350 ml of latte with sugar
+0 ml of null
+blank fields: null, 0, false
+```
+
+</Run>
+
+Here are the two rules about aliases. Watch which line changes Ana's score and which one doesn't, and what `==` says.
+
+<Run title="2. Two names, one object">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Player ana = new Player();
+        ana.name = "Ana";
+
+        Player alias = ana;          // same object, second name
+        alias.score += 10;           // change the object
+        System.out.println(ana.name + " has " + ana.score);
+        System.out.println("same object? " + (ana == alias));
+
+        alias = new Player();        // move only the alias arrow
+        alias.name = "Rafi";
+        alias.score = 99;
+        System.out.println(ana.name + " still has " + ana.score);
+        System.out.println("same object now? " + (ana == alias));
+
+        Player twin = new Player();
+        twin.name = "Ana";
+        twin.score = 10;
+        System.out.println("twin looks the same, same object? " + (ana == twin));
+    }
+}
+
+class Player {
+    String name;
+    int score;
+}
+```
+
+```text
+Ana has 10
+same object? true
+Ana still has 10
+same object now? false
+twin looks the same, same object? false
+```
+
+</Run>
+
+Passing an object to a method passes a copy of the reference. The method can change the object, but pointing its own parameter elsewhere does nothing to the caller.
+
+<Run title="3. Objects as parameters">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Player nadia = new Player();
+        nadia.name = "Nadia";
+
+        addBonus(nadia, 50);
+        System.out.println("after addBonus: " + nadia.score);
+
+        replace(nadia);
+        System.out.println("after replace: " + nadia.name + " " + nadia.score);
+
+        Player best = higher(nadia, makePlayer("Tom", 80));
+        System.out.println("higher score: " + best.name);
+    }
+
+    static void addBonus(Player p, int points) {
+        p.score += points;           // changes the caller's object
+    }
+
+    static void replace(Player p) {
+        p = new Player();            // only the local copy of the arrow moves
+        p.name = "Nobody";
+    }
+
+    static Player makePlayer(String name, int score) {
+        Player p = new Player();
+        p.name = name;
+        p.score = score;
+        return p;                    // hands back a reference
+    }
+
+    static Player higher(Player x, Player y) {
+        return x.score >= y.score ? x : y;
+    }
+}
+
+class Player {
+    String name;
+    int score;
+}
+```
+
+```text
+after addBonus: 50
+after replace: Nadia 50
+higher score: Tom
+```
+
+</Run>
+
+`makePlayer` creates an object inside a method and returns it. The local variable `p` disappears when the method returns, but the object lives on because the caller now holds a reference to it.
+
+Now `null`. The first part checks before using; the second forgets that a field was never set. Read the message: since Java 15 the JVM tells you exactly which reference was null.
+
+<Run title="4. null and NullPointerException">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Cup order = findOrder("Tom");
+        if (order == null) {
+            System.out.println("No order for Tom yet");
+        }
+
+        Cup mystery = new Cup();
+        mystery.ml = 250;            // drink is still null
+        System.out.println("Describing the mystery cup...");
+        System.out.println(mystery.shout());
+        System.out.println("Never printed");
+    }
+
+    static Cup findOrder(String name) {
+        return null;                 // nobody has ordered yet
+    }
+}
+
+class Cup {
+    String drink;
+    int ml;
+
+    String shout() {
+        return drink.toUpperCase() + "!";
+    }
+}
+```
+
+```text
+No order for Tom yet
+Describing the mystery cup...
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "String.toUpperCase()" because "this.drink" is null
+	at Cup.shout(Main.java:25)
+	at Main.main(Main.java:11)
+```
+
+</Run>
+
+The message names `this.drink`: inside `shout`, the field `drink` of the object the method ran on was null. Messages like this make null bugs much faster to find than they used to be.
+
+Last, instance versus static. Each cup has its own `ml`; there's only one `poured` counter, and `Cup.unit()` is called without any cup at all.
+
+<Run title="5. Instance and static">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Cups so far: " + Cup.poured);
+
+        Cup small = new Cup();
+        small.ml = 120;
+        small.pour();
+
+        Cup large = new Cup();
+        large.ml = 450;
+        large.pour();
+        large.pour();                // a refill
+
+        System.out.println("small is " + small.ml + " " + Cup.unit());
+        System.out.println("large is " + large.ml + " " + Cup.unit());
+        System.out.println("Pours so far: " + Cup.poured);
+        System.out.println("Total poured: " + Cup.totalMl + " " + Cup.unit());
+    }
+}
+
+class Cup {
+    static int poured = 0;           // shared by every Cup
+    static int totalMl = 0;
+    int ml;                          // one per Cup
+
+    void pour() {
+        poured++;
+        totalMl += ml;
+    }
+
+    static String unit() {
+        return "ml";
+    }
+}
+```
+
+```text
+Cups so far: 0
+small is 120 ml
+large is 450 ml
+Pours so far: 3
+Total poured: 1020 ml
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A bank account
+
+Now a class worth keeping. `BankAccount` stores money in **cents** as a `long`, so there's never a rounding error (Foundations 2 showed why `double` is wrong for money). Deposits and withdrawals return `true` or `false` so the caller knows whether they worked, a withdrawal that would overdraw the account is refused, and every attempt goes into a history.
+
+Two things appear a lesson early because a real class needs them. A **constructor**, `BankAccount(String owner)`, runs inside `new` and makes sure no account exists without an owner. And the fields are **private**: only code inside `BankAccount` can touch them, so nobody can write `acct.balance = 1_000_000`. Outside code reads them through small methods like `getBalance()`. The next lesson explains both properly. The history is kept in an `ArrayList`, a list that grows as you add to it; the standard library section covers lists in depth.
+
+<Run title="6. BankAccount">
+
+```java
+import java.util.ArrayList;
+import java.util.List;
+
+public class Main {
+    public static void main(String[] args) {
+        BankAccount ana = new BankAccount("Ana");
+        BankAccount rafi = new BankAccount("Rafi");
+
+        ana.deposit(150_00);
+        ana.withdraw(20_50);
+        boolean ok = ana.withdraw(500_00);
+        System.out.println("Ana's big withdrawal worked? " + ok);
+        ana.deposit(-5_00);
+
+        ana.transferTo(rafi, 40_00);
+        rafi.withdraw(15_25);
+
+        BankAccount alias = ana;         // same account, second name
+        alias.deposit(10_00);
+
+        ana.printStatement();
+        rafi.printStatement();
+        System.out.println("Accounts opened: " + BankAccount.accountsOpened());
+        System.out.println("History entries for Ana: " + ana.getHistory().size());
+    }
+}
+
+class BankAccount {
+    private static int opened = 0;               // one count for the whole bank
+
+    private String owner;                        // one of each per account
+    private long balance;                        // in cents
+    private ArrayList<String> history = new ArrayList<>();
+
+    BankAccount(String owner) {
+        this.owner = owner;
+        opened++;
+        history.add("opened");
+    }
+
+    String getOwner() { return owner; }
+    long getBalance() { return balance; }
+    List<String> getHistory() { return List.copyOf(history); }
+
+    boolean deposit(long cents) {
+        if (cents <= 0) {
+            history.add("refused deposit of " + money(cents));
+            return false;
+        }
+        balance += cents;
+        history.add("deposit    " + money(cents));
+        return true;
+    }
+
+    boolean withdraw(long cents) {
+        if (cents <= 0 || cents > balance) {
+            history.add("refused withdrawal of " + money(cents));
+            return false;
+        }
+        balance -= cents;
+        history.add("withdrawal " + money(cents));
+        return true;
+    }
+
+    boolean transferTo(BankAccount other, long cents) {
+        if (!withdraw(cents)) return false;
+        other.deposit(cents);
+        return true;
+    }
+
+    void printStatement() {
+        System.out.println("== " + owner + " ==");
+        for (String line : history) {
+            System.out.println("  " + line);
+        }
+        System.out.println("  balance    " + money(balance));
+    }
+
+    static int accountsOpened() { return opened; }
+
+    static String money(long cents) {
+        String sign = cents < 0 ? "-" : "";
+        long c = Math.abs(cents);
+        return String.format("%s%d.%02d", sign, c / 100, c % 100);
+    }
+}
+```
+
+```text
+Ana's big withdrawal worked? false
+== Ana ==
+  opened
+  deposit    150.00
+  withdrawal 20.50
+  refused withdrawal of 500.00
+  refused deposit of -5.00
+  withdrawal 40.00
+  deposit    10.00
+  balance    99.50
+== Rafi ==
+  opened
+  deposit    40.00
+  withdrawal 15.25
+  balance    24.75
+Accounts opened: 2
+History entries for Ana: 7
+```
+
+</Run>
+
+The interesting parts:
+
+- **Every account has its own fields, the bank has one counter.** `owner`, `balance` and `history` are instance fields, so Ana's and Rafi's never mix. `opened` is static: one number shared by the class, read through the static method `BankAccount.accountsOpened()`. `money` is static too, because formatting a number of cents doesn't need any particular account.
+- **`transferTo` takes another account as a parameter.** It receives a reference to Rafi's account and calls `deposit` on it, so Rafi's real balance changes. It reuses `withdraw`, so a transfer can never overdraw either: if the withdrawal is refused, nothing is deposited.
+- **The alias deposit shows up on Ana's statement.** `alias` and `ana` are one account. The last line of her history is the 10.00 deposit made through `alias`.
+- **`getHistory()` hands out a copy.** `List.copyOf` makes a read-only copy, so outside code can look at the history but can't add fake lines to it. That idea, *defensive copying*, gets its own section two lessons from now.
+- **Refusals return `false` instead of crashing.** That's a choice for this beginner version. Later, in the lesson on exceptions, you'll see when throwing an exception is the better answer.
+
+Keep this class: later in the course the Tools section writes automated tests for it.
+
+<Callout kind="core">
+What <code>new BankAccount("Ana")</code> really does: the JVM reserves space on the heap for an object header (which records the object's class) plus every field, sets all fields to zero, false or null, runs the field initialisers (<code>history = new ArrayList&lt;&gt;()</code>) and the constructor body, then returns the reference. In bytecode that's the <code>new</code> instruction, then <code>invokespecial</code> on the constructor, which bytecode calls <code>&lt;init&gt;</code>.
+</Callout>
+
+<Callout kind="cs">
+In C# you choose: <code>class</code> gives a reference type, <code>struct</code> gives a value type that's copied on assignment. Java 25 has no structs. Every class is a reference type and only the eight primitives are copied by value. (Project Valhalla is working on value classes for a future Java, but they aren't part of Java 25.)
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Cup a = new Cup(); Cup b = a; b.ml = 200; What is a.ml now?", o:["0, because a and b are separate cups","200, because a and b refer to the same object","It doesn't compile","It depends on the garbage collector"], a:1, w:"b = a copies the reference, not the object. There is one Cup with two names, so a change through b is seen through a."},
+{q:"A class has the field String name; and nothing sets it. What does name hold in a new object?", o:["An empty string","null","It won't compile until you set it","The text name"], a:1, w:"Fields of class type default to null. (Local variables get no default at all, but fields always do.)"},
+{q:"static void reset(Player p) { p = new Player(); } is called with reset(ana). What happens to ana?", o:["ana now points at a fresh Player","ana becomes null","Nothing: only the method's copy of the reference moved","It throws NullPointerException"], a:2, w:"Java passes the reference by value. Assigning a new object to the parameter changes only the parameter. To affect ana the method would have to change the object, for example p.score = 0."},
+{q:"Two Player objects both have name Ana and score 10. What does p1 == p2 give?", o:["true, because the fields are equal","false, because they are two different objects","It doesn't compile for objects","true only if the names are the same String object"], a:1, w:"On references, == asks whether both point at the same object. These are two objects, so it is false even though they look alike."},
+{q:"Which member should be static?", o:["A player's score","An account's balance","A counter of how many accounts the bank has opened","An account's history"], a:2, w:"The count of all accounts belongs to the class as a whole, not to any one account, so there should be exactly one copy of it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A loyalty card
+
+Write a class `LoyaltyCard` with an owner, a number of stamps, a method `addStamp()` and a method `boolean redeem()` that gives a free coffee (returns `true` and takes away 10 stamps) only when the card has at least 10 stamps. Make two cards in `main`, stamp them a different number of times, and try to redeem both.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Loyalty cards">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        LoyaltyCard mahin = new LoyaltyCard();
+        mahin.owner = "Mahin";
+        LoyaltyCard tom = new LoyaltyCard();
+        tom.owner = "Tom";
+
+        for (int i = 0; i < 12; i++) mahin.addStamp();
+        for (int i = 0; i < 4; i++) tom.addStamp();
+
+        System.out.println(mahin.owner + " redeems: " + mahin.redeem() + ", stamps left " + mahin.stamps);
+        System.out.println(tom.owner + " redeems: " + tom.redeem() + ", stamps left " + tom.stamps);
+    }
+}
+
+class LoyaltyCard {
+    String owner;
+    int stamps;
+
+    void addStamp() {
+        stamps++;
+    }
+
+    boolean redeem() {
+        if (stamps < 10) return false;
+        stamps -= 10;
+        return true;
+    }
+}
+```
+
+```text
+Mahin redeems: true, stamps left 2
+Tom redeems: false, stamps left 4
+```
+
+</Run>
+
+Each card keeps its own `stamps`, so stamping Mahin's card never changes Tom's.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Predict, then run
+
+Without running it, write down what this program prints. Draw the stack and heap like the picture at the top if it helps. Then run it and compare.
+
+```java
+Player[] team = new Player[3];
+Player star = new Player();
+star.name = "Ana";
+team[0] = star;
+team[1] = star;
+team[1].score = 7;
+team[2] = new Player();
+team[2].name = "Rafi";
+star = team[2];
+star.score = 3;
+// print each team member's name and score, then team[0] == team[1]
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Team puzzle">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Player[] team = new Player[3];
+        Player star = new Player();
+        star.name = "Ana";
+        team[0] = star;
+        team[1] = star;
+        team[1].score = 7;
+        team[2] = new Player();
+        team[2].name = "Rafi";
+        star = team[2];
+        star.score = 3;
+
+        for (Player p : team) {
+            System.out.println(p.name + " " + p.score);
+        }
+        System.out.println(team[0] == team[1]);
+    }
+}
+
+class Player {
+    String name;
+    int score;
+}
+```
+
+```text
+Ana 7
+Ana 7
+Rafi 3
+true
+```
+
+</Run>
+
+`team[0]` and `team[1]` hold the same reference, so Ana appears twice with 7 points. Moving `star` to Rafi didn't change the array slots that already pointed at Ana.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find the richest account
+
+Using the `BankAccount` class from the project, write `static BankAccount richest(BankAccount[] accounts)` in `Main` that returns the account with the largest balance. Then deposit 1.00 into the returned account and show that the account in the array changed too, because both are the same object.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Richest account">
+
+```java
+import java.util.ArrayList;
+
+public class Main {
+    public static void main(String[] args) {
+        BankAccount[] all = {
+            new BankAccount("Ana"), new BankAccount("Rafi"), new BankAccount("Nadia")
+        };
+        all[0].deposit(120_00);
+        all[1].deposit(300_00);
+        all[2].deposit(75_50);
+
+        BankAccount top = richest(all);
+        System.out.println("Richest: " + top.getOwner());
+        top.deposit(1_00);
+        System.out.println("Rafi's balance in the array: " + BankAccount.money(all[1].getBalance()));
+        System.out.println("Same object? " + (top == all[1]));
+    }
+
+    static BankAccount richest(BankAccount[] accounts) {
+        BankAccount best = accounts[0];
+        for (BankAccount a : accounts) {
+            if (a.getBalance() > best.getBalance()) best = a;
+        }
+        return best;
+    }
+}
+
+class BankAccount {
+    private String owner;
+    private long balance;
+    private ArrayList<String> history = new ArrayList<>();
+
+    BankAccount(String owner) {
+        this.owner = owner;
+    }
+
+    String getOwner() { return owner; }
+    long getBalance() { return balance; }
+
+    boolean deposit(long cents) {
+        if (cents <= 0) return false;
+        balance += cents;
+        history.add("deposit " + money(cents));
+        return true;
+    }
+
+    static String money(long cents) {
+        return String.format("%d.%02d", cents / 100, Math.abs(cents % 100));
+    }
+}
+```
+
+```text
+Richest: Rafi
+Rafi's balance in the array: 301.00
+Same object? true
+```
+
+</Run>
+
+`richest` returns a reference to an object that already sits in the array; it doesn't copy anything. That's why the deposit through `top` shows up in `all[1]`.
+
+</details>
+</div>

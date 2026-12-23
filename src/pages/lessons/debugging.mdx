@@ -1,0 +1,898 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Reading errors and debugging"
+track: f
+module: f10
+meta: about 60 minutes · 9 programs · 5-question quiz · 3 exercises
+lede: "Every programmer spends a large part of their time finding out why code doesn't do what they meant. You'll tell compile errors from runtime exceptions and logic bugs, read javac's messages and the JVM's stack traces line by line, use IntelliJ's debugger (breakpoints, stepping, watches, conditional breakpoints and Evaluate Expression), check your own assumptions with assert, and try ideas in seconds with jshell. The project is a broken program with five planted bugs to find and fix."
+next:
+  href: lessons/classes-and-objects/
+  label: "Next: Classes and objects"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Reading the evidence
+
+<Fig name="f10-stacktrace" wide caption="A <b>stack trace</b> prints the call stack at the moment the exception was thrown, newest call first. Read the message, skip the JDK's own frames, and start at the <b>first line in your code</b>. The lines under it show who called that method, and from which line." />
+
+Three ideas carry this lesson:
+
+1. **There are three kinds of bug, and each gives different evidence.** A compile error stops javac and names a line. A runtime exception stops the program and prints a stack trace. A logic bug gives no message at all, only a wrong answer, so you have to notice it yourself.
+2. **Error messages are precise. Read them slowly.** `Index 8 out of bounds for length 8` tells you the loop went one step too far. `because the return value of "Main.bestCustomer(int[])" is null` tells you which method let you down. Most bugs are found by reading the message properly, not by staring at the code.
+3. **Debugging is an experiment.** Guess what's wrong, then check the guess: pause the program in a debugger and look at the variables, add a print, state an assumption with `assert`, or try one line in jshell. Change one thing at a time and run again.
+
+## <span class="sec-tag">The theory</span>Errors, traces and tools
+
+### Three kinds of bug
+
+| Kind | Found by | What you see | Example |
+|---|---|---|---|
+| Compile error | javac, before anything runs | `Main.java:6: error: cannot find symbol` | a typo in a name, a missing `;`, wrong types |
+| Runtime exception | the JVM, while running | `Exception in thread "main"` and a stack trace | dividing by zero, a bad index, calling a method on `null` |
+| Logic bug | you, or a test | nothing: the program finishes with a wrong result | `7 / 2` giving 3, `<=` where you meant `<` |
+
+The earlier a bug is caught, the cheaper it is. That's the point of Java's strict compiler: every compile error is a runtime exception or a logic bug you'll never have to hunt for. It's also why the rest of this course keeps adding ways to move mistakes earlier, from `final` to records to tests.
+
+### Reading compile errors
+
+javac reports each problem as `file:line: error: message`, then the line itself with a `^` under the exact spot:
+
+```text
+Main.java:6: error: cannot find symbol
+            totl += i;
+            ^
+  symbol:   variable totl
+  location: class Main
+```
+
+Three habits make compile errors easy:
+
+- **Fix the first error first, then compile again.** One mistake can confuse javac about the lines after it, especially a missing brace or semicolon, so later errors may be echoes of the first.
+- **Expect new errors after a fix.** javac works in stages. It checks names and types first and only then checks things like "is every path returning a value?". Fixing a type error can uncover errors from the next stage, as program 2 below shows. That's progress, not bad luck.
+- **Learn the common messages.** They come up again and again:
+
+| Message | Usually means |
+|---|---|
+| `cannot find symbol` | a misspelled name, a missing import, or a variable used outside its scope |
+| `incompatible types: X cannot be converted to Y` | you're putting the wrong type of value somewhere |
+| `possible lossy conversion from double to int` | a narrowing assignment that needs a cast (lesson 2) |
+| `';' expected`, `class, interface, enum, or record expected` | punctuation or brace problems near (often just above) that line |
+| `missing return statement` | some path through a non-`void` method doesn't return |
+| `variable x might not have been initialized` | a local variable is read before every path has given it a value |
+| `unreachable statement` | code after a `return`, `break` or endless loop |
+
+### Reading a stack trace
+
+When an exception isn't caught, the JVM prints it and stops the program with exit code 1. Here's the trace from the figure:
+
+```text
+Exception in thread "main" java.lang.NumberFormatException: For input string: "3.60"
+	at java.base/java.lang.NumberFormatException.forInputString(NumberFormatException.java:67)
+	at java.base/java.lang.Integer.parseInt(Integer.java:565)
+	at java.base/java.lang.Integer.parseInt(Integer.java:662)
+	at Main.priceOf(Main.java:19)
+	at Main.takeOrder(Main.java:12)
+	at Main.main(Main.java:6)
+```
+
+Read it in this order:
+
+1. **The first line:** the thread, the exception's class and its message. `NumberFormatException: For input string: "3.60"` already tells you the story: something tried to read `"3.60"` as a whole number.
+2. **The `at` lines** are the call stack, **newest call first**. Each shows `package.Class.method(File.java:line)`. Frames starting `java.base/` are inside the JDK. Don't suspect them: the JDK is very well tested, and those frames only show how it got from your call to the `throw`.
+3. **The first frame in your own code**, `Main.priceOf(Main.java:19)`, is where to start looking. Line 19 called `parseInt` with bad text.
+4. **The frames below it** show who called that: `takeOrder` at line 12, called by `main` at line 6. If line 19 is fine and the bad value came from outside, follow the chain down to find where it was made.
+
+Some traces have a second part starting `Caused by:`. That happens when code catches one exception and throws another, passing the first along as the *cause*. The most useful information is usually in the **last** `Caused by:`, the original problem. A line like `... 1 more` means "the remaining frames are the same as in the trace above", printed once to save space.
+
+Since Java 14, `NullPointerException` messages say exactly what was `null`: `Cannot invoke "String.length()" because "Main.names[i]" is null`. Local variable names appear only when the class was compiled with debug information (`javac -g`, which IDEs always use); without it you see placeholders like `<local2>`.
+
+| Exception | Usual cause |
+|---|---|
+| `NullPointerException` | calling a method or reading a field through a reference that is `null` |
+| `ArrayIndexOutOfBoundsException`, `StringIndexOutOfBoundsException` | an index below 0 or not less than the length |
+| `ArithmeticException: / by zero` | whole-number division or `%` by zero (with `double` you get `Infinity` or `NaN` instead) |
+| `NumberFormatException` | `parseInt` and friends given text that isn't a number |
+| `InputMismatchException`, `NoSuchElementException` | Scanner got the wrong kind of token, or ran out of input (lesson 8) |
+| `StackOverflowError` | a recursive method that never reaches its base case (lesson 5); the trace repeats the same frame hundreds of times |
+
+### Print debugging
+
+The oldest technique still works: print the values you're unsure about. Add a line inside the loop that prints the loop variable and the running totals, run, and compare each line with what you expected. The first line that surprises you is where the bug lives. Print to `System.err` if you want the debugging lines to stay out of the program's real output, and take them out (or put them behind a `debug` flag) once the bug is fixed.
+
+Prints are quick, work everywhere and leave a record you can scroll through. Their weakness is that you have to decide in advance what to print, and every new question means editing and running again. That's where a debugger wins.
+
+### The IntelliJ debugger
+
+A debugger runs your program under control: it can pause at a line, show every variable, and move forward one step at a time. IntelliJ IDEA's is excellent and the same ideas apply in VS Code and Eclipse. Shortcuts below are for Windows and Linux; macOS differences are in brackets.
+
+**Breakpoints.** Click in the gutter, the strip left of the code beside the line numbers, and a red dot appears: a breakpoint on that line (`Ctrl+F8` toggles one, `Cmd+F8` on macOS). Now start the program with **Debug** (the bug icon next to Run, or `Shift+F9`, `Ctrl+D` on macOS) instead of Run. When execution reaches the line it pauses *before* running it, the line turns blue, and the **Debug** window opens.
+
+**Looking around.** The **Frames** list is the call stack, exactly like a stack trace but live: click a lower frame to see the caller's variables. The **Variables** pane shows every local variable, `args`, and the fields of each object; expand arrays and objects to look inside. IntelliJ also writes current values in grey at the end of each line in the editor.
+
+**Stepping.** While paused:
+
+| Action | Key | What happens |
+|---|---|---|
+| Step Over | `F8` | run this line, including any methods it calls, and pause on the next line |
+| Step Into | `F7` | if this line calls one of your methods, go into it and pause on its first line |
+| Step Out | `Shift+F8` | finish the current method and pause back in the caller |
+| Run to Cursor | `Alt+F9` (`Option+F9`) | keep running until the line the cursor is on |
+| Resume | `F9` (`Cmd+Option+R`) | run until the next breakpoint, or the end |
+
+Step Over is the one you'll press most. Use Step Into when you suspect the method being called, and Step Out when you've seen enough of it.
+
+**Watches.** In the Variables pane you can add a **watch**: any expression, such as `total / count` or `names[i].length()`, which IntelliJ re-evaluates every time the program pauses. Watches answer "what would this be right now?" without editing the code.
+
+**Conditional breakpoints.** A breakpoint inside a loop that runs 1,000 times is useless if the bug happens on pass 937. Right-click the red dot and type a **Condition**, a boolean expression such as `i == 937` or `name.equals("Tom")`. The program pauses only when it's true. In the same box you can untick **Suspend** and turn on logging, which makes a breakpoint that prints a message without stopping: print debugging without editing the code.
+
+**Evaluate Expression** (`Alt+F8`, `Option+F8` on macOS) opens a box where you can run any Java expression in the paused program's context: call a method, compare two strings with `==` and with `equals`, or try the fix you have in mind before you type it into the code. You can also change a variable's value from the Variables pane and carry on, to test "what if this were 0?".
+
+**Exception breakpoints.** From **Run | View Breakpoints** (`Ctrl+Shift+F8`), the **+** button adds a *Java Exception Breakpoint* for, say, `NullPointerException`. The program then pauses at the very moment the exception is thrown, with all the variables still there to look at, instead of only printing a trace afterwards.
+
+VS Code with the Java extensions has the same tools under different keys: `F9` toggles a breakpoint, `F5` starts debugging, `F10` steps over, `F11` steps into and `Shift+F11` steps out. The JDK also includes a command-line debugger, `jdb`, though few people use it day to day.
+
+### assert: checking your own assumptions
+
+```java
+assert count > 0;                                  // fails with a bare AssertionError
+assert p >= 0 && p <= 100 : "percent out of range: " + p;   // with a message
+```
+
+An `assert` statement says "this must be true here; if it isn't, my code has a bug". When it's false, the JVM throws `AssertionError` with your message and a stack trace pointing at the line, so a logic bug becomes a loud failure close to its cause instead of a wrong number much later.
+
+The catch: **assertions are switched off unless you ask for them**, and a disabled `assert` isn't even evaluated. You turn them on with `java -ea` (short for `-enableassertions`) when you run the program; `-ea:com.beanbar...` enables them for one package and its sub-packages only. The **Run** button on this site doesn't pass `-ea`, so asserts in Run programs never fire. In IntelliJ, add `-ea` under **Run | Edit Configurations**, then **Modify options**, **Add VM options**; IntelliJ adds it for you when running tests.
+
+Because they can be off, follow two rules. Use `assert` for things that can only fail if *your* code is wrong (internal assumptions), never for checking user input or arguments from other code, which must be checked with an `if` every time. And never put work that must happen inside an `assert`, such as `assert list.remove(x);`: with assertions off, the removal silently never happens.
+
+<Callout kind="warn">
+An <code>assert</code> that "passes" in the Run button or in a plain <code>java Main</code> has not been checked at all. If you rely on asserts while developing, add <code>-ea</code> to your run configuration once, and you'll never wonder whether they are on.
+</Callout>
+
+### jshell for quick experiments
+
+Lesson 1 met `jshell`. While debugging it's the fastest way to answer "what does this line really do?" without writing a class or rebuilding a program. A real session from this lesson:
+
+```shell
+$ jshell
+|  Welcome to JShell -- Version 25.0.5.1
+|  For an introduction type: /help intro
+
+jshell> 7 / 2
+$1 ==> 3
+
+jshell> 7 / 2.0
+$2 ==> 3.5
+
+jshell> String name = "Ana,3".split(",")[0]
+name ==> "Ana"
+
+jshell> name == "Ana"
+$4 ==> false
+
+jshell> name.equals("Ana")
+$5 ==> true
+
+jshell> "espresso".substring(2, 10)
+|  Exception java.lang.StringIndexOutOfBoundsException: Range [2, 10) out of bounds for length 8
+|        at Preconditions$1.apply (Preconditions.java:55)
+|        at Preconditions$1.apply (Preconditions.java:52)
+|        at Preconditions$4.apply (Preconditions.java:213)
+|        at Preconditions$4.apply (Preconditions.java:210)
+|        at Preconditions.outOfBounds (Preconditions.java:98)
+|        at Preconditions.outOfBoundsCheckFromToIndex (Preconditions.java:112)
+|        at Preconditions.checkFromToIndex (Preconditions.java:349)
+|        at String.checkBoundsBeginEnd (String.java:4937)
+|        at String.substring (String.java:2899)
+|        at (#6:1)
+
+jshell> Integer.parseInt(" 4")
+|  Exception java.lang.NumberFormatException: For input string: " 4"
+|        at NumberFormatException.forInputString (NumberFormatException.java:67)
+|        at Integer.parseInt (Integer.java:565)
+|        at Integer.parseInt (Integer.java:662)
+|        at (#7:1)
+
+jshell> double avg(int[] xs) { int t = 0; for (int x : xs) t += x; return t / xs.length; }
+|  created method avg(int[])
+
+jshell> avg(new int[] {3, 4})
+$9 ==> 3.0
+
+jshell> double avg(int[] xs) { int t = 0; for (int x : xs) t += x; return (double) t / xs.length; }
+|  modified method avg(int[])
+
+jshell> avg(new int[] {3, 4})
+$11 ==> 3.5
+
+jshell> /vars
+|    int $1 = 3
+|    double $2 = 3.5
+|    String name = "Ana"
+|    boolean $4 = false
+|    boolean $5 = true
+|    String $6 = null
+|    int $7 = 0
+|    double $9 = 3.0
+|    double $11 = 3.5
+
+jshell> /exit
+|  Goodbye
+```
+
+In under a minute that session confirmed integer division, showed that `==` on a string built at run time is `false` even when the text matches, gave the exact exception for a bad `substring`, and tried a method, found its bug and fixed it. Notice that redefining `avg` replaced the old one: jshell is made for trying again. Useful commands: `/vars` and `/methods` list what you've defined, `/list` shows what you typed, `/reset` starts afresh, `/open File.java` loads a file, and Tab completes names.
+
+<Callout kind="core">
+A debugger can show local variable names and line numbers because <code>javac</code> writes them into the class file: line numbers always, and names when you compile with <code>-g</code>. The IDE always passes <code>-g</code>. The JVM's debugging interface (JDWP) lets IntelliJ set breakpoints, pause threads and read their frames over a socket, which is also how you can attach a debugger to a program already running on another machine.
+</Callout>
+
+## <span class="sec-tag">The code</span>Reading the evidence
+
+A program with two compile errors. Notice that javac reports both, each with its line, a caret and, for `cannot find symbol`, exactly which symbol it couldn't find.
+
+<Run title="1. Compile errors" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int cups = "3";
+        int total;
+        for (int i = 0; i < cups; i++) {
+            totl += i;
+        }
+        System.out.println("Total: " + total);
+    }
+
+    static String brew(int shots) {
+        if (shots > 0) {
+            return "espresso x" + shots;
+        }
+    }
+}
+```
+
+```text
+Main.java:3: error: incompatible types: String cannot be converted to int
+        int cups = "3";
+                   ^
+Main.java:6: error: cannot find symbol
+            totl += i;
+            ^
+  symbol:   variable totl
+  location: class Main
+2 errors
+```
+
+</Run>
+
+Fix only those two (`3` without quotes, `total` spelled right) and compile again. Three *new* errors appear, from javac's later stage that checks every path through each method.
+
+<Run title="2. The next stage of errors" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int cups = 3;
+        int total;
+        for (int i = 0; i < cups; i++) {
+            total += i;
+        }
+        System.out.println("Total: " + total);
+    }
+
+    static String brew(int shots) {
+        if (shots > 0) {
+            return "espresso x" + shots;
+        }
+    }
+}
+```
+
+```text
+Main.java:15: error: missing return statement
+    }
+    ^
+Main.java:6: error: variable total might not have been initialized
+            total += i;
+            ^
+Main.java:8: error: variable total might not have been initialized
+        System.out.println("Total: " + total);
+                                       ^
+3 errors
+```
+
+</Run>
+
+The fixes: `int total = 0;`, and a `return` for the case `shots <= 0` (for example `return "no coffee";`). Don't be thrown by the order: javac reports problems in the order its checks find them, not sorted by line number.
+
+Now the program from the figure. It prints two lines of progress, then fails deep inside `Integer.parseInt`.
+
+<Run title="3. Reading a stack trace">
+
+```java
+public class Main {
+    static final String[] MENU = {"espresso=250", "latte=320", "mocha=3.60"};
+
+    public static void main(String[] args) {
+        System.out.println("Taking orders...");
+        int bill = takeOrder("latte") + takeOrder("mocha");
+        System.out.println("Bill: " + bill);
+    }
+
+    static int takeOrder(String drink) {
+        System.out.println("  pricing " + drink);
+        return priceOf(drink);
+    }
+
+    static int priceOf(String drink) {
+        for (String line : MENU) {
+            String[] parts = line.split("=");
+            if (parts[0].equals(drink)) {
+                return Integer.parseInt(parts[1]);
+            }
+        }
+        return 0;
+    }
+}
+```
+
+```text
+Taking orders...
+  pricing latte
+  pricing mocha
+Exception in thread "main" java.lang.NumberFormatException: For input string: "3.60"
+	at java.base/java.lang.NumberFormatException.forInputString(NumberFormatException.java:67)
+	at java.base/java.lang.Integer.parseInt(Integer.java:565)
+	at java.base/java.lang.Integer.parseInt(Integer.java:662)
+	at Main.priceOf(Main.java:19)
+	at Main.takeOrder(Main.java:12)
+	at Main.main(Main.java:6)
+```
+
+</Run>
+
+The latte priced fine; the mocha didn't. Line 19 is innocent: it does the right thing with the text it gets. The real bug is the data, `"mocha=3.60"`, written in a different format from the others. A stack trace tells you where the program noticed the problem, which isn't always where the problem was made.
+
+A helpful `NullPointerException`. The message names the method call that failed and the expression that was `null`.
+
+<Run title="4. What exactly was null?">
+
+```java
+public class Main {
+    static String[] names = new String[3];
+
+    public static void main(String[] args) {
+        names[0] = "Ana";
+        names[2] = "Tom";                        // names[1] is still null
+        for (int i = 0; i < names.length; i++) {
+            System.out.println(names[i] + " has " + names[i].length() + " letters");
+        }
+    }
+}
+```
+
+```text
+Ana has 3 letters
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "String.length()" because "Main.names[<local1>]" is null
+	at Main.main(Main.java:8)
+```
+
+</Run>
+
+Here `<local1>` stands for the loop variable `i`, because this program was compiled without debug information. Compiled with `javac -g`, as IDEs do, the same run says `because "Main.names[i]" is null`. Only Ana's line appears: for `names[1]` the exception is thrown while the line is still being built, so nothing is printed for it.
+
+When code catches an exception and throws a more meaningful one, the trace gains a `Caused by:` section. Read the top for the summary and the last `Caused by:` for the original failure.
+
+<Run title="5. Caused by">
+
+```java
+public class Main {
+    static final String[] LINES = {"latte=320", "mocha=360", "tea=one eighty"};
+
+    public static void main(String[] args) {
+        int total = 0;
+        for (int i = 0; i < LINES.length; i++) {
+            total += readPrice(LINES[i], i + 1);
+        }
+        System.out.println("Menu total: " + total);
+    }
+
+    static int readPrice(String line, int lineNo) {
+        String[] parts = line.split("=");
+        try {
+            return Integer.parseInt(parts[1]);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("menu line " + lineNo + " has a bad price: " + line, e);
+        }
+    }
+}
+```
+
+```text
+Exception in thread "main" java.lang.IllegalArgumentException: menu line 3 has a bad price: tea=one eighty
+	at Main.readPrice(Main.java:17)
+	at Main.main(Main.java:7)
+Caused by: java.lang.NumberFormatException: For input string: "one eighty"
+	at java.base/java.lang.NumberFormatException.forInputString(NumberFormatException.java:67)
+	at java.base/java.lang.Integer.parseInt(Integer.java:565)
+	at java.base/java.lang.Integer.parseInt(Integer.java:662)
+	at Main.readPrice(Main.java:15)
+	... 1 more
+```
+
+</Run>
+
+The top line says which menu line is broken, something `parseInt` couldn't know. The `Caused by:` part keeps the original exception and its frames, and `... 1 more` stands for the `Main.main` frame already shown above. Throwing exceptions with causes is covered fully in the Objects section; for now, recognise the shape when you see it.
+
+A logic bug, found with prints. The average of the ratings, ignoring zeros (no rating given), should be `(5 + 4 + 3) / 3 = 4.0`. The program says 2.4. One debug line per pass shows where the arithmetic goes wrong.
+
+<Run title="6. Print debugging">
+
+```java
+public class Main {
+    static final boolean DEBUG = true;
+
+    public static void main(String[] args) {
+        int[] ratings = {5, 0, 4, 0, 3};          // 0 means no rating was given
+        System.out.println("Average rating: " + averageRated(ratings));
+    }
+
+    static double averageRated(int[] r) {
+        int sum = 0, count = 0;
+        for (int i = 0; i < r.length; i++) {
+            if (r[i] > 0)
+                sum += r[i];
+                count++;                          // looks inside the if, but isn't
+            if (DEBUG) {
+                System.out.println("  i=" + i + " r=" + r[i] + " sum=" + sum + " count=" + count);
+            }
+        }
+        return (double) sum / count;
+    }
+}
+```
+
+```text
+  i=0 r=5 sum=5 count=1
+  i=1 r=0 sum=5 count=2
+  i=2 r=4 sum=9 count=3
+  i=3 r=0 sum=9 count=4
+  i=4 r=3 sum=12 count=5
+Average rating: 2.4
+```
+
+</Run>
+
+At `i=1` the rating is 0 and `sum` stays 5, as it should, but `count` still goes up. The indentation lies: without braces, only `sum += r[i];` belongs to the `if`. Putting braces round both lines fixes it. This is why most style guides ask for braces on every `if`, even one-line ones.
+
+Finally, `assert`. This program has a bug that an assert would catch, but on the Run button assertions are off, so the impossible 125% goes straight through.
+
+<Run title="7. An assert that never runs">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("3 of 4 cups sold: " + percent(3, 4) + "%");
+        System.out.println("5 of 4 cups sold: " + percent(5, 4) + "%");
+    }
+
+    static int percent(int part, int whole) {
+        assert whole > 0 : "whole must be positive, was " + whole;
+        int p = part * 100 / whole;
+        assert p >= 0 && p <= 100 : "percent out of range: " + p;
+        return p;
+    }
+}
+```
+
+```text
+3 of 4 cups sold: 75%
+5 of 4 cups sold: 125%
+```
+
+</Run>
+
+The same program in a terminal, first as the Run button runs it, then with assertions enabled, then enabled everywhere except in the class `Main`:
+
+```shell
+$ javac Main.java
+$ java Main
+3 of 4 cups sold: 75%
+5 of 4 cups sold: 125%
+$ java -ea Main
+3 of 4 cups sold: 75%
+Exception in thread "main" java.lang.AssertionError: percent out of range: 125
+	at Main.percent(Main.java:10)
+	at Main.main(Main.java:4)
+$ java -ea -da:Main Main | tail -1
+5 of 4 cups sold: 125%
+```
+
+With `-ea` the bad value stops the program at line 10, inside `percent`, the moment it is computed, with a message that says what was wrong. Whether 5 of 4 is a bug in `percent` or in its caller is for you to decide; the assert's job was to make sure you found out.
+
+## <span class="sec-tag">The project</span>Five planted bugs
+
+This program reads a day's sales at a café, adds up each customer's cups, works out free cups on their loyalty card (every fifth cup is free), marks who is above average, and names the best customer. It contains five planted bugs: one compile error, three that crash, and one that quietly gives a wrong answer. Try to find them yourself before reading on; each step below shows the evidence we really got and how to follow it.
+
+<Run title="8. The broken program" check="error">
+
+```java
+public class Main {
+    // each sale is "customer,cups"
+    static final String[] SALES = {
+        "Ana,3", "Rafi,1", "Ana,2", "Tom,4", "Nadia,2", "Rafi,5", "Ana,1", "Tom,3"
+    };
+    static final String[] CUSTOMERS = {"Ana", "Rafi", "Tom", "Nadia", "Mahin"};
+
+    public static void main(String[] args) {
+        int[] cups = new int[CUSTOMERS.length];
+        for (int i = 0; i <= SALES.length; i++) {
+            String[] parts = SALES[i].split(",");
+            int who = indexOf(parts[0]);
+            assert who >= 0 : "unknown customer " + parts[0];
+            cups[who] += Integer.parseInt(parts[1]);
+        }
+
+        int total = 0;
+        for (int c : cups) total += c;
+        double average = total / CUSTOMERS.length;
+        System.out.printf("Total cups: %d, average per customer: %.2f%n", total, average);
+
+        for (int i = 0; i < CUSTOMERS.length; i++) {
+            int free = cups[i] / 5;                        // every 5th cup is free
+            String note = cups[i] > average ? "  above average" : "";
+            System.out.printf("%-6s %2d cups  %d free%s%n", CUSTOMERS[i], cups[i], free, note);
+        }
+        System.out.println("Best customer: " + bestCustomer(cups).toUpperCase());
+    }
+
+    static int indexOf(String name) {
+        for (int i = 0; i < CUSTOMERS.length; i++) {
+            if (CUSTOMERS[i] == name) return i;
+        }
+    }
+
+    static String bestCustomer(int[] cups) {
+        String best = null;
+        int most = -1;
+        for (int i = 0; i < cups.length; i++) {
+            if (cups[i] < most) {
+                most = cups[i];
+                best = CUSTOMERS[i];
+            }
+        }
+        return best;
+    }
+}
+```
+
+```text
+Main.java:34: error: missing return statement
+    }
+    ^
+1 error
+```
+
+</Run>
+
+**Bug 1: missing return.** The caret points at the closing brace of `indexOf`. If the loop finishes without finding the name, the method falls off the end without returning anything, and javac refuses. The method needs an answer for "not found", and the usual one for an index is `-1`:
+
+```java
+            if (CUSTOMERS[i] == name) return i;
+        }
+        return -1;          // not found
+    }
+```
+
+**Bug 2: comparing strings with `==`.** Now it compiles, and crashes at once:
+
+```text
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index -1 out of bounds for length 5
+	at Main.main(Main.java:14)
+```
+
+Line 14 is `cups[who] += ...`, and the index is `-1`, so `indexOf` said "not found". But the very first sale is `"Ana,3"` and Ana is in the list. Put a breakpoint on line 12, Debug, and Step Into `indexOf`: on the first pass `CUSTOMERS[i]` and `name` both show `"Ana"`, yet the `if` is skipped. Evaluate Expression gives `CUSTOMERS[i] == name` as `false` and `CUSTOMERS[i].equals(name)` as `true`, exactly like the jshell session. The name came from `split`, so it's a new `String` object with the same letters, and `==` compares objects, not text (lesson 6). The planted `assert` would have said this more clearly: run with `-ea` and the failure moves to the real cause:
+
+```shell
+$ java -ea Main
+Exception in thread "main" java.lang.AssertionError: unknown customer Ana
+	at Main.main(Main.java:13)
+```
+
+The fix is `CUSTOMERS[i].equals(name)`.
+
+**Bug 3: one step too far.**
+
+```text
+Exception in thread "main" java.lang.ArrayIndexOutOfBoundsException: Index 8 out of bounds for length 8
+	at Main.main(Main.java:11)
+```
+
+Index equals length: the classic off-by-one from lesson 7. Line 11 reads `SALES[i]` and the loop runs while `i <= SALES.length`. It should be `i < SALES.length`.
+
+**Bug 4: a method that returns null.** The program now gets much further, prints its report, and stops at the last line:
+
+```text
+Total cups: 21, average per customer: 4.00
+Ana     6 cups  1 free  above average
+Rafi    6 cups  1 free  above average
+Tom     7 cups  1 free  above average
+Nadia   2 cups  0 free
+Mahin   0 cups  0 free
+Exception in thread "main" java.lang.NullPointerException: Cannot invoke "String.toUpperCase()" because the return value of "Main.bestCustomer(int[])" is null
+	at Main.main(Main.java:27)
+```
+
+The helpful message points straight at `bestCustomer`. In the debugger, a breakpoint inside its `if` never pauses, and a watch on `cups[i] < most` shows `false` on every pass: nothing is less than `-1`. The comparison is backwards. It should be `cups[i] > most`.
+
+**Bug 5: integer division.** Now the program runs to the end with exit code 0, and this is the dangerous moment, because there's no message left to read. Check the numbers by hand: 21 cups over 5 customers is 4.2, but the report says `4.00`. In `total / CUSTOMERS.length` both sides are `int`, so Java divides whole numbers, gets 4, and only then widens 4 to `4.0` to store it in the `double`. A watch on `total / CUSTOMERS.length` shows `4`; on `(double) total / CUSTOMERS.length` it shows `4.2`. Cast one side before dividing.
+
+Here is the program with all five fixes, marked with comments:
+
+<Run title="9. Fixed">
+
+```java
+public class Main {
+    // each sale is "customer,cups"
+    static final String[] SALES = {
+        "Ana,3", "Rafi,1", "Ana,2", "Tom,4", "Nadia,2", "Rafi,5", "Ana,1", "Tom,3"
+    };
+    static final String[] CUSTOMERS = {"Ana", "Rafi", "Tom", "Nadia", "Mahin"};
+
+    public static void main(String[] args) {
+        int[] cups = new int[CUSTOMERS.length];
+        for (int i = 0; i < SALES.length; i++) {                // fix 3: < not <=
+            String[] parts = SALES[i].split(",");
+            int who = indexOf(parts[0]);
+            assert who >= 0 : "unknown customer " + parts[0];
+            cups[who] += Integer.parseInt(parts[1]);
+        }
+
+        int total = 0;
+        for (int c : cups) total += c;
+        double average = (double) total / CUSTOMERS.length;    // fix 5: divide as double
+        System.out.printf("Total cups: %d, average per customer: %.2f%n", total, average);
+
+        for (int i = 0; i < CUSTOMERS.length; i++) {
+            int free = cups[i] / 5;                        // every 5th cup is free
+            String note = cups[i] > average ? "  above average" : "";
+            System.out.printf("%-6s %2d cups  %d free%s%n", CUSTOMERS[i], cups[i], free, note);
+        }
+        System.out.println("Best customer: " + bestCustomer(cups).toUpperCase());
+    }
+
+    static int indexOf(String name) {
+        for (int i = 0; i < CUSTOMERS.length; i++) {
+            if (CUSTOMERS[i].equals(name)) return i;           // fix 2: equals, not ==
+        }
+        return -1;                                             // fix 1: not found
+    }
+
+    static String bestCustomer(int[] cups) {
+        String best = null;
+        int most = -1;
+        for (int i = 0; i < cups.length; i++) {
+            if (cups[i] > most) {                              // fix 4: > not <
+                most = cups[i];
+                best = CUSTOMERS[i];
+            }
+        }
+        return best;
+    }
+}
+```
+
+```text
+Total cups: 21, average per customer: 4.20
+Ana     6 cups  1 free  above average
+Rafi    6 cups  1 free  above average
+Tom     7 cups  1 free  above average
+Nadia   2 cups  0 free
+Mahin   0 cups  0 free
+Best customer: TOM
+```
+
+</Run>
+
+Look back at how each bug was found. The compile error and the three crashes each came with a message that named a line, and the work was reading that message carefully and asking "why is this value what it is?". Two of the three crashes were symptoms far from their cause: the `-1` index was really a string comparison bug, and the `null` was really a backwards `<`. The debugger, a watch, an assert or one line in jshell is how you get from the symptom back to the cause. The last bug gave no message at all and was caught only by checking an answer by hand, which is why the Tools section ends with writing tests that check answers for you.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A stack trace has these at lines, top to bottom: Integer.parseInt, Main.load(Main.java:30), Main.main(Main.java:8). Where should you start looking?", o:["Integer.parseInt, because it is at the top","Main.java line 30, the first frame in your own code","Main.java line 8, because main runs first","The last line of the file"], a:1, w:"Frames are listed newest first. JDK frames show how it got to the throw; the first frame in your code, line 30 of load, is where your code made the call that failed."},
+{q:"You fix a type error and recompile. javac now reports missing return statement, which it didn't mention before. Why?", o:["You introduced a new bug","javac checks types first and only then checks paths through methods, so later-stage errors appear once earlier ones are fixed","javac is random","Missing return is a warning, not an error"], a:1, w:"javac works in stages. Errors such as missing return and might not have been initialized come from flow analysis, which runs only after names and types check out."},
+{q:"A program contains assert total >= 0 : \"negative\"; and total is -5. You run java Main. What happens?", o:["AssertionError: negative","A compile error","Nothing: assertions are off unless you run with -ea","The program prints negative and carries on"], a:2, w:"Assertions are disabled by default and a disabled assert isn't even evaluated. Run java -ea Main to enable them."},
+{q:"Your loop runs 500 times and goes wrong only when name is \"Tom\". What's the quickest debugger tool?", o:["Step Over 500 times","A conditional breakpoint with the condition name.equals(\"Tom\")","Step Out","Delete the loop"], a:1, w:"A conditional breakpoint pauses only when its condition is true, so the program runs at full speed until the interesting pass."},
+{q:"What does Step Into (F7) do when the current line calls one of your methods?", o:["Runs the whole line and stops on the next one","Finishes the current method","Goes into the called method and pauses on its first line","Resumes until the next breakpoint"], a:2, w:"Step Into enters the method being called. Step Over runs the call without stopping inside it, Step Out finishes the current method, and Resume runs to the next breakpoint."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Read the trace
+
+This program prints a report of the average bill per table, then crashes. Using only the trace, say which line threw, which call led there, and what the data must have looked like. Then fix the program so that an empty table prints `no guests` instead.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int[][] tables = { {12, 8, 15}, {}, {20, 5} };   // bill per guest, per table
+        for (int t = 0; t < tables.length; t++) {
+            report(t + 1, tables[t]);
+        }
+    }
+
+    static void report(int number, int[] bills) {
+        System.out.println("Table " + number + ": average bill " + average(bills));
+    }
+
+    static int average(int[] values) {
+        int sum = 0;
+        for (int v : values) sum += v;
+        return sum / values.length;
+    }
+}
+```
+
+```text
+Table 1: average bill 11
+Exception in thread "main" java.lang.ArithmeticException: / by zero
+	at Main.average(Main.java:16)
+	at Main.report(Main.java:10)
+	at Main.main(Main.java:5)
+```
+
+<details>
+<summary>Show a solution</summary>
+
+Line 16, `sum / values.length`, divided by zero, so `values.length` was 0: an empty array. It was called from `report` (line 10), called from `main` (line 5) on the second pass, since table 1 printed fine: table 2 is `{}`. `average` can't give a sensible answer for no guests, so the caller should check first.
+
+<Run title="Fixed report">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int[][] tables = { {12, 8, 15}, {}, {20, 5} };   // bill per guest, per table
+        for (int t = 0; t < tables.length; t++) {
+            report(t + 1, tables[t]);
+        }
+    }
+
+    static void report(int number, int[] bills) {
+        if (bills.length == 0) {
+            System.out.println("Table " + number + ": no guests");
+            return;
+        }
+        System.out.printf("Table %d: average bill %.2f%n", number, average(bills));
+    }
+
+    static double average(int[] values) {
+        int sum = 0;
+        for (int v : values) sum += v;
+        return (double) sum / values.length;
+    }
+}
+```
+
+```text
+Table 1: average bill 11.67
+Table 2: no guests
+Table 3: average bill 12.50
+```
+
+</Run>
+
+While fixing the crash we also fixed a quieter bug: the original said 11 for table 1, but 35 / 3 is 11.67. Integer division strikes again.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Clear the compile errors
+
+This program has three compile errors. Fix them one at a time, recompiling after each, and write down each message you got. Then run it.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] drinks = {"latte", "mocha", "tea"};
+        int longest = 0
+        for (String d : drinks) {
+            if (d.length() > longest) longest = d.length;
+        }
+        String report = "Longest name: " + longest + " letters";
+        System.out.println(reprot);
+    }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+javac first reports only `';' expected` on line 4, because a missing semicolon stops it from understanding the rest. After adding it, two more appear: `cannot find symbol` for `length` on line 6 (a `String`'s length is a method, `length()`, unlike an array's `length` field) and `cannot find symbol` for `reprot` on line 9.
+
+<Run title="Compiles and runs">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] drinks = {"latte", "mocha", "tea"};
+        int longest = 0;
+        for (String d : drinks) {
+            if (d.length() > longest) longest = d.length();
+        }
+        String report = "Longest name: " + longest + " letters";
+        System.out.println(report);
+    }
+}
+```
+
+```text
+Longest name: 5 letters
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Hunt a logic bug with test prints
+
+This leap-year method compiles and never crashes, but it's wrong for some years. Write a small table of years whose answers you know (2024 and 2000 are leap years; 2023, 1900 and 2100 aren't), print each year with the expected answer, the method's answer and `ok` or `WRONG`, find the pattern in the failures, and fix the method.
+
+```java
+static boolean isLeap(int year) {
+    return year % 4 == 0 && year % 100 != 0;
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Leap-year checks">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int[] years =        {2024, 2023, 2000, 1900, 2100, 2400};
+        boolean[] expected = {true, false, true, false, false, true};
+        for (int i = 0; i < years.length; i++) {
+            boolean old = isLeapBuggy(years[i]);
+            boolean now = isLeap(years[i]);
+            System.out.printf("%d expected %-5b buggy %-5b %-5s fixed %-5b %s%n", years[i], expected[i],
+                    old, old == expected[i] ? "ok" : "WRONG", now, now == expected[i] ? "ok" : "WRONG");
+        }
+    }
+
+    static boolean isLeapBuggy(int year) {
+        return year % 4 == 0 && year % 100 != 0;
+    }
+
+    // Divisible by 4, except centuries, except centuries divisible by 400.
+    static boolean isLeap(int year) {
+        return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    }
+}
+```
+
+```text
+2024 expected true  buggy true  ok    fixed true  ok
+2023 expected false buggy false ok    fixed false ok
+2000 expected true  buggy false WRONG fixed true  ok
+1900 expected false buggy false ok    fixed false ok
+2100 expected false buggy false ok    fixed false ok
+2400 expected true  buggy false WRONG fixed true  ok
+```
+
+</Run>
+
+The buggy version fails only for 2000 and 2400: the centuries divisible by 400. A table of known answers made the pattern visible at a glance, which a single print would not. This is exactly what a unit test does, and the JUnit lesson automates it.
+
+</details>
+</div>

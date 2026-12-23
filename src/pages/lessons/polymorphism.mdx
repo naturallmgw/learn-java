@@ -1,0 +1,782 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Polymorphism"
+track: o
+module: o6
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Polymorphism means one call, many behaviours: the same line p.apply(hero) heals, shields or speeds up depending on which object p holds. You'll learn the difference between a variable's static type and an object's dynamic type, why overriding is decided at run time but overloading at compile time, how to cast safely with instanceof patterns, what the Liskov rule asks of every subclass, and when to reach for composition instead of inheritance. The project is a plug-in system for game power-ups that accepts new power-ups without changing the game."
+next:
+  href: lessons/object-methods/
+  label: "Next: equals, hashCode, toString and compareTo"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Two types for every call
+
+<Fig name="o6-dispatch" wide caption="The variable <code>p</code> has the <b>static type</b> <code>PowerUp</code>: javac uses it to decide which calls are allowed. The object it points to has the <b>dynamic type</b> <code>Shield</code>: the JVM uses it to decide which method body actually runs." />
+
+Three ideas carry this lesson:
+
+1. **A variable and its object can have different types.** In `PowerUp p = new Shield(3);` the variable's type is `PowerUp` and the object's class is `Shield`. The variable's type limits what you may *ask*; the object's class decides what *happens*.
+2. **Overriding is chosen late, overloading early.** When you call an overridden method, the JVM looks at the real object while the program runs. When you call an overloaded method, javac picks the version while compiling, from the declared types of the arguments. Mixing the two up causes some of Java's most confusing bugs.
+3. **A subclass must keep its parent's promises.** Anywhere a `PowerUp` is expected, any subclass must work without surprises. When a subclass can't honour that, it shouldn't be a subclass: give the class a field holding the other object instead (composition).
+
+## <span class="sec-tag">The theory</span>Types, dispatch, casts and good subclasses
+
+### Static type and dynamic type
+
+```java
+PowerUp p = new Shield(3);   // static type PowerUp, dynamic type Shield
+p.apply(hero);               // fine: PowerUp declares apply, Shield's version runs
+p.strength();                // compile error: PowerUp has no strength()
+```
+
+The **static type** is the type written in the declaration. javac knows it and checks every call against it. The **dynamic type** is the class of the object the variable refers to at that moment. It's only known while the program runs, and it can change: `p = new Heal(20);` gives the same variable a new dynamic type.
+
+The rule that makes this safe: the dynamic type is always the static type or one of its subtypes. A `PowerUp` variable can hold a `Shield` because a shield *is a* power-up. It can never hold a `String`.
+
+### Overriding vs overloading
+
+| | Overriding | Overloading |
+|---|---|---|
+| What it is | a subclass rewrites an inherited method with the same signature | several methods share a name but have different parameter lists |
+| Where | parent and child classes | usually one class |
+| Chosen by | the JVM, at run time | javac, at compile time |
+| Chosen from | the dynamic type of the object before the dot | the static types of the arguments |
+| Check with | `@Override` | nothing; javac picks the most specific match |
+
+Only instance methods take part in dynamic dispatch. Three things look as if they might but don't:
+
+- **Fields** are never overridden. A field with the same name in a subclass *hides* the parent's, and which one you read depends on the static type. Keep fields private and this never bites.
+- **Static methods** are hidden, not overridden. `Parent.make()` and `Child.make()` are two unrelated methods, chosen at compile time.
+- **Private methods** aren't inherited at all, so a same-named method in a subclass is a new method.
+
+Every other instance method in Java is **virtual**: callable through a parent type, and overridable unless marked `final`.
+
+### Upcasting and downcasting
+
+Going **up** the tree is always safe, so Java does it for you: `PowerUp p = shield;` needs no cast. Going **down** needs a cast, because javac can't be sure the object really is the subclass:
+
+```java
+PowerUp p = pickRandomPowerUp();
+Shield s = (Shield) p;         // "trust me, it's a Shield"
+```
+
+javac accepts the cast if it *could* succeed (a `PowerUp` might be a `Shield`). It refuses one that never can, like casting a `String` to `Integer`. At run time the JVM checks; if the object isn't a `Shield`, it throws a **`ClassCastException`**, which is a promise you made and broke.
+
+### instanceof with patterns
+
+Check before you cast. The old way says the type three times:
+
+```java
+if (p instanceof Shield) {
+    Shield s = (Shield) p;
+    s.reinforce();
+}
+```
+
+Since Java 16 a **type pattern** checks, casts and names the result in one go:
+
+```java
+if (p instanceof Shield s) {
+    s.reinforce();                         // s is a Shield here
+}
+if (p instanceof Shield s && s.strength() > 2) { ... }   // s usable after &&
+if (!(p instanceof Shield s)) return;      // early exit...
+s.reinforce();                             // ...and s is in scope from here on
+```
+
+The pattern variable exists only where the compiler can prove the test passed, which is why it works after `&&` but not after `||`. `instanceof` is `false` for `null`, so a pattern never gives you a null variable.
+
+A `switch` can test types too: `case Shield s -> ...`. With ordinary classes it needs a `default`, because javac can't know every subclass. Sealed types in lesson o10 remove that limit, and that's where switch patterns really shine.
+
+That said, a chain of `instanceof` checks is often a sign that a method is missing. If you test for `Shield`, then `Heal`, then `SpeedBoost` to decide what each does, give `PowerUp` an abstract method and let dispatch choose. Use `instanceof` for optional extras that only some types have, as the project does.
+
+### The Liskov rule
+
+Barbara Liskov's substitution principle (1987) says: **if code works with a `T`, it must still work when handed any subtype of `T`.** A subclass may do more, but it may not
+
+- demand more from callers (accept fewer arguments, add new preconditions),
+- promise less to callers (return values the parent ruled out, skip side effects the parent guaranteed),
+- throw exceptions callers of the parent never had to expect.
+
+The classic broken example is `Square extends Rectangle`. In maths a square is a rectangle, but a `Rectangle` object promises that `setWidth` leaves the height alone, and a `Square` can't keep that promise. Program 5 shows the result. javac can't check the Liskov rule for you; `@Override` checks only the signature. It's a design rule you keep by thinking about what callers rely on.
+
+### Composition over inheritance
+
+Inheritance says "is a" and couples you to every detail of the parent, including how its own methods call each other. **Composition** says "has a": the class holds another object in a field and passes calls on to it. You choose exactly which methods to expose, and the inner object can be swapped while the program runs.
+
+```java
+class Hero extends ShieldedSpeedyHealingHero { }   // one class per combination: explodes
+
+class Hero {                                       // composition: combine freely
+    private final List<Effect> effects = new ArrayList<>();
+}
+```
+
+Use inheritance when the subclass truly is a special kind of the parent, honours the Liskov rule, and the parent was designed to be extended (abstract classes usually are). Use composition the rest of the time, which is most of the time. Joshua Bloch's *Effective Java* puts it as "favour composition over inheritance", and program 6 reproduces his famous example of why.
+
+<Callout kind="cs">
+In C#, methods are non-virtual unless marked <code>virtual</code>, and a subclass must say <code>override</code>. Java is the other way round: every instance method that isn't <code>private</code>, <code>static</code> or <code>final</code> is virtual already, and <code>@Override</code> is an optional (but strongly recommended) check. To stop overriding in Java, mark the method <code>final</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Dispatch, casts and broken promises
+
+One loop, one call, three different bodies. The array's type is `PowerUp[]`, so every element has the static type `PowerUp`.
+
+<Run title="1. One call, many bodies">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Hero hero = new Hero();
+        PowerUp[] bag = { new Heal(20), new Shield(3), new SpeedBoost(), new PowerUp() };
+        for (PowerUp p : bag) {
+            p.apply(hero);
+            System.out.println(p.describe() + " -> " + hero);
+        }
+    }
+}
+
+class Hero {
+    int health = 50, shield = 0, speed = 1;
+    @Override public String toString() {
+        return "hp " + health + ", shield " + shield + ", speed " + speed;
+    }
+}
+
+class PowerUp {
+    void apply(Hero h) { }                               // a dud: does nothing
+    String describe() { return getClass().getSimpleName(); }
+}
+
+class Heal extends PowerUp {
+    private final int amount;
+    Heal(int amount) { this.amount = amount; }
+    @Override void apply(Hero h) { h.health += amount; }
+    @Override String describe() { return "Heal +" + amount; }
+}
+
+class Shield extends PowerUp {
+    private final int strength;
+    Shield(int strength) { this.strength = strength; }
+    @Override void apply(Hero h) { h.shield += strength; }
+    int strength() { return strength; }
+}
+
+class SpeedBoost extends PowerUp {
+    @Override void apply(Hero h) { h.speed *= 2; }
+}
+```
+
+```text
+Heal +20 -> hp 70, shield 0, speed 1
+Shield -> hp 70, shield 3, speed 1
+SpeedBoost -> hp 70, shield 3, speed 2
+PowerUp -> hp 70, shield 3, speed 2
+```
+
+</Run>
+
+`Shield` and `SpeedBoost` didn't override `describe`, so they use the inherited one, and `getClass()` still reports the real class. Even code written in the parent sees the dynamic type.
+
+Now the trap. `Announcer` has two overloads. The object is a `Shield` both times, but the variable's static type differs, and that's all javac looks at.
+
+<Run title="2. Overloading is decided early">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Shield shield = new Shield();
+        PowerUp sameObject = shield;
+        Announcer a = new Announcer();
+
+        a.announce(shield);            // static type Shield
+        a.announce(sameObject);        // static type PowerUp: the other overload
+        System.out.println(sameObject.sound());   // overriding still sees a Shield
+
+        System.out.println(shield.label + " / " + sameObject.label);   // fields don't dispatch
+    }
+}
+
+class PowerUp {
+    String label = "power-up field";
+    String sound() { return "ding"; }
+}
+
+class Shield extends PowerUp {
+    String label = "shield field";             // hides PowerUp.label: avoid this!
+    @Override String sound() { return "clang"; }
+}
+
+class Announcer {
+    void announce(PowerUp p) { System.out.println("Some power-up appeared"); }
+    void announce(Shield s)  { System.out.println("A shield appeared!"); }
+}
+```
+
+```text
+A shield appeared!
+Some power-up appeared
+clang
+shield field / power-up field
+```
+
+</Run>
+
+Same object, two answers from `announce`, but one answer from `sound()`. The last line shows fields: the variable's type picks which `label` you read. That's why fields should be private.
+
+A downcast is a promise. When it's false, the JVM throws a `ClassCastException` at the cast itself, and the message names both classes.
+
+<Run title="3. Casting down, and getting it wrong">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        PowerUp[] drops = { new Shield(4), new SpeedBoost() };
+
+        Shield first = (Shield) drops[0];          // true: fine
+        System.out.println("Shield strength " + first.strength());
+
+        Shield second = (Shield) drops[1];         // false: the JVM checks
+        System.out.println("never printed " + second.strength());
+    }
+}
+
+class PowerUp { }
+
+class Shield extends PowerUp {
+    private final int strength;
+    Shield(int strength) { this.strength = strength; }
+    int strength() { return strength; }
+}
+
+class SpeedBoost extends PowerUp { }
+```
+
+```text
+Shield strength 4
+Exception in thread "main" java.lang.ClassCastException: class SpeedBoost cannot be cast to class Shield (SpeedBoost and Shield are in unnamed module of loader 'app')
+	at Main.main(Main.java:8)
+```
+
+</Run>
+
+The same check with patterns never throws. Notice the early-exit form in `useShield`: after the negated test, `s` stays in scope for the rest of the method.
+
+<Run title="4. instanceof with patterns">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        PowerUp[] drops = { new Shield(4), new SpeedBoost(), new Shield(1), null };
+        for (PowerUp p : drops) {
+            if (p instanceof Shield s && s.strength() >= 3) {
+                System.out.println("Strong shield: " + s.strength());
+            } else if (p instanceof Shield s) {
+                System.out.println("Weak shield: " + s.strength());
+            } else {
+                System.out.println("Not a shield: " + p);
+            }
+        }
+        useShield(drops[0]);
+        useShield(drops[1]);
+
+        PowerUp p = drops[1];
+        String kind = switch (p) {
+            case Shield s -> "shield of " + s.strength();
+            case SpeedBoost b -> "speed boost";
+            default -> "something else";
+        };
+        System.out.println("Switch says: " + kind);
+    }
+
+    static void useShield(PowerUp p) {
+        if (!(p instanceof Shield s)) {
+            System.out.println("useShield: not a shield, skipping");
+            return;
+        }
+        System.out.println("useShield: blocking with " + s.strength());
+    }
+}
+
+class PowerUp { }
+
+class Shield extends PowerUp {
+    private final int strength;
+    Shield(int strength) { this.strength = strength; }
+    int strength() { return strength; }
+}
+
+class SpeedBoost extends PowerUp {
+    @Override public String toString() { return "SpeedBoost"; }
+}
+```
+
+```text
+Strong shield: 4
+Not a shield: SpeedBoost
+Weak shield: 1
+Not a shield: null
+useShield: blocking with 4
+useShield: not a shield, skipping
+Switch says: speed boost
+```
+
+</Run>
+
+`null instanceof Shield` is `false`, so the `null` in the array fell through to the last branch safely.
+
+Here is the Liskov rule being broken. `stretch` was written for rectangles and is correct for every rectangle. A square passes the type check and fails the promise.
+
+<Run title="5. A square that breaks Liskov">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        stretch(new Rectangle(2, 2));
+        stretch(new Square(2));
+    }
+
+    // Written for rectangles: set width 5 and height 4, expect area 20.
+    static void stretch(Rectangle r) {
+        r.setWidth(5);
+        r.setHeight(4);
+        String verdict = r.area() == 20 ? "as expected" : "SURPRISE";
+        System.out.println(r.getClass().getSimpleName() + ": area " + r.area() + ", " + verdict);
+    }
+}
+
+class Rectangle {
+    protected int width, height;
+    Rectangle(int width, int height) { this.width = width; this.height = height; }
+    void setWidth(int w) { width = w; }
+    void setHeight(int h) { height = h; }
+    int area() { return width * height; }
+}
+
+class Square extends Rectangle {
+    Square(int side) { super(side, side); }
+    @Override void setWidth(int w) { width = w; height = w; }    // keeps it square...
+    @Override void setHeight(int h) { width = h; height = h; }   // ...breaks the promise
+}
+```
+
+```text
+Rectangle: area 20, as expected
+Square: area 16, SURPRISE
+```
+
+</Run>
+
+Nothing here is a compile error or an exception. That's what makes Liskov violations expensive: the bug appears far from the class that caused it. The fix is to stop pretending: make `Square` and `Rectangle` separate classes (both can implement a `Shape` interface with `area()`), or make them immutable so there's no `setWidth` to disagree about.
+
+Finally, inheritance backfiring. In lesson o4, `LimitedBasket`'s limit was bypassed because `ArrayList`'s `addAll` *doesn't* call `add`. Here is the opposite surprise. `CountingSet` wants to count how many items were ever added. It overrides both `add` and `addAll`, but it doesn't know that `HashSet`'s `addAll` calls `add` for each item. The second class wraps a set instead of extending it.
+
+<Run title="6. Inheritance vs composition">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        CountingSet inherited = new CountingSet();
+        inherited.addAll(List.of("latte", "mocha", "chai"));
+        System.out.println("extends HashSet:  " + inherited.added + " added (expected 3)");
+
+        CountingBag composed = new CountingBag();
+        composed.addAll(List.of("latte", "mocha", "chai"));
+        System.out.println("wraps a HashSet:  " + composed.added() + " added, size "
+                + composed.size());
+    }
+}
+
+class CountingSet extends HashSet<String> {
+    int added = 0;
+
+    @Override public boolean add(String s) { added++; return super.add(s); }
+
+    @Override public boolean addAll(Collection<? extends String> c) {
+        added += c.size();
+        return super.addAll(c);          // HashSet's addAll calls add() each time...
+    }
+}
+
+class CountingBag {
+    private final Set<String> items = new HashSet<>();   // has-a, not is-a
+    private int added = 0;
+
+    void add(String s) { added++; items.add(s); }
+    void addAll(Collection<String> c) { for (String s : c) add(s); }
+    int added() { return added; }
+    int size() { return items.size(); }
+}
+```
+
+```text
+extends HashSet:  6 added (expected 3)
+wraps a HashSet:  3 added, size 3
+```
+
+</Run>
+
+Six, not three: each item was counted once by `addAll` and again by the `add` that `HashSet` called behind your back. Whether `addAll` calls `add` is an internal detail of the parent class that could change in any JDK release. The wrapper depends only on `Set`'s public methods, so it can't be surprised. (`Collection<? extends String>` is a wildcard type, covered in lesson l1; read it as "a collection of strings".)
+
+<Callout kind="warn">
+Never call an overridable method from a constructor. The parent's constructor runs <b>before</b> the subclass's fields are set, so if the subclass overrides that method, its body runs on a half-built object and sees <code>null</code> and <code>0</code> in fields it thinks are initialised. Make such methods <code>private</code> or <code>final</code>.
+</Callout>
+
+## <span class="sec-tag">The project</span>A plug-in system for game power-ups
+
+The game knows only two interfaces: `PowerUp` and, for power-ups that last a few turns, `Timed`. Plug-ins register themselves by name, the game activates whatever the player picks up, and the hero keeps active effects in a list (composition) instead of being a subclass for every combination.
+
+<Run title="7. Power-up plug-ins">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Registry plugins = new Registry();
+        plugins.register(new Heal(30));
+        plugins.register(new Shield(5, 2));
+        plugins.register(new SpeedBoost(3));
+        plugins.register(new DoubleCoins(2));     // a new plug-in: nothing else changes
+
+        Hero hero = new Hero("Nadia");
+        String[] pickups = { "shield", "speed", "coins", "heal", "rocket" };
+        for (int turn = 1; turn <= pickups.length; turn++) {
+            System.out.println("Turn " + turn + ": picked up " + pickups[turn - 1]);
+            plugins.activate(pickups[turn - 1], hero);
+            hero.endTurn(12);                     // every turn the hero takes a 12-point hit
+            System.out.println("  " + hero);
+        }
+    }
+}
+
+interface PowerUp {
+    String id();
+    void applyTo(Hero h);
+}
+
+interface Timed extends PowerUp {
+    int turns();
+    void expire(Hero h);                          // must undo exactly what applyTo did
+}
+
+class Registry {
+    private final Map<String, PowerUp> byId = new LinkedHashMap<>();
+
+    void register(PowerUp p) { byId.put(p.id(), p); }
+
+    void activate(String id, Hero hero) {
+        PowerUp p = byId.get(id);
+        if (p == null) { System.out.println("  no plug-in called " + id + ", ignored"); return; }
+        p.applyTo(hero);                          // dynamic dispatch picks the body
+        if (p instanceof Timed t) {               // an optional extra only some have
+            hero.addEffect(t);
+            System.out.println("  " + id + " active for " + t.turns() + " turns");
+        } else {
+            System.out.println("  " + id + " used");
+        }
+    }
+}
+
+class Hero {
+    final String name;
+    int health = 100, speed = 1, shield = 0, coinMultiplier = 1;
+    private List<Effect> effects = new ArrayList<>();          // has-a: composition
+
+    Hero(String name) { this.name = name; }
+
+    void addEffect(Timed t) { effects.add(new Effect(t, t.turns())); }
+
+    void endTurn(int damage) {
+        health -= Math.max(0, damage - shield);
+        List<Effect> still = new ArrayList<>();
+        for (Effect e : effects) {
+            if (--e.turnsLeft > 0) { still.add(e); continue; }
+            e.source.expire(this);
+            System.out.println("  " + e.source.id() + " wore off");
+        }
+        effects = still;
+    }
+
+    @Override public String toString() {
+        return String.format("%s: hp %d, speed %d, shield %d, coins x%d",
+                name, health, speed, shield, coinMultiplier);
+    }
+}
+
+class Effect {
+    final Timed source;
+    int turnsLeft;
+    Effect(Timed source, int turnsLeft) { this.source = source; this.turnsLeft = turnsLeft; }
+}
+
+class Heal implements PowerUp {
+    private final int amount;
+    Heal(int amount) { this.amount = amount; }
+    public String id() { return "heal"; }
+    public void applyTo(Hero h) { h.health = Math.min(100, h.health + amount); }
+}
+
+class Shield implements Timed {
+    private final int strength, turns;
+    Shield(int strength, int turns) { this.strength = strength; this.turns = turns; }
+    public String id() { return "shield"; }
+    public int turns() { return turns; }
+    public void applyTo(Hero h) { h.shield += strength; }
+    public void expire(Hero h) { h.shield -= strength; }
+}
+
+class SpeedBoost implements Timed {
+    private final int turns;
+    SpeedBoost(int turns) { this.turns = turns; }
+    public String id() { return "speed"; }
+    public int turns() { return turns; }
+    public void applyTo(Hero h) { h.speed *= 2; }
+    public void expire(Hero h) { h.speed /= 2; }
+}
+
+class DoubleCoins implements Timed {
+    private final int turns;
+    DoubleCoins(int turns) { this.turns = turns; }
+    public String id() { return "coins"; }
+    public int turns() { return turns; }
+    public void applyTo(Hero h) { h.coinMultiplier *= 2; }
+    public void expire(Hero h) { h.coinMultiplier /= 2; }
+}
+```
+
+```text
+Turn 1: picked up shield
+  shield active for 2 turns
+  Nadia: hp 93, speed 1, shield 5, coins x1
+Turn 2: picked up speed
+  speed active for 3 turns
+  shield wore off
+  Nadia: hp 86, speed 2, shield 0, coins x1
+Turn 3: picked up coins
+  coins active for 2 turns
+  Nadia: hp 74, speed 2, shield 0, coins x2
+Turn 4: picked up heal
+  heal used
+  speed wore off
+  coins wore off
+  Nadia: hp 88, speed 1, shield 0, coins x1
+Turn 5: picked up rocket
+  no plug-in called rocket, ignored
+  Nadia: hp 76, speed 1, shield 0, coins x1
+```
+
+</Run>
+
+What makes this a plug-in system:
+
+- **The game depends only on interfaces.** `Registry` and `Hero` never mention `Shield` or `Heal`. `DoubleCoins` was added by writing one class and one `register` line. In a bigger program the plug-ins could live in separate JAR files and be found with `java.util.ServiceLoader`, and the game wouldn't even need that `register` line.
+- **Dispatch does the choosing.** `p.applyTo(hero)` runs a different body for each plug-in, with no `if` on the type.
+- **`instanceof Timed t` is used for an optional extra,** not to choose behaviour. Only some power-ups last; the registry asks whether this one does and, if so, hands it to the hero as a `Timed`.
+- **The Liskov rule is written down as a comment.** Every `Timed` plug-in must undo in `expire` exactly what it did in `applyTo`. Nothing in Java enforces that, so the interface documents it, and a plug-in that broke it (say, a speed boost that set speed to 10 and then halved it) would leave heroes permanently changed.
+- **The hero is composed, not inherited.** Shield, speed and coins can be active in any combination because they're objects in a list, not a tower of subclasses. On turn 3 the speed boost and double coins are both active.
+
+<Callout kind="core">
+A call like <code>p.applyTo(hero)</code> compiles to <code>invokeinterface</code> (or <code>invokevirtual</code> when the static type is a class). HotSpot gives each class a table of method pointers, a <i>vtable</i> for class methods and an <i>itable</i> for interface methods, so finding the right body is a quick lookup, not a search. Better still, the JIT watches each call site. If it only ever sees one class there, it calls that method directly and can inline it, so well-designed polymorphic code usually costs nothing at all.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"PowerUp p = new Shield(3); Shield has a method strength() that PowerUp doesn't. What does p.strength() do?", o:["Calls Shield's strength()","Returns 0","Compile error: javac checks calls against the static type PowerUp","Throws ClassCastException"], a:2, w:"javac only allows calls the static type declares. Use a pattern, if (p instanceof Shield s), to get a Shield-typed variable first."},
+{q:"Announcer has announce(PowerUp p) and announce(Shield s). PowerUp x = new Shield(); a.announce(x); Which runs?", o:["announce(Shield), because the object is a Shield","announce(PowerUp), because overloads are chosen from the static type at compile time","Both","It's a compile error: ambiguous"], a:1, w:"Overload resolution happens in javac, which only knows x is a PowerUp. Dynamic dispatch applies to the object before the dot, not to arguments."},
+{q:"What does this print? Object o = null; System.out.println(o instanceof String s);", o:["true","false","null","It throws NullPointerException"], a:1, w:"instanceof is false for null, so a pattern variable can never be null. That's why instanceof patterns are a safe way to cast."},
+{q:"Square extends Rectangle overrides setWidth to also set the height. Code that sets width 5 and height 4 on a Rectangle gets area 16. Which principle is broken?", o:["Encapsulation","The Liskov substitution principle","Overloading","Static typing"], a:1, w:"A subtype must work wherever its parent is expected. Rectangle promises independent width and height; Square can't keep that promise, so it shouldn't extend Rectangle."},
+{q:"Why did CountingSet extends HashSet count 6 items when 3 were added with addAll?", o:["HashSet stores each item twice","addAll was called twice","HashSet's addAll calls the overridden add for each item, so each was counted twice","Strings were duplicated by List.of"], a:2, w:"Its overridden add ran for each item inside super.addAll. Depending on how a parent's methods call each other is fragile; wrapping the set (composition) avoids it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Predict the overloads
+
+Before running it, write down what each of the six lines prints. Then run it and explain any you got wrong using static and dynamic types.
+
+```java
+static String what(Object o)  { return "Object"; }
+static String what(String s)  { return "String"; }
+static String what(Integer i) { return "Integer"; }
+```
+
+Call `what` with: `"tea"`, `42`, an `Object x = "tea"`, `(Object) 42`, `(String) null`, and `x.toString()`. Also print `x.getClass().getSimpleName()`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Overload predictions">
+
+```java
+public class Main {
+    static String what(Object o)  { return "Object"; }
+    static String what(String s)  { return "String"; }
+    static String what(Integer i) { return "Integer"; }
+
+    public static void main(String[] args) {
+        Object x = "tea";
+        System.out.println(what("tea"));
+        System.out.println(what(42));
+        System.out.println(what(x));
+        System.out.println(what((Object) 42));
+        System.out.println(what((String) null));
+        System.out.println(what(x.toString()));
+        System.out.println(x.getClass().getSimpleName());
+    }
+}
+```
+
+```text
+String
+Integer
+Object
+Object
+String
+String
+String
+```
+
+</Run>
+
+`what(x)` says Object although `x` holds a String: overloads look only at the static type. `42` is boxed to `Integer`, the most specific match. `x.toString()` has the static type `String`, so it picks that overload. `getClass()` always reports the dynamic type.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Only dogs fetch
+
+You have `Animal[] pets` holding dogs, cats and one `null`. Every animal can `speak()`, but only `Dog` has `fetch()`. Loop over the pets, make each one speak, and make only the dogs fetch, without a single explicit cast and without a `ClassCastException`. Count how many fetched.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Only dogs fetch">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Animal[] pets = { new Dog("Biscuit"), new Cat("Miso"), null, new Dog("Pepper") };
+        int fetched = 0;
+        for (Animal a : pets) {
+            if (a == null) { System.out.println("(empty basket)"); continue; }
+            System.out.println(a.speak());
+            if (a instanceof Dog d) {
+                System.out.println("  " + d.fetch());
+                fetched++;
+            }
+        }
+        System.out.println(fetched + " sticks returned");
+    }
+}
+
+abstract class Animal {
+    protected final String name;
+    Animal(String name) { this.name = name; }
+    abstract String speak();
+}
+
+class Dog extends Animal {
+    Dog(String name) { super(name); }
+    @Override String speak() { return name + ": woof"; }
+    String fetch() { return name + " brings the stick back"; }
+}
+
+class Cat extends Animal {
+    Cat(String name) { super(name); }
+    @Override String speak() { return name + ": meow"; }
+}
+```
+
+```text
+Biscuit: woof
+  Biscuit brings the stick back
+Miso: meow
+(empty basket)
+Pepper: woof
+  Pepper brings the stick back
+2 sticks returned
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A robot with a swappable engine
+
+Instead of `WalkingRobot`, `RollingRobot` and `FlyingRobot` subclasses, write one `Robot` class that *has* a `Mover` (an interface with `String move(int metres)`). Write three movers and change the robot's mover while the program runs: it walks out of the house, rolls down the road, then flies over the river.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Composed robot">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Robot robo = new Robot("R2", new Walk());
+        robo.go(5);
+        robo.setMover(new Roll());
+        robo.go(200);
+        robo.setMover(new Fly(30));
+        robo.go(80);
+    }
+}
+
+interface Mover {
+    String move(int metres);
+}
+
+class Walk implements Mover {
+    public String move(int metres) { return "walks " + metres + " m in " + metres + " s"; }
+}
+
+class Roll implements Mover {
+    public String move(int metres) { return "rolls " + metres + " m in " + metres / 5 + " s"; }
+}
+
+class Fly implements Mover {
+    private final int altitude;
+    Fly(int altitude) { this.altitude = altitude; }
+    public String move(int metres) { return "flies " + metres + " m at " + altitude + " m up"; }
+}
+
+class Robot {
+    private final String name;
+    private Mover mover;
+
+    Robot(String name, Mover mover) { this.name = name; this.mover = mover; }
+
+    void setMover(Mover mover) { this.mover = mover; }
+
+    void go(int metres) { System.out.println(name + " " + mover.move(metres)); }
+}
+```
+
+```text
+R2 walks 5 m in 5 s
+R2 rolls 200 m in 40 s
+R2 flies 80 m at 30 m up
+```
+
+</Run>
+
+With inheritance a robot could never change how it moves after it was created, and a robot that both rolls and flies would need another subclass. Composition makes the behaviour a value you can swap.
+
+</details>
+</div>

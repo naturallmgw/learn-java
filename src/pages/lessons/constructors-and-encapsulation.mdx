@@ -1,0 +1,832 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Constructors and encapsulation"
+track: o
+module: o2
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A good class never lets itself get into a nonsense state. Constructors make sure every object starts valid, and private fields with checked methods keep it valid for the rest of its life. You'll write and overload constructors, use this and this(...), hide fields behind getters and setters that validate, and learn all four access levels: public, protected, package-private and private. The project is a Temperature type that refuses to go below absolute zero."
+next:
+  href: lessons/static-final-immutable/
+  label: "Next: Static, final and immutability"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Fields behind a wall
+
+<Fig name="o2-access" wide caption="Outside code can't reach the <b>private</b> field at all: <code>t.kelvin = -5</code> doesn't even compile. It has to go through methods, and the setter <b>checks</b> every new value, so an impossible temperature is refused at the door. The table shows the four access levels Java has." />
+
+Three ideas carry this lesson:
+
+1. **A constructor's job is a valid object.** It runs inside `new`, before anyone else can see the object, so it's the one place to insist that a temperature has a value, an order has a drink and an account has an owner.
+2. **Private fields, public methods.** If a field is private, the only way to change it is through the class's own methods, and those methods can check every value. That's called *encapsulation*: the class protects its own rules.
+3. **Access levels are about who may depend on what.** `private` means only this class, no modifier means this package, `protected` adds subclasses, `public` means everyone. Start as private as possible and open up only what other code really needs.
+
+## <span class="sec-tag">The theory</span>Constructors, this and access
+
+### Constructors
+
+A constructor looks like a method with the class's name and **no return type**, not even `void`. It runs once per object, as part of `new`:
+
+```java
+class Coffee {
+    String drink;
+    int shots;
+
+    Coffee(String drink, int shots) {     // the constructor
+        this.drink = drink;
+        this.shots = shots;
+    }
+}
+
+Coffee c = new Coffee("flat white", 2);   // runs it
+```
+
+If you write no constructor, javac adds a **default constructor**: no parameters, and it does nothing except set up the object with default field values. The moment you write any constructor yourself, that free one is gone. That's on purpose: once `Coffee` declares that it needs a drink and a number of shots, `new Coffee()` with nothing would be a way around the rule.
+
+### Overloading constructors
+
+Like methods (Foundations 5), constructors can be overloaded: several constructors with different parameter lists. Java picks the one whose parameters match the arguments.
+
+```java
+Coffee()                              // a sensible default order
+Coffee(String drink)                  // one shot unless you say otherwise
+Coffee(String drink, int shots)       // everything spelled out
+```
+
+The parameter *types* must differ, not the names. `Temperature(double celsius)` and `Temperature(double kelvin)` can't both exist, because javac sees two constructors that both take one `double`. When that happens, give the ways of making the object different names with static methods such as `Temperature.ofCelsius(21)`; you'll see that style a lot in the JDK (`List.of`, `Path.of`, `Duration.ofMinutes`).
+
+### this: the object being worked on
+
+Inside a constructor or instance method, `this` is a reference to the current object. Its most common job is telling a field apart from a parameter with the same name:
+
+```java
+Coffee(String drink, int shots) {
+    this.drink = drink;   // field = parameter
+    this.shots = shots;
+}
+```
+
+Without `this.`, the name `drink` means the nearest declaration, which is the parameter. So `drink = drink;` assigns the parameter to itself and leaves the field untouched. javac accepts it without a word, which makes it a classic beginner bug. Program 4 below shows it happen.
+
+`this` can also be passed or returned like any reference: `register(this)` hands the current object to another method.
+
+### this(...): one constructor calling another
+
+Overloaded constructors usually do almost the same work. Rather than copying the code, let the short ones call the full one with `this(...)`:
+
+```java
+Coffee() {
+    this("filter coffee");          // fills in the drink
+}
+
+Coffee(String drink) {
+    this(drink, 1);                 // fills in the shots
+}
+
+Coffee(String drink, int shots) {   // the one that does the real work
+    this.drink = drink;
+    this.shots = shots;
+}
+```
+
+Now the rules live in one constructor. If you later add validation, every way of making a `Coffee` gets it.
+
+For most of Java's history `this(...)` had to be the very first statement. **Java 25 relaxed that** (it's called *flexible constructor bodies*): you may now put statements before `this(...)` or `super(...)` as long as they don't use the object being built. That lets you check or prepare arguments first:
+
+```java
+Coffee(String order) {                   // "latte x2"
+    String[] parts = order.split(" x");  // fine: doesn't touch this
+    this(parts[0], Integer.parseInt(parts[1]));
+}
+```
+
+### Private fields, getters and setters
+
+Fields that anyone can write are a problem: any line anywhere in the program can set `player.health = -40`, and then the bug shows up somewhere far away. Making the field `private` means only the class's own code can touch it. Outside code goes through methods:
+
+| Convention | Example | Purpose |
+|---|---|---|
+| getter `getX()` | `int getHealth()` | read a value |
+| `isX()` for booleans | `boolean isAlive()` | read a yes/no value |
+| setter `setX(value)` | `void setName(String name)` | replace a value, after checking it |
+
+Don't write a getter and setter for every field by reflex. A setter for every field gives back the problem private was meant to solve. Ask what the object should *let* people do. A player shouldn't have `setHealth`, it should have `takeDamage(int)` and `heal(int)`, which keep health between 0 and 100. A bank account shouldn't have `setBalance` at all, only `deposit` and `withdraw`.
+
+### Validation: refuse at the door
+
+Encapsulation pays off when every way in checks its input. Two habits:
+
+- **Check before you assign.** Test the new value first and only then store it, so a refused change leaves the object exactly as it was.
+- **Refuse loudly.** If the value is impossible, throw an exception instead of quietly ignoring it: `throw new IllegalArgumentException("health must be 0 to 100");`. The caller sees the problem immediately, at the line that caused it. The exceptions lesson at the end of this section covers throwing and catching in full; for now, `throw` stops the method and `try`/`catch` lets a caller carry on afterwards.
+
+Sometimes clamping is the right rule instead: damage below zero health leaves the player on zero. Decide per field which one the domain needs.
+
+### Access modifiers
+
+Java has four access levels. Three are keywords; the fourth is what you get with no keyword at all.
+
+| Modifier | Who can use the member |
+|---|---|
+| `private` | only code inside the same top-level class |
+| *(none)*, called **package-private** | any class in the same package |
+| `protected` | the same package, plus subclasses in other packages |
+| `public` | any code anywhere |
+
+Top-level classes themselves can only be `public` or package-private, and a file can hold at most one `public` top-level class, named after the file. Programs on this site keep everything in one file, which means one package, so only `private` makes a visible difference here. To see the other levels you need two packages. Here's a real run with a `Till` class in package `cafe`:
+
+```java
+package cafe;
+
+public class Till {
+    private long cents;                     // only Till
+    long lastSale;                          // anything in package cafe
+    protected String shop = "Bean Bar";     // cafe, plus subclasses anywhere
+
+    public void ring(long c) {              // everyone
+        cents += c;
+        lastSale = c;
+    }
+
+    public long total() {
+        return cents;
+    }
+}
+```
+
+A class in package `app` that tries the non-public members:
+
+```shell
+$ javac -d out src/cafe/Till.java src/app/Main.java
+src/app/Main.java:10: error: lastSale is not public in Till; cannot be accessed from outside package
+        System.out.println(till.lastSale);  // package-private
+                               ^
+src/app/Main.java:11: error: shop has protected access in Till
+        System.out.println(till.shop);      // protected, and Main is no subclass
+                               ^
+2 errors
+```
+
+A subclass in `app`, `class BranchTill extends Till`, *may* read `shop`, because protected opens a member to subclasses. The inheritance lesson after next explains `extends`.
+
+A good default: fields `private`, methods that other packages need `public`, helpers for your own package with no modifier, and `protected` only when you're designing a class for others to extend.
+
+<Callout kind="warn">
+<code>name = name;</code> inside a constructor compiles, runs, and does nothing: both names mean the parameter. The field stays <code>null</code> and you find out much later. Write <code>this.name = name;</code> every time a parameter has the same name as a field. IntelliJ highlights the bad version as an assignment to itself.
+</Callout>
+
+## <span class="sec-tag">The code</span>Building objects that stay valid
+
+A constructor runs inside `new` and sets up every field. Because the only constructor needs a drink and a number of shots, there's no way to make a `Coffee` without them.
+
+<Run title="1. A constructor">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Coffee a = new Coffee("flat white", 2);
+        Coffee b = new Coffee("espresso", 1);
+        System.out.println(a.describe());
+        System.out.println(b.describe());
+    }
+}
+
+class Coffee {
+    String drink;
+    int shots;
+
+    Coffee(String drink, int shots) {
+        this.drink = drink;
+        this.shots = shots;
+        System.out.println("(made: " + drink + ")");
+    }
+
+    String describe() {
+        return drink + " with " + shots + (shots == 1 ? " shot" : " shots");
+    }
+}
+```
+
+```text
+(made: flat white)
+(made: espresso)
+flat white with 2 shots
+espresso with 1 shot
+```
+
+</Run>
+
+Write one constructor and the free no-argument one disappears. Read what javac says: it lists what the constructor requires and what you gave it.
+
+<Run title="2. The default constructor is gone" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Coffee c = new Coffee();
+        System.out.println(c.drink);
+    }
+}
+
+class Coffee {
+    String drink;
+    int shots;
+
+    Coffee(String drink, int shots) {
+        this.drink = drink;
+        this.shots = shots;
+    }
+}
+```
+
+```text
+Main.java:3: error: constructor Coffee in class Coffee cannot be applied to given types;
+        Coffee c = new Coffee();
+                   ^
+  required: String,int
+  found:    no arguments
+  reason: actual and formal argument lists differ in length
+1 error
+```
+
+</Run>
+
+Overloaded constructors that hand on to each other with `this(...)`. The print lines show the order: the full constructor's body finishes first, then control comes back out through the shorter ones. The last constructor uses Java 25's flexible constructor bodies to split a string before calling `this(...)`.
+
+<Run title="3. Overloading and this(...)">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(new Coffee().describe());
+        System.out.println("--");
+        System.out.println(new Coffee("cortado").describe());
+        System.out.println("--");
+        System.out.println(new Coffee("mocha", 3).describe());
+        System.out.println("--");
+        System.out.println(Coffee.parse("latte x2").describe());
+    }
+}
+
+class Coffee {
+    private String drink;
+    private int shots;
+
+    Coffee() {
+        this("filter coffee");
+        System.out.println("  Coffee() done");
+    }
+
+    Coffee(String drink) {
+        this(drink, 1);
+        System.out.println("  Coffee(drink) done");
+    }
+
+    Coffee(String drink, int shots) {
+        this.drink = drink;
+        this.shots = shots;
+        System.out.println("  Coffee(drink, shots) done");
+    }
+
+    static Coffee parse(String order) {
+        return new Coffee(order, true);
+    }
+
+    private Coffee(String order, boolean parsed) {
+        String[] parts = order.split(" x");      // allowed before this(...) in Java 25
+        this(parts[0], Integer.parseInt(parts[1]));
+    }
+
+    String describe() {
+        return drink + " x" + shots;
+    }
+}
+```
+
+```text
+  Coffee(drink, shots) done
+  Coffee(drink) done
+  Coffee() done
+filter coffee x1
+--
+  Coffee(drink, shots) done
+  Coffee(drink) done
+cortado x1
+--
+  Coffee(drink, shots) done
+mocha x3
+--
+  Coffee(drink, shots) done
+latte x2
+```
+
+</Run>
+
+The private two-argument constructor `(String, boolean)` exists only so it doesn't clash with `(String)`; the `parsed` flag is never read. That's exactly the awkwardness that makes a named static method like `parse` nicer for callers.
+
+The shadowing trap in action. `Badge` forgets `this.`, `FixedBadge` doesn't.
+
+<Run title="4. The shadowing trap">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Badge bad = new Badge("Rafi");
+        FixedBadge good = new FixedBadge("Rafi");
+        System.out.println("Badge says: " + bad.name);
+        System.out.println("FixedBadge says: " + good.name);
+    }
+}
+
+class Badge {
+    String name;
+
+    Badge(String name) {
+        name = name;              // parameter = parameter: the field is untouched
+    }
+}
+
+class FixedBadge {
+    String name;
+
+    FixedBadge(String name) {
+        this.name = name;         // field = parameter
+    }
+}
+```
+
+```text
+Badge says: null
+FixedBadge says: Rafi
+```
+
+</Run>
+
+Private fields and methods that guard them. `takeDamage` and `heal` clamp health to 0 to 100, because that's the game's rule. `setName` refuses a blank name loudly, and because it checks first, Ana keeps her old name.
+
+<Run title="5. Getters, setters and validation">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Player p = new Player("Ana");
+        p.takeDamage(30);
+        System.out.println(p.getName() + " " + p.getHealth() + " alive=" + p.isAlive());
+        p.heal(500);
+        System.out.println(p.getName() + " " + p.getHealth());
+        p.takeDamage(250);
+        System.out.println(p.getName() + " " + p.getHealth() + " alive=" + p.isAlive());
+
+        p.setName("Nadia");
+        System.out.println("renamed to " + p.getName());
+        p.setName("   ");
+        System.out.println("never printed");
+    }
+}
+
+class Player {
+    private String name;
+    private int health = 100;
+
+    Player(String name) {
+        setName(name);
+    }
+
+    String getName() { return name; }
+    int getHealth() { return health; }
+    boolean isAlive() { return health > 0; }
+
+    void setName(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("a player needs a name");
+        }
+        this.name = name.strip();
+    }
+
+    void takeDamage(int amount) {
+        health = Math.max(0, health - amount);
+    }
+
+    void heal(int amount) {
+        health = Math.min(100, health + amount);
+    }
+}
+```
+
+```text
+Ana 70 alive=true
+Ana 100
+Ana 0 alive=false
+renamed to Nadia
+Exception in thread "main" java.lang.IllegalArgumentException: a player needs a name
+	at Player.setName(Main.java:32)
+	at Main.main(Main.java:13)
+```
+
+</Run>
+
+The constructor calls `setName`, so the same check guards both ways in: a `Player` can't be *created* without a name either.
+
+And here's what `private` buys you. `Main` is a different class, so it can't touch the balance at all.
+
+<Run title="6. Private means private" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Wallet w = new Wallet();
+        w.add(500);
+        w.coins = -1_000_000;
+        System.out.println(w.getCoins());
+    }
+}
+
+class Wallet {
+    private int coins;
+
+    void add(int amount) {
+        if (amount > 0) coins += amount;
+    }
+
+    int getCoins() {
+        return coins;
+    }
+}
+```
+
+```text
+Main.java:5: error: coins has private access in Wallet
+        w.coins = -1_000_000;
+         ^
+1 error
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>A Temperature that refuses impossible values
+
+Nothing can be colder than absolute zero: 0 kelvin, which is -273.15 °C or -459.67 °F. A `Temperature` class should make a colder value impossible to create and impossible to set. The design:
+
+- One private field, `kelvin`. Whatever scale people use, the class stores one number, so the three scales can never disagree.
+- Overloaded constructors that all pass through the one that validates: `Temperature()` is room temperature, `Temperature(double celsius)` is the everyday case, `Temperature(double value, char scale)` takes `'C'`, `'F'` or `'K'`.
+- Getters for all three scales, setters that check first, and a `warmBy` method.
+
+<Run title="7. Temperature">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Temperature room = new Temperature();
+        Temperature tea = new Temperature(85);
+        Temperature fridge = new Temperature(39.2, 'F');
+        Temperature space = new Temperature(2.7, 'K');
+        System.out.println("room   " + room);
+        System.out.println("tea    " + tea);
+        System.out.println("fridge " + fridge);
+        System.out.println("space  " + space);
+
+        tea.warmBy(-60);
+        System.out.println("tea after a while " + tea);
+
+        tryToMake(-300, 'C');
+        tryToMake(-500, 'F');
+        tryToMake(25, 'X');
+        tryToMake(Double.NaN, 'C');
+
+        try {
+            room.setCelsius(-274);
+        } catch (IllegalArgumentException e) {
+            System.out.println("setCelsius(-274) refused: " + e.getMessage());
+        }
+        System.out.println("room is still " + room);
+    }
+
+    static void tryToMake(double value, char scale) {
+        try {
+            Temperature t = new Temperature(value, scale);
+            System.out.println("made " + t);
+        } catch (IllegalArgumentException e) {
+            System.out.println(value + " " + scale + " refused: " + e.getMessage());
+        }
+    }
+}
+
+class Temperature {
+    private double kelvin;
+
+    Temperature() {
+        this(20);                                  // room temperature
+    }
+
+    Temperature(double celsius) {
+        this(celsius, 'C');
+    }
+
+    Temperature(double value, char scale) {
+        double k = switch (scale) {
+            case 'C', 'c' -> value + 273.15;
+            case 'F', 'f' -> (value - 32) * 5 / 9 + 273.15;
+            case 'K', 'k' -> value;
+            default -> throw new IllegalArgumentException("unknown scale " + scale);
+        };
+        this.kelvin = checked(k);
+    }
+
+    double getKelvin() { return kelvin; }
+    double getCelsius() { return kelvin - 273.15; }
+    double getFahrenheit() { return getCelsius() * 9 / 5 + 32; }
+
+    void setKelvin(double k) { kelvin = checked(k); }
+    void setCelsius(double c) { setKelvin(c + 273.15); }
+    void setFahrenheit(double f) { setKelvin((f - 32) * 5 / 9 + 273.15); }
+
+    void warmBy(double degrees) { setKelvin(kelvin + degrees); }
+
+    private static double checked(double k) {
+        if (Double.isNaN(k)) {
+            throw new IllegalArgumentException("not a number");
+        }
+        if (k < 0) {
+            throw new IllegalArgumentException(
+                String.format("%.2f K is below absolute zero", k));
+        }
+        return k;
+    }
+
+    public String toString() {
+        return String.format("%.2f C / %.2f F / %.2f K", getCelsius(), getFahrenheit(), kelvin);
+    }
+}
+```
+
+```text
+room   20.00 C / 68.00 F / 293.15 K
+tea    85.00 C / 185.00 F / 358.15 K
+fridge 4.00 C / 39.20 F / 277.15 K
+space  -270.45 C / -454.81 F / 2.70 K
+tea after a while 25.00 C / 77.00 F / 298.15 K
+-300.0 C refused: -26.85 K is below absolute zero
+-500.0 F refused: -22.41 K is below absolute zero
+25.0 X refused: unknown scale X
+NaN C refused: not a number
+setCelsius(-274) refused: -0.85 K is below absolute zero
+room is still 20.00 C / 68.00 F / 293.15 K
+```
+
+</Run>
+
+What to notice:
+
+- **Every road goes through `checked`.** All three constructors end up in the full one, and every setter ends up in `setKelvin`. Both use the private helper `checked`, so the rule "not below 0 K, not NaN" is written exactly once. Add a fourth constructor or setter later and it can't forget the rule, as long as it goes through those two.
+- **Check first, then assign.** `setCelsius(-274)` throws before `kelvin` changes, so the room is still 20 °C afterwards. If the method assigned first and checked second, a refused value would already be stored.
+- **NaN needs its own test.** `Double.NaN < 0` is `false` (every comparison with NaN is false), so without the `isNaN` check, "not a number" would sneak past the below-zero test.
+- **`checked` is private and static.** It's a helper for this class only, and it needs no particular object, so it's both. Callers outside can't see it, which means you're free to rename or rewrite it later without breaking anyone.
+- **`toString` is what `println` calls.** Printing an object, or joining it to a string with `+`, calls its `toString()` method. The inheritance lesson shows where that method comes from.
+
+The `try`/`catch` blocks in `main` let the program carry on after each refusal and print the message instead of stopping. You'll learn them properly in the exceptions lesson; here they make it easy to see all four refusals in one run.
+
+<Callout kind="cs">
+C# has properties (<code>public double Celsius &#123; get; set; &#125;</code>) that look like fields but run code. Java has no properties: you write <code>getCelsius()</code> and <code>setCelsius(double)</code> methods, and tools, frameworks and IDEs all understand that naming convention. Records, later in this section, generate the read side for you.
+</Callout>
+
+<Callout kind="core">
+When you write no constructor, javac really does write one into the class file: run <code>javap</code> on a class without a constructor and you'll see it, with the same access as the class. Every constructor, written or generated, either calls another constructor of its own class with <code>this(...)</code> or calls its superclass's constructor; for these classes that's <code>Object()</code>. The inheritance lesson follows that chain.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A class declares only the constructor Book(String title). What does new Book() do?", o:["Makes a Book with a null title","A compile error: no constructor matches","Makes a Book with an empty title","Throws NullPointerException"], a:1, w:"The free default constructor exists only when a class declares no constructors at all. Once you write Book(String title), new Book() has nothing to call."},
+{q:"Inside the constructor Badge(String name), what does name = name; do?", o:["Sets the field to the parameter","Sets the parameter to the field","Assigns the parameter to itself; the field is unchanged","It doesn't compile"], a:2, w:"The parameter hides the field, so both names mean the parameter. Write this.name = name; to reach the field."},
+{q:"Why can't a class have both Temperature(double celsius) and Temperature(double kelvin)?", o:["Constructors can't be overloaded","Both take one double, so they have the same signature","Parameter names must be unique across the class","double isn't allowed in constructors"], a:1, w:"Overloads are told apart by parameter types, not names. Use named static methods such as ofCelsius and ofKelvin instead."},
+{q:"A field has no access modifier. Who can use it?", o:["Only its own class","Any class in the same package","Any subclass anywhere","Everyone"], a:1, w:"No modifier means package-private: any code in the same package, and nobody outside it, not even subclasses in other packages."},
+{q:"A setter stores the new value first and checks it afterwards, throwing if it's bad. What's wrong?", o:["Nothing, the order doesn't matter","Setters can't throw exceptions","A refused value is already stored, so the object is left invalid","It makes the field public"], a:2, w:"Check first, then assign. Otherwise the exception reports the problem but the bad value stays in the object."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A rectangle that can't be negative
+
+Write a class `Rect` with private `width` and `height`. Give it two constructors: `Rect(double width, double height)` and `Rect(double side)` for a square, which calls the first with `this(...)`. Refuse widths or heights that are zero or negative with an `IllegalArgumentException`. Add getters, `area()` and `setWidth` with the same check. Show one good rectangle, one square, and one refused value.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Rect">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Rect table = new Rect(1.2, 0.8);
+        Rect tile = new Rect(0.3);
+        System.out.printf("table %.2f x %.2f, area %.2f%n", table.getWidth(), table.getHeight(), table.area());
+        System.out.printf("tile area %.2f%n", tile.area());
+        table.setWidth(1.5);
+        System.out.printf("wider table area %.2f%n", table.area());
+        try {
+            table.setWidth(-2);
+        } catch (IllegalArgumentException e) {
+            System.out.println("refused: " + e.getMessage());
+        }
+        System.out.printf("table width is still %.2f%n", table.getWidth());
+    }
+}
+
+class Rect {
+    private double width;
+    private double height;
+
+    Rect(double width, double height) {
+        this.width = positive(width, "width");
+        this.height = positive(height, "height");
+    }
+
+    Rect(double side) {
+        this(side, side);
+    }
+
+    double getWidth() { return width; }
+    double getHeight() { return height; }
+    double area() { return width * height; }
+
+    void setWidth(double width) {
+        this.width = positive(width, "width");
+    }
+
+    private static double positive(double value, String what) {
+        if (!(value > 0)) {
+            throw new IllegalArgumentException(what + " must be positive, got " + value);
+        }
+        return value;
+    }
+}
+```
+
+```text
+table 1.20 x 0.80, area 0.96
+tile area 0.09
+wider table area 1.20
+refused: width must be positive, got -2.0
+table width is still 1.50
+```
+
+</Run>
+
+`!(value > 0)` instead of `value <= 0` also refuses NaN, because `NaN > 0` is false.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Close the leaks
+
+This class lets anyone break it: `item.stock = -5` or `item.price = -1` compile and run. Rewrite it with private fields, a constructor that checks both values, getters, `sell(int count)` that returns `false` instead of selling more than is in stock, and `restock(int count)` that refuses counts below 1.
+
+```java
+class StockItem {
+    public String name;
+    public int stock;
+    public double price;
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="StockItem">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        StockItem beans = new StockItem("Arabica beans 1kg", 4, 18.50);
+        System.out.println(beans.sell(3) + " " + beans.getStock());
+        System.out.println(beans.sell(3) + " " + beans.getStock());
+        System.out.println(beans.restock(0) + " " + beans.getStock());
+        System.out.println(beans.restock(10) + " " + beans.getStock());
+        System.out.printf("%s: %d in stock at %.2f%n", beans.getName(), beans.getStock(), beans.getPrice());
+    }
+}
+
+class StockItem {
+    private final String name;
+    private int stock;
+    private double price;
+
+    StockItem(String name, int stock, double price) {
+        if (name == null || name.isBlank()) throw new IllegalArgumentException("name");
+        if (stock < 0) throw new IllegalArgumentException("stock below zero");
+        if (!(price >= 0)) throw new IllegalArgumentException("bad price");
+        this.name = name;
+        this.stock = stock;
+        this.price = price;
+    }
+
+    String getName() { return name; }
+    int getStock() { return stock; }
+    double getPrice() { return price; }
+
+    boolean sell(int count) {
+        if (count < 1 || count > stock) return false;
+        stock -= count;
+        return true;
+    }
+
+    boolean restock(int count) {
+        if (count < 1) return false;
+        stock += count;
+        return true;
+    }
+}
+```
+
+```text
+true 1
+false 1
+false 1
+true 11
+Arabica beans 1kg: 11 in stock at 18.50
+```
+
+</Run>
+
+There's no `setStock`: stock only changes by selling or restocking, which is how it changes in a real shop. `final` on `name` means it can be set once, in the constructor, and never again; the next lesson is about `final`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A clock time with three constructors
+
+Write `ClockTime` with private `hour` (0 to 23) and `minute` (0 to 59). Constructors: `ClockTime(int hour, int minute)` that validates, `ClockTime(int hour)` for on the hour, and `ClockTime(String text)` that accepts `"08:30"` by splitting the text before calling `this(...)`, which Java 25 allows. Add `plusMinutes(int m)` that returns a new `ClockTime`, wrapping past midnight, and a `toString` that prints `08:30`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="ClockTime">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        ClockTime open = new ClockTime("07:45");
+        ClockTime lunch = new ClockTime(12);
+        ClockTime late = new ClockTime(23, 50);
+        System.out.println("open " + open + ", lunch " + lunch + ", late " + late);
+        System.out.println("open + 90 min = " + open.plusMinutes(90));
+        System.out.println("late + 25 min = " + late.plusMinutes(25));
+        System.out.println(new ClockTime("25:00"));
+    }
+}
+
+class ClockTime {
+    private final int hour;
+    private final int minute;
+
+    ClockTime(int hour, int minute) {
+        if (hour < 0 || hour > 23) throw new IllegalArgumentException("hour " + hour);
+        if (minute < 0 || minute > 59) throw new IllegalArgumentException("minute " + minute);
+        this.hour = hour;
+        this.minute = minute;
+    }
+
+    ClockTime(int hour) {
+        this(hour, 0);
+    }
+
+    ClockTime(String text) {
+        String[] parts = text.split(":");
+        this(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+    }
+
+    ClockTime plusMinutes(int m) {
+        int total = Math.floorMod(hour * 60 + minute + m, 24 * 60);
+        return new ClockTime(total / 60, total % 60);
+    }
+
+    public String toString() {
+        return String.format("%02d:%02d", hour, minute);
+    }
+}
+```
+
+```text
+open 07:45, lunch 12:00, late 23:50
+open + 90 min = 09:15
+late + 25 min = 00:15
+Exception in thread "main" java.lang.IllegalArgumentException: hour 25
+	at ClockTime.<init>(Main.java:18)
+	at ClockTime.<init>(Main.java:30)
+	at Main.main(Main.java:9)
+```
+
+</Run>
+
+The last line shows the validation working through the `String` constructor: `"25:00"` is split, passed on to `this(25, 0)`, and refused there. The stack trace has two `ClockTime.<init>` lines because bytecode calls every constructor `<init>`: the lower one is the `String` constructor, the upper one the constructor it called. `Math.floorMod` keeps the result between 0 and 1439 even for negative minutes.
+
+</details>
+</div>

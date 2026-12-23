@@ -1,0 +1,821 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Queues, deques and the Collections class"
+track: l
+module: l4
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Some collections are about order of arrival: the next customer, the last move to undo, the most urgent job. You'll use ArrayDeque as both a queue and a stack, let PriorityQueue keep the most important item on top, make your own classes work in a for-each loop with Iterator and Iterable, reach for the Collections utility class, and use Java 21's sequenced collections to get the first, the last and the reverse of anything ordered. A cost table for every collection in this section closes the theory. The project is a print queue with priorities and an undo stack."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A ring and a heap
+
+<Fig name="l4-deques" wide caption="<b>ArrayDeque</b> keeps its elements in an array used as a ring: the head and tail indexes move and wrap around, so adding or removing at either end never shifts anything. <b>PriorityQueue</b> keeps a binary heap in an array: the smallest element is always at slot 0, and adding or removing walks one path of the tree." />
+
+Three ideas carry this lesson:
+
+1. **A queue takes from the front, a stack takes from the top.** First in, first out (FIFO) for a café's order line; last in, first out (LIFO) for undo. `ArrayDeque` does both, because a deque (say "deck") lets you add and remove at either end in O(1).
+2. **A priority queue hands out the smallest item first, not the oldest.** "Smallest" is decided by `compareTo` or a `Comparator`. It keeps only a partial order, a heap, which is cheaper than keeping everything sorted.
+3. **Anything that can hand out an `Iterator` can be looped over.** Implement `Iterable<T>` and your own class works in a for-each loop in the same way as the JDK's collections. And since Java 21, every collection with a defined order shares `getFirst`, `getLast` and `reversed`.
+
+## <span class="sec-tag">The theory</span>Queues, stacks, heaps and iterators
+
+### Queue: two methods for everything
+
+`Queue<E>` adds methods for "the next one". Each action comes in two versions: one throws an exception when it can't do its job, the other returns a special value (`false` or `null`):
+
+| Action | Throws an exception | Returns a special value |
+|---|---|---|
+| add at the tail | `add(e)` | `offer(e)` returns `false` if full |
+| remove from the head | `remove()` | `poll()` returns `null` if empty |
+| look at the head | `element()` | `peek()` returns `null` if empty |
+
+Use `offer`, `poll` and `peek` when "empty" is a normal situation (an empty order line at closing time). Use the throwing versions when emptiness would be a bug. Because `null` means "empty", `ArrayDeque` and `PriorityQueue` refuse to store `null` at all.
+
+### Deque: both ends, so a queue and a stack
+
+`Deque<E>` (double-ended queue) has every method twice, for the first and the last end: `offerFirst`, `offerLast`, `pollFirst`, `pollLast`, `peekFirst`, `peekLast`, and the throwing `addFirst`, `removeLast`, `getFirst` and so on. It also has the stack words:
+
+| Use it as | Put in | Take out | Look |
+|---|---|---|---|
+| a queue (FIFO) | `offer(e)` = `offerLast` | `poll()` = `pollFirst` | `peek()` = `peekFirst` |
+| a stack (LIFO) | `push(e)` = `addFirst` | `pop()` = `removeFirst` | `peek()` = `peekFirst` |
+
+**`ArrayDeque` is the class to use** for both. It keeps elements in a circular array, as in the figure: `head` points at the first element, `tail` at the slot after the last, and both wrap from the end of the array back to slot 0. Adding at either end writes one slot and moves one index, O(1). When the ring is full it copies into a bigger array, so adds are O(1) amortised, like `ArrayList`.
+
+Two older classes do the same jobs worse. `java.util.Stack` dates from Java 1.0: it extends `Vector`, locks on every call (for thread safety nobody asked for), and lets you `get(i)` into the middle of a "stack". `LinkedList` implements `Deque` too, but allocates a node per element. The JDK's own documentation recommends `ArrayDeque` over both.
+
+<Callout kind="warn">
+A <code>Stack</code> and an <code>ArrayDeque</code> used as a stack print in <b>opposite orders</b>. <code>Stack</code> is a list with the top at the end, so it prints bottom first: <code>[1, 2, 3]</code>. <code>ArrayDeque.push</code> adds at the front, so it prints top first: <code>[3, 2, 1]</code>. Both pop 3 first. If you swap one for the other in old code, check anything that prints or loops over the stack.
+</Callout>
+
+### PriorityQueue: a heap
+
+`PriorityQueue<E>` is a `Queue` whose `poll` returns the **smallest** element according to natural order or the `Comparator` you give its constructor. Pass `Comparator.reverseOrder()` and it hands out the largest first instead.
+
+Inside is a **binary min-heap** stored in an array, as in the figure. Slot 0 is the root; the children of slot `i` are in slots `2i + 1` and `2i + 2`; and every parent is no bigger than its children. That one rule is enough to put the smallest element at slot 0, while the rest stay only partly ordered.
+
+- `offer` puts the new element in the next free slot and swaps it upwards while it's smaller than its parent: at most log₂ n swaps.
+- `poll` takes the root, moves the last element into slot 0, and swaps it downwards past its smaller child: again O(log n).
+- `peek` reads slot 0: O(1).
+
+Three traps follow from "only partly ordered":
+
+1. **Printing or looping over a `PriorityQueue` is not in priority order.** `toString` and the iterator walk the array as it is. To see the elements in order, `poll` them one by one (from a copy if you need to keep them).
+2. **Equal priorities come out in no particular order.** The heap isn't stable. If two jobs with the same priority must keep their arrival order, add a sequence number and compare by it second.
+3. **`remove(o)` and `contains(o)` are O(n).** The heap can only find the smallest element quickly; anything else needs a search.
+
+### Iterator and Iterable
+
+You've used iterators since lesson 2. The two interfaces behind the for-each loop are small:
+
+```java
+public interface Iterable<T> {
+    Iterator<T> iterator();                // hand out a fresh iterator
+}
+
+public interface Iterator<E> {
+    boolean hasNext();                     // is there another?
+    E next();                              // give it to me (NoSuchElementException if not)
+    default void remove() { throw new UnsupportedOperationException("remove"); }
+}
+```
+
+javac turns `for (T x : thing)` into "get `thing.iterator()`, then call `hasNext()` and `next()` until it says no". So any class that implements `Iterable<T>` works in a for-each loop, whether it stores its items or works them out as it goes. An `Iterable` should hand out a *new* iterator each time, so two loops over it don't interfere. The iterator itself is usually a private inner class or an anonymous class, which you met in Objects 11, because it needs to see the outer object's fields.
+
+### The Collections class
+
+`java.util.Collections` (with an *s*) is a toolbox of static methods for collections, the way `Arrays` is for arrays:
+
+| Method | Does |
+|---|---|
+| `sort(list)`, `reverse(list)`, `shuffle(list, rnd)`, `swap(list, i, j)` | reorder a list in place |
+| `rotate(list, d)` | move every element `d` places along, wrapping round |
+| `max(c)`, `min(c)`, each with an optional `Comparator` | the largest or smallest, O(n) |
+| `frequency(c, o)` | how many elements equal `o` |
+| `binarySearch(list, key)` | find in a *sorted* list, O(log n); negative if absent |
+| `disjoint(a, b)` | `true` if they have nothing in common |
+| `addAll(c, a, b, c)`, `fill(list, x)`, `nCopies(n, x)` | add several, overwrite all, an immutable list of copies |
+| `emptyList()`, `singletonList(x)` | tiny immutable lists (`List.of()` is the modern spelling) |
+| `unmodifiableList`, `unmodifiableMap`, ... | read-only views |
+| `synchronizedList`, ... | views that lock on every call (Section 4 has better tools) |
+
+### Sequenced collections (Java 21)
+
+Before Java 21, "get the last element" was spelt differently for every collection: `list.get(list.size() - 1)`, `deque.getLast()`, `treeSet.last()`, and for a `LinkedHashSet`, a loop to the end. JEP 431 added three interfaces that give every ordered collection the same methods:
+
+| Interface | Methods | Implemented by |
+|---|---|---|
+| `SequencedCollection<E>` | `getFirst`, `getLast`, `addFirst`, `addLast`, `removeFirst`, `removeLast`, `reversed` | `List`, `Deque` and the two below |
+| `SequencedSet<E>` | the same, with `reversed()` returning a set | `LinkedHashSet`, `TreeSet` |
+| `SequencedMap<K, V>` | `firstEntry`, `lastEntry`, `pollFirstEntry`, `pollLastEntry`, `putFirst`, `putLast`, `reversed`, `sequencedKeySet` | `LinkedHashMap`, `TreeMap` |
+
+`reversed()` returns a **view**, not a copy: it costs O(1) and writes through. Some methods don't make sense for some classes and throw `UnsupportedOperationException`: a `TreeSet` decides positions by sorting, so `addFirst` is refused; an immutable `List.of` refuses every change. `HashSet` and `HashMap` aren't sequenced at all.
+
+### What each operation costs
+
+The whole of this section in one table. n is the number of elements.
+
+| Class | add | remove first | get by index | contains / get by key | iteration order |
+|---|---|---|---|---|---|
+| `ArrayList` | O(1)* at end | O(n) | O(1) | O(n) | insertion |
+| `LinkedList` | O(1) | O(1) | O(n) | O(n) | insertion |
+| `ArrayDeque` | O(1)* either end | O(1) | not offered | O(n) | head to tail |
+| `PriorityQueue` | O(log n) | O(log n) smallest | not offered | O(n) | heap order (looks random) |
+| `HashSet`, `HashMap` | O(1) average | not offered | not offered | O(1) average | none promised |
+| `LinkedHashSet`, `LinkedHashMap` | O(1) average | O(1) | not offered | O(1) average | insertion (or access) |
+| `TreeSet`, `TreeMap` | O(log n) | O(log n) | not offered | O(log n) | sorted |
+
+\* amortised: an occasional resize costs O(n), averaged out over many adds.
+
+<Callout kind="core">
+Big-O counts steps, not time. An <code>ArrayDeque</code> and a <code>LinkedList</code> are both O(1) at the ends, but the deque writes into one array that sits in the processor's cache, while the list allocates a new 24-byte node on every add and leaves the garbage collector to clean up each one it removes. In practice the deque is several times faster. When two choices have the same O, the one with fewer objects usually wins.
+</Callout>
+
+## <span class="sec-tag">The code</span>Queues and friends at work
+
+An order line at a café. `offer` joins the queue, `peek` looks at who's next, `poll` serves them. Watch what happens when the line is empty: the special-value methods return `null`, the throwing ones throw.
+
+<Run title="1. ArrayDeque as a queue">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Queue<String> line = new ArrayDeque<>();
+        line.offer("Ana: latte");
+        line.offer("Tom: tea");
+        line.offer("Rafi: mocha");
+        System.out.println("waiting " + line + ", next up " + line.peek());
+
+        while (!line.isEmpty()) {
+            System.out.println("serving " + line.poll());
+        }
+
+        System.out.println("peek on empty: " + line.peek() + ", poll on empty: " + line.poll());
+        try {
+            line.element();
+        } catch (NoSuchElementException e) {
+            System.out.println("element() on empty throws " + e.getClass().getSimpleName());
+        }
+        try {
+            line.offer(null);
+        } catch (NullPointerException e) {
+            System.out.println("ArrayDeque refuses null");
+        }
+    }
+}
+```
+
+```text
+waiting [Ana: latte, Tom: tea, Rafi: mocha], next up Ana: latte
+serving Ana: latte
+serving Tom: tea
+serving Rafi: mocha
+peek on empty: null, poll on empty: null
+element() on empty throws NoSuchElementException
+ArrayDeque refuses null
+```
+
+</Run>
+
+The same class as a stack, checking that brackets in a line of code are balanced. Every opener is pushed; every closer must match the opener on top. At the end, `Stack` and `ArrayDeque` print the same three pushes in opposite orders.
+
+<Run title="2. ArrayDeque as a stack">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        for (String code : List.of("a[i] = f(b[j]);", "if (x) { y = (z]; }", "list.get(0", "})")) {
+            System.out.println(code + "  ->  " + check(code));
+        }
+
+        Deque<Integer> deque = new ArrayDeque<>();
+        Stack<Integer> old = new Stack<>();
+        for (int i = 1; i <= 3; i++) {
+            deque.push(i);
+            old.push(i);
+        }
+        System.out.println("ArrayDeque " + deque + " pops " + deque.pop());
+        System.out.println("Stack      " + old + " pops " + old.pop());
+    }
+
+    static String check(String code) {
+        Deque<Character> open = new ArrayDeque<>();
+        for (char c : code.toCharArray()) {
+            switch (c) {
+                case '(', '[', '{' -> open.push(c);
+                case ')', ']', '}' -> {
+                    if (open.isEmpty()) return "unexpected " + c;
+                    char top = open.pop();
+                    if (!matches(top, c)) return top + " closed by " + c;
+                }
+                default -> { }
+            }
+        }
+        return open.isEmpty() ? "balanced" : "unclosed " + open.peek();
+    }
+
+    static boolean matches(char open, char close) {
+        return open == '(' && close == ')' || open == '[' && close == ']' || open == '{' && close == '}';
+    }
+}
+```
+
+```text
+a[i] = f(b[j]);  ->  balanced
+if (x) { y = (z]; }  ->  ( closed by ]
+list.get(0  ->  unclosed (
+})  ->  unexpected }
+ArrayDeque [3, 2, 1] pops 3
+Stack      [1, 2, 3] pops 3
+```
+
+</Run>
+
+A stack is the natural tool whenever the most recent thing must be dealt with first: brackets, undo, the back button, and the JVM's own call stack from Foundations 5.
+
+A kitchen's tickets in a `PriorityQueue`, smallest wait-time first. Printing the queue shows heap order; polling shows priority order. The second queue reverses the order, and the third breaks ties by arrival.
+
+<Run title="3. PriorityQueue">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        PriorityQueue<Integer> minutes = new PriorityQueue<>();
+        for (int m : new int[] {5, 3, 7, 1, 4, 2}) minutes.offer(m);
+        System.out.println("printed: " + minutes + "  (heap order, not sorted)");
+        System.out.println("peek: " + minutes.peek());
+        StringBuilder order = new StringBuilder("polled:");
+        while (!minutes.isEmpty()) order.append(' ').append(minutes.poll());
+        System.out.println(order);
+
+        PriorityQueue<Integer> biggestFirst = new PriorityQueue<>(Comparator.reverseOrder());
+        biggestFirst.addAll(List.of(5, 3, 7, 1));
+        System.out.println("max-heap polls " + biggestFirst.poll() + " then " + biggestFirst.poll());
+
+        PriorityQueue<Ticket> kitchen = new PriorityQueue<>(
+                Comparator.comparingInt(Ticket::urgency).thenComparingInt(Ticket::seq));
+        int seq = 0;
+        kitchen.offer(new Ticket("toast", 2, seq++));
+        kitchen.offer(new Ticket("soup", 1, seq++));
+        kitchen.offer(new Ticket("salad", 2, seq++));
+        kitchen.offer(new Ticket("burger", 1, seq++));
+        kitchen.offer(new Ticket("cake", 3, seq++));
+        while (!kitchen.isEmpty()) {
+            System.out.println("cook " + kitchen.poll());
+        }
+    }
+}
+
+record Ticket(String dish, int urgency, int seq) {
+    @Override
+    public String toString() { return dish + " (urgency " + urgency + ", #" + seq + ")"; }
+}
+```
+
+```text
+printed: [1, 3, 2, 5, 4, 7]  (heap order, not sorted)
+peek: 1
+polled: 1 2 3 4 5 7
+max-heap polls 7 then 5
+cook soup (urgency 1, #1)
+cook burger (urgency 1, #3)
+cook toast (urgency 2, #0)
+cook salad (urgency 2, #2)
+cook cake (urgency 3, #4)
+```
+
+</Run>
+
+Check the printed line against the figure: it's the same heap, `[1, 3, 2, 5, 4, 7]`. Slot 0 holds the smallest, and each parent is no bigger than its children, but the array as a whole isn't sorted. In the kitchen, soup and burger share urgency 1, and the sequence number keeps them in the order they were ordered.
+
+Your own `Iterable`. A `Countdown` works its numbers out as it goes instead of storing them, and its iterator is an anonymous class that sees the outer object's `from` field. The for-each loop uses it exactly like a list.
+
+<Run title="4. Iterator and Iterable">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Countdown launch = new Countdown(5);
+        for (int n : launch) {
+            System.out.print(n + " ");
+        }
+        System.out.println("lift off!");
+
+        for (int n : launch) System.out.print(n);       // a fresh iterator: starts again
+        System.out.println();
+
+        Iterator<Integer> it = new Countdown(1).iterator();
+        System.out.println(it.next() + ", more? " + it.hasNext());
+        try {
+            it.next();
+        } catch (NoSuchElementException e) {
+            System.out.println("next() past the end: " + e.getMessage());
+        }
+
+        List<Integer> copy = new ArrayList<>();
+        new Countdown(3).forEach(copy::add);          // Iterable gives you forEach too
+        System.out.println("copied " + copy);
+    }
+}
+
+class Countdown implements Iterable<Integer> {
+    private final int from;
+
+    Countdown(int from) { this.from = from; }
+
+    @Override
+    public Iterator<Integer> iterator() {
+        return new Iterator<>() {
+            private int next = from;                   // each iterator keeps its own place
+
+            @Override
+            public boolean hasNext() { return next >= 1; }
+
+            @Override
+            public Integer next() {
+                if (!hasNext()) throw new NoSuchElementException("countdown finished");
+                return next--;
+            }
+        };
+    }
+}
+```
+
+```text
+5 4 3 2 1 lift off!
+54321
+1, more? false
+next() past the end: countdown finished
+copied [3, 2, 1]
+```
+
+</Run>
+
+`forEach` is a default method on `Iterable`, so `Countdown` got it free. `copy::add` is a method reference meaning "call `copy.add` with each number". The diamond on `new Iterator<>() ...` works with anonymous classes since Java 9.
+
+The `Collections` toolbox on a list of a week's coffee sales.
+
+<Run title="5. The Collections class">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> sales = new ArrayList<>();
+        Collections.addAll(sales, "latte", "tea", "latte", "mocha", "chai", "latte", "tea");
+        System.out.println("lattes sold: " + Collections.frequency(sales, "latte"));
+        System.out.println("max " + Collections.max(sales) + ", min " + Collections.min(sales)
+                + ", longest name " + Collections.max(sales, Comparator.comparingInt(String::length)));
+
+        List<Integer> days = new ArrayList<>(List.of(1, 2, 3, 4, 5, 6, 7));
+        Collections.rotate(days, 2);
+        System.out.println("rotated by 2: " + days);
+        Collections.reverse(days);
+        System.out.println("reversed:     " + days);
+        Collections.swap(days, 0, 6);
+        System.out.println("swapped ends: " + days);
+        Collections.sort(days);
+        System.out.println("sorted:       " + days);
+        System.out.println("binarySearch 5 -> index " + Collections.binarySearch(days, 5)
+                + ", 9 -> " + Collections.binarySearch(days, 9));
+
+        List<String> blank = Collections.nCopies(3, "-");
+        System.out.println("nCopies " + blank);
+        Collections.shuffle(days, new Random(42));
+        System.out.println("shuffled with seed 42: " + days);
+        System.out.println("nothing in common? " + Collections.disjoint(sales, List.of("water", "juice")));
+
+        List<String> readOnly = Collections.unmodifiableList(sales);
+        try {
+            readOnly.add("cake");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("unmodifiable view: no adding");
+        }
+    }
+}
+```
+
+```text
+lattes sold: 3
+max tea, min chai, longest name latte
+rotated by 2: [6, 7, 1, 2, 3, 4, 5]
+reversed:     [5, 4, 3, 2, 1, 7, 6]
+swapped ends: [6, 4, 3, 2, 1, 7, 5]
+sorted:       [1, 2, 3, 4, 5, 6, 7]
+binarySearch 5 -> index 4, 9 -> -8
+nCopies [-, -, -]
+shuffled with seed 42: [3, 7, 5, 1, 6, 4, 2]
+nothing in common? true
+unmodifiable view: no adding
+```
+
+</Run>
+
+`binarySearch` needs a sorted list. For a missing key it returns `-(insertion point) - 1`: 9 would go at index 7, so it returns -8. The negative answer tells you both "not here" and where it would go.
+
+Sequenced collections: one set of methods for five different classes. `reversed()` is a live view, and `addFirst` on a `LinkedHashSet` moves an element that's already there.
+
+<Run title="6. Sequenced collections">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> list = new ArrayList<>(List.of("tea", "latte", "mocha"));
+        Deque<String> deque = new ArrayDeque<>(list);
+        LinkedHashSet<String> linked = new LinkedHashSet<>(list);
+        TreeSet<String> tree = new TreeSet<>(list);
+        LinkedHashMap<String, Integer> prices = new LinkedHashMap<>();
+        prices.put("tea", 180);
+        prices.put("latte", 320);
+        prices.put("mocha", 350);
+
+        for (SequencedCollection<String> c : List.of(list, deque, linked, tree)) {
+            System.out.printf("%-14s first %-5s last %-5s reversed %s%n",
+                    c.getClass().getSimpleName(), c.getFirst(), c.getLast(), c.reversed());
+        }
+        System.out.println("LinkedHashMap  first " + prices.firstEntry() + " last " + prices.lastEntry()
+                + " reversed " + prices.reversed());
+
+        List<String> backwards = list.reversed();
+        backwards.addFirst("chai");                     // the front of the view is the end of list
+        System.out.println("list after adding to its reversed view: " + list);
+
+        linked.addFirst("mocha");                        // already there: moved to the front
+        prices.putFirst("latte", 330);                   // same for maps
+        System.out.println("moved to front: " + linked + " " + prices);
+
+        try {
+            tree.addFirst("americano");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("TreeSet decides its own order: addFirst refused");
+        }
+        System.out.println("removeLast from the deque: " + deque.removeLast() + ", left " + deque);
+    }
+}
+```
+
+```text
+ArrayList      first tea   last mocha reversed [mocha, latte, tea]
+ArrayDeque     first tea   last mocha reversed [mocha, latte, tea]
+LinkedHashSet  first tea   last mocha reversed [mocha, latte, tea]
+TreeSet        first latte last tea   reversed [tea, mocha, latte]
+LinkedHashMap  first tea=180 last mocha=350 reversed {mocha=350, latte=320, tea=180}
+list after adding to its reversed view: [tea, latte, mocha, chai]
+moved to front: [mocha, tea, latte] {latte=330, tea=180, mocha=350}
+TreeSet decides its own order: addFirst refused
+removeLast from the deque: mocha, left [tea, latte]
+```
+
+</Run>
+
+One loop handled a `List`, a `Deque` and two kinds of `Set` through the single type `SequencedCollection<String>`, which wasn't possible before Java 21. Adding "chai" to the *front* of the reversed view put it at the *end* of `list`, because the view is the same list read backwards.
+
+## <span class="sec-tag">The project</span>A print queue with priorities and an undo stack
+
+The school office has one printer. Jobs arrive with a priority (urgent, normal, low) and wait in a `PriorityQueue` that breaks ties by arrival order. Every submit and cancel is recorded on an undo stack, an `ArrayDeque`, so the office manager can take back a mistake. Printing can't be undone: paper is paper.
+
+<Run title="7. Print queue">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        PrintOffice office = new PrintOffice();
+        office.submit("Mahin", "timetable.pdf", 2, Priority.NORMAL);
+        office.submit("Ana", "exam-paper.pdf", 6, Priority.URGENT);
+        office.submit("Tom", "poster.png", 1, Priority.LOW);
+        office.submit("Nadia", "letters.docx", 4, Priority.NORMAL);
+        office.submit("Rafi", "fixtures.pdf", 3, Priority.URGENT);
+        office.showQueue();
+
+        office.printNext();
+        office.cancel("letters.docx");
+        office.submit("Tom", "poster-v2.png", 1, Priority.LOW);
+        office.showQueue();
+
+        office.undo();               // takes back the poster-v2 submit
+        office.undo();               // brings letters.docx back
+        office.showQueue();
+
+        while (office.printNext()) { }
+        office.undo();               // nothing left that can be undone
+        office.undo();
+    }
+}
+
+enum Priority { URGENT, NORMAL, LOW }       // declared order is the priority order
+
+record Job(int id, String owner, String file, int pages, Priority priority) {
+    @Override
+    public String toString() {
+        return String.format("#%d %-14s %-5s %d pp %s", id, file, owner, pages, priority);
+    }
+}
+
+sealed interface Action permits Submitted, Cancelled {}
+record Submitted(Job job) implements Action {}
+record Cancelled(Job job) implements Action {}
+
+class PrintOffice {
+    private final PriorityQueue<Job> queue = new PriorityQueue<>(
+            Comparator.comparing(Job::priority).thenComparingInt(Job::id));
+    private final Deque<Action> undo = new ArrayDeque<>();
+    private int nextId = 1;
+
+    void submit(String owner, String file, int pages, Priority p) {
+        Job job = new Job(nextId++, owner, file, pages, p);
+        queue.offer(job);
+        undo.push(new Submitted(job));
+    }
+
+    void cancel(String file) {
+        for (Job job : queue) {                     // O(n): the heap can't search by name
+            if (job.file().equals(file)) {
+                queue.remove(job);
+                undo.push(new Cancelled(job));
+                System.out.println("cancelled " + job);
+                return;
+            }
+        }
+        System.out.println("no job called " + file);
+    }
+
+    boolean printNext() {
+        Job job = queue.poll();
+        if (job == null) return false;
+        System.out.println("printing  " + job);
+        undo.removeIf(a -> a instanceof Submitted(Job j) && j.equals(job));   // can't unprint
+        return true;
+    }
+
+    void undo() {
+        Action last = undo.poll();
+        switch (last) {
+            case null -> System.out.println("undo: nothing to undo");
+            case Submitted(Job job) -> {
+                queue.remove(job);
+                System.out.println("undo: withdrew " + job.file());
+            }
+            case Cancelled(Job job) -> {
+                queue.offer(job);
+                System.out.println("undo: restored " + job.file());
+            }
+        }
+    }
+
+    void showQueue() {
+        PriorityQueue<Job> copy = new PriorityQueue<>(queue);   // poll a copy, keep the real one
+        int pages = 0;
+        System.out.println("--- queue (" + queue.size() + " jobs, undo depth " + undo.size() + ") ---");
+        while (!copy.isEmpty()) {
+            Job job = copy.poll();
+            pages += job.pages();
+            System.out.println("  " + job);
+        }
+        System.out.println("  " + pages + " pages waiting");
+    }
+}
+```
+
+```text
+--- queue (5 jobs, undo depth 5) ---
+  #2 exam-paper.pdf Ana   6 pp URGENT
+  #5 fixtures.pdf   Rafi  3 pp URGENT
+  #1 timetable.pdf  Mahin 2 pp NORMAL
+  #4 letters.docx   Nadia 4 pp NORMAL
+  #3 poster.png     Tom   1 pp LOW
+  16 pages waiting
+printing  #2 exam-paper.pdf Ana   6 pp URGENT
+cancelled #4 letters.docx   Nadia 4 pp NORMAL
+--- queue (4 jobs, undo depth 6) ---
+  #5 fixtures.pdf   Rafi  3 pp URGENT
+  #1 timetable.pdf  Mahin 2 pp NORMAL
+  #3 poster.png     Tom   1 pp LOW
+  #6 poster-v2.png  Tom   1 pp LOW
+  7 pages waiting
+undo: withdrew poster-v2.png
+undo: restored letters.docx
+--- queue (4 jobs, undo depth 4) ---
+  #5 fixtures.pdf   Rafi  3 pp URGENT
+  #1 timetable.pdf  Mahin 2 pp NORMAL
+  #4 letters.docx   Nadia 4 pp NORMAL
+  #3 poster.png     Tom   1 pp LOW
+  10 pages waiting
+printing  #5 fixtures.pdf   Rafi  3 pp URGENT
+printing  #1 timetable.pdf  Mahin 2 pp NORMAL
+printing  #4 letters.docx   Nadia 4 pp NORMAL
+printing  #3 poster.png     Tom   1 pp LOW
+undo: nothing to undo
+undo: nothing to undo
+```
+
+</Run>
+
+The interesting parts:
+
+- **The priority order comes from the enum.** `Comparator.comparing(Job::priority)` uses the enum's natural order, which is the order its constants are declared: `URGENT`, `NORMAL`, `LOW`. `thenComparingInt(Job::id)` breaks ties by arrival, because ids only go up.
+- **`showQueue` polls a copy.** `new PriorityQueue<>(queue)` copies the heap (and keeps its comparator), so polling the copy prints jobs in the order they'll print without emptying the real queue. Looping over `queue` directly would show heap order.
+- **The undo stack stores what happened, not how to undo it.** Each `Action` is a small record, and `undo` uses a pattern-matching `switch` (Objects 10) to decide what reversing it means. `case null` handles the empty stack, because `poll` returns `null` rather than throwing.
+- **Printing removes the matching `Submitted` action** with `removeIf`, since withdrawing a job that's already on paper makes no sense. The lambda uses a record pattern: "is this action a `Submitted` holding this very job?". `ArrayDeque.removeIf` is O(n), fine for an office's few dozen actions.
+- **Costs.** `submit` and `printNext` are O(log n) for the heap plus O(1) for the stack. `cancel` and undoing a submit are O(n), because a heap can only find its smallest element quickly. A real print server with thousands of jobs would also keep a `HashMap` from file name to job, to find it in O(1).
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You push 1, 2, 3 onto an ArrayDeque with push, then call pop twice. What do you get?", o:["1 then 2","3 then 2","3 then 1","2 then 3"], a:1, w:"push and pop both work at the head, so the deque is last in, first out: 3 comes off first, then 2."},
+{q:"A PriorityQueue<Integer> holds 4, 9, 1, 7. What does System.out.println(queue) show?", o:["[1, 4, 7, 9], always sorted","[9, 7, 4, 1]","The heap's array order, with 1 first but the rest not necessarily sorted","The order they were added: [4, 9, 1, 7]"], a:2, w:"toString walks the heap's array. Slot 0 is always the smallest, but a heap only orders parents against children, so the rest can look scrambled. Poll to get them in order."},
+{q:"Which method on an empty ArrayDeque returns null instead of throwing?", o:["remove()","element()","pop()","poll()"], a:3, w:"poll and peek return null for an empty queue; remove, element and pop throw NoSuchElementException."},
+{q:"What does a class need so that you can write for (Tile t : board)?", o:["It must extend ArrayList","It must implement Iterable<Tile>, with an iterator() method","It must implement Comparable<Tile>","It must have a public get(int) method"], a:1, w:"javac turns for-each into a call to iterator() followed by hasNext() and next(). Any Iterable works, including arrays, which are a special case built into the language."},
+{q:"list is an ArrayList [a, b, c]. What is list after list.reversed().addFirst(\"z\")?", o:["[z, a, b, c]","[a, b, c, z]","[c, b, a, z]","It throws UnsupportedOperationException"], a:1, w:"reversed() is a live view of the same list read backwards. The first position of the view is the last position of the list, so z is added at the end."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A palindrome checker with a deque
+
+Write `static boolean isPalindrome(String s)` that ignores everything except letters and ignores case. Put the letters into an `ArrayDeque<Character>`, then repeatedly compare `pollFirst()` with `pollLast()` until fewer than two remain. Test it on a few phrases.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Palindromes">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        for (String s : List.of("Racecar", "Never odd or even", "Was it a cat I saw?", "espresso", "")) {
+            System.out.println("\"" + s + "\" -> " + isPalindrome(s));
+        }
+    }
+
+    static boolean isPalindrome(String s) {
+        Deque<Character> letters = new ArrayDeque<>();
+        for (char c : s.toCharArray()) {
+            if (Character.isLetter(c)) letters.offerLast(Character.toLowerCase(c));
+        }
+        while (letters.size() > 1) {
+            if (!letters.pollFirst().equals(letters.pollLast())) return false;
+        }
+        return true;
+    }
+}
+```
+
+```text
+"Racecar" -> true
+"Never odd or even" -> true
+"Was it a cat I saw?" -> true
+"espresso" -> false
+"" -> true
+```
+
+</Run>
+
+Both ends are O(1) on an `ArrayDeque`, so the check is O(n). Note `.equals` rather than `==` on the two `Character` objects: `==` happens to work for small character codes, because `Character` caches them, but that's not a habit to build.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The three best scores, as they arrive
+
+A game reports scores one at a time. Keep only the three highest seen so far, using a `PriorityQueue<Integer>` of at most three elements: a min-heap, so the smallest of the three is on top and can be thrown out when a better score arrives. After each score print the current top three, best first.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Top three">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        PriorityQueue<Integer> best = new PriorityQueue<>();
+        for (int score : new int[] {420, 150, 980, 610, 75, 990, 610}) {
+            best.offer(score);
+            if (best.size() > 3) best.poll();           // drop the smallest of four
+            System.out.println("after " + score + ": " + bestFirst(best));
+        }
+    }
+
+    static List<Integer> bestFirst(PriorityQueue<Integer> heap) {
+        List<Integer> sorted = new ArrayList<>(heap);
+        sorted.sort(Comparator.reverseOrder());
+        return sorted;
+    }
+}
+```
+
+```text
+after 420: [420]
+after 150: [420, 150]
+after 980: [980, 420, 150]
+after 610: [980, 610, 420]
+after 75: [980, 610, 420]
+after 990: [990, 980, 610]
+after 610: [990, 980, 610]
+```
+
+</Run>
+
+Each score costs O(log 3), effectively constant, however many scores arrive, and the memory never grows past three. Keeping a min-heap to find the *largest* items feels backwards at first: the heap's top is the one you'd throw away next.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A staff rota you can loop over
+
+Write a class `Rota implements Iterable<String>` built from a list of staff names and a number of days. Its iterator returns lines like `"Day 1: Ana"`, cycling through the names. Use it in a for-each loop, then use `getFirst` and `getLast` on the staff list (a `List` is a `SequencedCollection`) to print who opens and who closes.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Rota">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> staff = List.of("Ana", "Tom", "Nadia");
+        Rota week = new Rota(staff, 7);
+        for (String line : week) {
+            System.out.println(line);
+        }
+        System.out.println("first on the list " + staff.getFirst() + ", last " + staff.getLast()
+                + ", backwards " + staff.reversed());
+    }
+}
+
+class Rota implements Iterable<String> {
+    private final List<String> staff;
+    private final int days;
+
+    Rota(List<String> staff, int days) {
+        if (staff.isEmpty()) throw new IllegalArgumentException("no staff");
+        this.staff = List.copyOf(staff);
+        this.days = days;
+    }
+
+    @Override
+    public Iterator<String> iterator() {
+        return new RotaIterator();
+    }
+
+    private class RotaIterator implements Iterator<String> {   // inner: sees staff and days
+        private int day = 1;
+
+        @Override
+        public boolean hasNext() { return day <= days; }
+
+        @Override
+        public String next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            String who = staff.get((day - 1) % staff.size());
+            return "Day " + day++ + ": " + who;
+        }
+    }
+}
+```
+
+```text
+Day 1: Ana
+Day 2: Tom
+Day 3: Nadia
+Day 4: Ana
+Day 5: Tom
+Day 6: Nadia
+Day 7: Ana
+first on the list Ana, last Nadia, backwards [Nadia, Tom, Ana]
+```
+
+</Run>
+
+The iterator is a private inner class, so it can read `staff` and `days` from the `Rota` that made it, the pattern from Objects 11. `List.copyOf` in the constructor means nobody can change the rota's staff list from outside after it's made.
+
+</details>
+</div>

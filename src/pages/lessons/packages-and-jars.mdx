@@ -1,0 +1,865 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Packages, the classpath and JARs"
+track: f
+module: f9
+meta: about 60 minutes · 5 programs · a multi-package project · 5-question quiz · 3 exercises
+lede: "Real Java programs are many files in many folders, shipped as one JAR. You'll learn how packages name classes and match folders, what import and static import really do, how the JVM finds classes on the classpath, how to compile a whole tree with javac, how to pack it into a runnable JAR with a manifest, and how javadoc comments become documentation. The project splits a café receipt program into three packages and ships it as a JAR."
+next:
+  href: lessons/debugging/
+  label: "Next: Reading errors and debugging"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Names that are also folders
+
+<Fig name="f9-packages" wide caption="The package <code>com.beanbar.menu</code> lives in the folder <code>com/beanbar/menu/</code>, in the source tree, in the compiled classes and inside the JAR. To run a class, the JVM turns its full name into a file path and looks for that file in each <b>classpath</b> entry in turn." />
+
+Three ideas carry this lesson:
+
+1. **A package is a family name for classes.** `Menu` in the package `com.beanbar.menu` is really called `com.beanbar.menu.Menu`. Two libraries can both have a class called `List` because their full names differ. `import` only saves you typing the long name.
+2. **The folders must match the package.** javac writes `com.beanbar.menu.Menu` to `com/beanbar/menu/Menu.class`, and the JVM looks for it there. Almost every "could not find or load main class" error is a mismatch between a name and a folder.
+3. **A JAR is a zip file of class folders plus a manifest.** The manifest can name the class with `main` and the other JARs it needs, so the whole program starts with `java -jar cafe.jar`.
+
+## <span class="sec-tag">The theory</span>Packages, imports, the classpath and JARs
+
+### Why packages exist
+
+Every class you've written so far lived in the **unnamed package** (also called the default package): no `package` line at the top. That's fine for one-file programs, but a real program has hundreds of classes, and the JDK alone has thousands. Packages solve three problems:
+
+- **Names.** The JDK has `java.util.List` (a list of values) and `java.awt.List` (a list box on a window). Packages let both exist.
+- **Organisation.** Related classes sit together: `java.time` for dates, `java.net.http` for HTTP. You can guess where to look.
+- **Access.** A class, method or field with no access modifier is **package-private**: visible inside its own package and nowhere else. That lets a package keep helpers to itself while showing the rest of the world a small public face.
+
+### Declaring a package
+
+The `package` line must be the first statement in the file, before any import:
+
+```java
+package com.beanbar.menu;
+
+public class Menu { ... }
+```
+
+The file must sit in a folder path that matches: `src/com/beanbar/menu/Menu.java`. Each dot is a folder. The class's **fully qualified name** is `com.beanbar.menu.Menu`, and that's the name the JVM uses for it everywhere.
+
+By convention, package names are all lower case and start with an internet domain you control, written backwards: `com.beanbar`, `org.apache.commons`, `io.github.mahin.games`. The reversed domain is only a way to make names unique worldwide; nothing checks it. Names starting with `java.` and `javax.` belong to the JDK.
+
+Classes in the unnamed package can't be imported by classes in a named package at all. As soon as a program grows past one folder, give everything a package.
+
+### import, and what it really does
+
+Without an import you can always use a class by its full name:
+
+```java
+java.time.LocalDate today = java.time.LocalDate.of(2025, 9, 16);
+```
+
+`import` tells the compiler which short names you mean, so you can write `LocalDate` instead:
+
+```java
+import java.time.LocalDate;     // single-type import: one class
+import java.util.*;             // on-demand (wildcard) import: every class in java.util
+```
+
+Four rules worth knowing:
+
+1. **`java.lang` is always imported.** That's why `String`, `Math`, `System` and `Integer` need no import.
+2. **Wildcards are not recursive.** `import java.util.*;` brings in `java.util.Scanner` but not `java.util.function.Function`. Sub-packages are separate packages that only share the start of a name.
+3. **When two wildcards offer the same name, that name is ambiguous**, and using it is a compile error. A single-type import beats any wildcard, which is how you settle the clash.
+4. **Imports cost nothing at run time.** They exist only for the compiler. The `.class` file contains full names only, and a wildcard import makes the program neither bigger nor slower. Many teams still prefer single-type imports, because they show exactly where each name comes from, and IDEs write them for you.
+
+Classes in the same package see each other without any import: `Main` in `com.beanbar.app` can use any other class in `com.beanbar.app` by its short name.
+
+### static import
+
+A normal import brings in a *type*. A **static import** brings in a type's *static members*, so you can use them without the class name:
+
+```java
+import static java.lang.Math.sqrt;    // one member
+import static java.lang.Math.*;       // all static members of Math
+
+double hyp = sqrt(3 * 3 + 4 * 4);     // instead of Math.sqrt(...)
+double area = PI * r * r;             // instead of Math.PI
+```
+
+Use it for constants and helpers that read naturally without their class, like `PI`, `max`, or test assertions such as `assertEquals`. Overused, it hides where names come from: a reader seeing `format(x)` can't tell which class's `format` it is. One trap: a static import never beats a method the class already has. `import static java.util.Arrays.toString;` fails as soon as you call `toString(a)`, because every class inherits `toString()` from `Object` and the compiler finds that one first.
+
+### import module (Java 25)
+
+Java 25 added a third kind: `import module java.base;` imports every public type in every package that the `java.base` module exports, which covers `java.util`, `java.io`, `java.time`, `java.nio.file` and the rest of its 58 packages at once. It's handy for scripts and teaching, and compact source files (lesson 1) get it automatically. In larger programs, explicit imports remain the norm. Modules themselves are the subject of the last Library lesson.
+
+### Access across packages
+
+| Modifier | Same class | Same package | Subclass in another package | Anywhere |
+|---|---|---|---|---|
+| `public` | yes | yes | yes | yes |
+| `protected` | yes | yes | yes | no |
+| none (package-private) | yes | yes | no | no |
+| `private` | yes | no | no | no |
+
+A top-level class is either `public` or package-private. That's why a file may hold only one `public` class, named after the file, while package-private helper classes can share the file. The Objects section takes access modifiers further; the project below shows the package-private row in action.
+
+### The classpath
+
+When you type `java com.beanbar.app.Main`, the JVM turns the name into the path `com/beanbar/app/Main.class` and searches for it in each entry of the **classpath**, in order. Entries are folders (the root of a package tree, not the folder holding the `.class` file) and JAR files:
+
+```shell
+java -cp out com.beanbar.app.Main                         # one folder
+java -cp out:lib/money.jar com.beanbar.app.Main           # macOS and Linux: entries joined with :
+java -cp "out;lib\money.jar" com.beanbar.app.Main         # Windows: joined with ;
+java -cp "out:lib/*" com.beanbar.app.Main                 # every JAR in lib (quote the *)
+```
+
+`-cp`, `-classpath` and `--class-path` all mean the same thing. With no `-cp` at all, the classpath is the current folder `.`, which is why `java Main` works when `Main.class` is right there. There is also a `CLASSPATH` environment variable; avoid it, because a forgotten setting quietly changes how every Java program on the machine finds its classes.
+
+The JDK's own classes (`java.lang.String` and the rest) don't come from the classpath; the JVM always knows where they are. The classpath is only for your classes and the libraries you add.
+
+### Compiling many files
+
+javac needs to see every class your code uses, either as a `.java` file to compile or as a `.class` file on the classpath. Three common ways to compile a whole tree:
+
+```shell
+javac -d out $(find src -name "*.java")         # list every file (macOS and Linux)
+javac -d out @sources.txt                       # an argument file: one path per line
+javac -d out --source-path src src/com/beanbar/app/Main.java   # javac finds the rest
+```
+
+`-d out` is the important part: it tells javac to write each class into the folder that matches its package, under `out`, instead of next to the source. Keeping sources and classes in separate trees is how every build tool works, and it means deleting `out` is a clean rebuild.
+
+`--source-path src` tells javac where the package tree starts, so when `Main` mentions `com.beanbar.menu.Menu` javac finds and compiles `src/com/beanbar/menu/Menu.java` too. Since Java 22 the launcher can do the same trick: `java src/com/beanbar/app/Main.java` compiles and runs a program spread over several packages, without a `.class` file in sight.
+
+### JAR files and manifests
+
+A **JAR** (Java ARchive) is a zip file holding a tree of `.class` files, any resource files (images, text, settings), and a text file called `META-INF/MANIFEST.MF`. Libraries are shipped as JARs, and so are most programs.
+
+```shell
+jar --create --file cafe.jar --main-class com.beanbar.app.Main -C out .
+jar cfe cafe.jar com.beanbar.app.Main -C out .      # the same, in the classic short form
+jar --list --file cafe.jar                           # or: jar tf cafe.jar
+java -jar cafe.jar latte
+```
+
+`-C out .` means "change into `out`, then add everything there", so the JAR's paths start at `com/`, exactly as a classpath entry must. The manifest is a list of `Name: value` lines. The ones you'll meet most:
+
+| Attribute | Means |
+|---|---|
+| `Manifest-Version: 1.0` | Added for you |
+| `Main-Class: com.beanbar.app.Main` | The class `java -jar` runs. Full name, no `.class` |
+| `Class-Path: lib/money.jar` | Other JARs to add to the classpath, separated by spaces, relative to this JAR's folder |
+
+`java -jar` uses the JAR and its `Class-Path` attribute *instead of* the classpath: any `-cp` you add is ignored. A library you need must be listed in the manifest, or packed into the same JAR (a "fat JAR", made by build tools in the Tools section).
+
+<Callout kind="warn">
+A manifest file you write by hand must end with a new line. The <code>jar</code> tool silently ignores a last line that has none, so a manifest ending in <code>Main-Class: com.beanbar.app.Main</code> with no Enter after it gives <code>no main manifest attribute</code> when you run the JAR. The project below shows the message.
+</Callout>
+
+### javadoc comments
+
+A comment that starts with `/**` (two stars) just before a class, method or field is a **documentation comment**. The `javadoc` tool turns them into the HTML pages you've seen for the JDK, and IDEs show them when you hover over a name.
+
+```java
+/**
+ * Formats a number of cents as a price.
+ *
+ * @param cents the amount in cents, for example {@code 320}
+ * @return the amount with two decimals, for example {@code "3.20"}
+ * @throws IllegalArgumentException if cents is negative
+ */
+public static String format(int cents) { ... }
+```
+
+The first sentence is the summary shown in lists, so make it complete on its own. Block tags start a line: `@param` for each parameter, `@return` for the result, `@throws` for exceptions the caller should expect. Inline tags sit inside text: `{@code x}` for code, `{@link Menu#find}` for a link to another class or method, and `{@return ...}` as a one-line summary and return description in one. Since Java 23 you can also write documentation comments in Markdown, starting each line with `///`.
+
+Document what a caller needs to know (what it does, what the arguments mean, what can go wrong), not how it works inside. Run `javadoc -d docs --source-path src -subpackages com.beanbar` and open `docs/index.html`.
+
+<Callout kind="cs">
+Java packages play the part of C# namespaces, and a JAR plays the part of an assembly. The big difference: a C# namespace is only a name and can be spread over any folders, while a Java package must match the folder path of its files. Java's package-private is the default when you write no modifier, close in spirit to C#'s <code>internal</code> but scoped to one package rather than a whole assembly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Names, imports and static imports
+
+The Run button can only send one file with no `package` line, so these programs live in the unnamed package and use the JDK's packages. First, full names work without any import, and `java.lang` needs none.
+
+<Run title="1. Full names and java.lang">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        // No imports at all: full names always work
+        int[] cups = {3, 1, 2};
+        java.util.Arrays.sort(cups);
+        System.out.println(java.util.Arrays.toString(cups));
+
+        java.time.LocalDate release = java.time.LocalDate.of(2025, 9, 16);
+        System.out.println("Java 25 came out on a " + release.getDayOfWeek());
+
+        // java.lang is imported for you
+        System.out.println(String.class.getName());
+        System.out.println(Math.class.getPackageName());
+
+        // every class knows its full name and package
+        System.out.println(java.util.Scanner.class.getName());
+        System.out.println(java.util.function.Function.class.getPackageName());
+        System.out.println("Main is in package [" + Main.class.getPackageName() + "]");
+    }
+}
+```
+
+```text
+[1, 2, 3]
+Java 25 came out on a TUESDAY
+java.lang.String
+java.lang
+java.util.Scanner
+java.util.function
+Main is in package []
+```
+
+</Run>
+
+`Main` is in the unnamed package, so its package name is the empty string. `java.util.function` is a separate package from `java.util`, which is why `import java.util.*;` doesn't reach `Function`.
+
+Two wildcard imports that both contain a `List` make the short name ambiguous. The compiler says so and lists both candidates.
+
+<Run title="2. A name clash" check="error">
+
+```java
+import java.util.*;
+import java.awt.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> drinks = new ArrayList<>();
+        drinks.add("latte");
+        System.out.println(drinks);
+    }
+}
+```
+
+```text
+Main.java:6: error: reference to List is ambiguous
+        List<String> drinks = new ArrayList<>();
+        ^
+  both class java.awt.List in java.awt and interface java.util.List in java.util match
+1 error
+```
+
+</Run>
+
+A single-type import wins over any wildcard, so one extra line settles it. If you also need the other `List`, use its full name.
+
+<Run title="3. Settling the clash">
+
+```java
+import java.util.*;
+import java.awt.*;
+import java.util.List;          // this List wins over both wildcards
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> drinks = new ArrayList<>();
+        drinks.add("latte");
+        drinks.add("mocha");
+        System.out.println(drinks + " is a " + drinks.getClass().getName());
+
+        // the other List, by its full name (just naming the class, no window opens)
+        System.out.println("The other one is " + java.awt.List.class.getName());
+        Point p = new Point(3, 4);   // java.awt.Point, still found by the wildcard
+        System.out.println("Point from java.awt: " + p.x + "," + p.y);
+    }
+}
+```
+
+```text
+[latte, mocha] is a java.util.ArrayList
+The other one is java.awt.List
+Point from java.awt: 3,4
+```
+
+</Run>
+
+Static imports let you drop the class name from static members. Compare the two formulas: the second reads like the maths it computes.
+
+<Run title="4. static import">
+
+```java
+import static java.lang.Math.PI;
+import static java.lang.Math.max;
+import static java.lang.Math.sqrt;
+import static java.util.Arrays.sort;
+
+public class Main {
+    public static void main(String[] args) {
+        double r = 4.0;
+        double long1 = Math.PI * r * r;
+        double short1 = PI * r * r;                  // same thing, via static import
+        System.out.printf("pizza area %.2f = %.2f%n", long1, short1);
+
+        System.out.println("diagonal of a 3x4 tray: " + sqrt(3 * 3 + 4 * 4));
+        System.out.println("bigger score: " + max(72, 85));
+
+        int[] queue = {5, 2, 9, 1};
+        sort(queue);                                 // Arrays.sort
+        System.out.println("first in sorted queue: " + queue[0]);
+    }
+}
+```
+
+```text
+pizza area 50.27 = 50.27
+diagonal of a 3x4 tray: 5.0
+bigger score: 85
+first in sorted queue: 1
+```
+
+</Run>
+
+Importing `sort` works because `Main` has no `sort` method of its own. Importing `Arrays.toString` the same way would fail, as the theory section explained, because `Object`'s `toString()` is found first.
+
+Java 25's module import brings in all of `java.base` in one line: lists, maps, dates, files and more, with no other imports.
+
+<Run title="5. import module (Java 25)">
+
+```java
+import module java.base;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> menu = new ArrayList<>(List.of("tea", "mocha", "latte"));
+        Collections.sort(menu);
+        Map<String, Integer> prices = new TreeMap<>(Map.of("tea", 180, "latte", 320));
+        LocalDate opening = LocalDate.of(2026, 3, 2);
+        Path file = Path.of("menu", "today.txt");
+
+        System.out.println(menu);
+        System.out.println(prices);
+        System.out.println(opening.getDayOfWeek() + " " + opening);
+        System.out.println(file.getFileName() + " in " + file.getParent());
+    }
+}
+```
+
+```text
+[latte, mocha, tea]
+{latte=320, tea=180}
+MONDAY 2026-03-02
+today.txt in menu
+```
+
+</Run>
+
+`List`, `ArrayList`, `Collections`, `Map`, `TreeMap`, `LocalDate` and `Path` come from four different packages, all exported by `java.base`. If you also imported `module java.desktop`, `List` would be ambiguous again, and a single-type import would settle it as before.
+
+## <span class="sec-tag">The project</span>Split a program into packages and ship it as a JAR
+
+The Bean Bar prints a receipt for the drinks named on the command line. It's split into three packages: `util` for money helpers, `menu` for the drinks, and `app` for the program itself. Everything below was really run on JDK 25 on Linux; on Windows, swap `:` for `;` in classpaths and use `@sources.txt` instead of `$(find ...)`.
+
+```shell
+$ find src -name "*.java" | sort
+src/com/beanbar/app/Main.java
+src/com/beanbar/menu/Drink.java
+src/com/beanbar/menu/Menu.java
+src/com/beanbar/util/Money.java
+```
+
+**`src/com/beanbar/util/Money.java`** holds prices as whole cents, so totals never pick up rounding errors (lesson 2's lesson about `double` and money):
+
+```java
+package com.beanbar.util;
+
+/**
+ * Helpers for prices kept as whole cents, so sums never pick up rounding errors.
+ */
+public final class Money {
+    /** The tax rate added to every bill, in percent. */
+    public static final int TAX_PERCENT = 5;
+
+    private Money() { }   // only static methods: nobody needs a Money object
+
+    /**
+     * Formats a number of cents as a price.
+     *
+     * @param cents the amount in cents, for example {@code 320}
+     * @return the amount with two decimals, for example {@code "3.20"}
+     */
+    public static String format(int cents) {
+        return String.format("%d.%02d", cents / 100, cents % 100);
+    }
+
+    /**
+     * Works out the tax on an amount, rounded to the nearest cent.
+     *
+     * @param cents the amount before tax
+     * @return the tax in cents
+     */
+    public static int tax(int cents) {
+        return (cents * TAX_PERCENT + 50) / 100;
+    }
+}
+```
+
+**`src/com/beanbar/menu/Drink.java`** and **`Menu.java`** share the `menu` package. `normalise` has no access modifier, so it's package-private: `Menu` can use it, `Main` can't.
+
+```java
+package com.beanbar.menu;
+
+/**
+ * One drink on the menu.
+ */
+public class Drink {
+    private final String name;
+    private final int cents;
+
+    /**
+     * Creates a drink.
+     *
+     * @param name  the name customers order by
+     * @param cents the price in cents
+     */
+    public Drink(String name, int cents) {
+        this.name = name;
+        this.cents = cents;
+    }
+
+    /** {@return the drink's name} */
+    public String name() { return name; }
+
+    /** {@return the price in cents} */
+    public int cents() { return cents; }
+}
+```
+
+```java
+package com.beanbar.menu;
+
+/**
+ * The drinks the Bean Bar sells today.
+ */
+public class Menu {
+    private static final Drink[] DRINKS = {
+        new Drink("espresso", 250), new Drink("latte", 320),
+        new Drink("mocha", 360), new Drink("tea", 180)
+    };
+
+    private Menu() { }   // nothing to create: everything is static
+
+    /**
+     * Looks a drink up by name, ignoring case and spaces.
+     *
+     * @param name what the customer asked for
+     * @return the drink, or {@code null} if it isn't on the menu
+     */
+    public static Drink find(String name) {
+        String wanted = normalise(name);
+        for (Drink d : DRINKS) {
+            if (d.name().equals(wanted)) return d;
+        }
+        return null;
+    }
+
+    // no modifier: package-private, usable only inside com.beanbar.menu
+    static String normalise(String text) {
+        return text.strip().toLowerCase();
+    }
+}
+```
+
+**`src/com/beanbar/app/Main.java`** imports the two `menu` classes and static-imports the two `Money` helpers:
+
+```java
+package com.beanbar.app;
+
+import com.beanbar.menu.Drink;
+import com.beanbar.menu.Menu;
+
+import static com.beanbar.util.Money.format;
+import static com.beanbar.util.Money.tax;
+
+/**
+ * Prints a receipt for the drinks named on the command line.
+ */
+public class Main {
+    private Main() { }
+
+    /**
+     * Prints the receipt.
+     *
+     * @param args the names of the drinks ordered
+     */
+    public static void main(String[] args) {
+        if (args.length == 0) {
+            System.err.println("Usage: java com.beanbar.app.Main <drink>...");
+            System.exit(2);
+        }
+        int subtotal = 0;
+        for (String word : args) {
+            Drink d = Menu.find(word);
+            if (d == null) {
+                System.out.printf("%-10s not on the menu%n", word);
+                continue;
+            }
+            System.out.printf("%-10s %6s%n", d.name(), format(d.cents()));
+            subtotal += d.cents();
+        }
+        int t = tax(subtotal);
+        System.out.printf("%-10s %6s%n%-10s %6s%n", "tax", format(t), "TOTAL", format(subtotal + t));
+    }
+}
+```
+
+### Step 1: compile the tree and run it
+
+```shell
+$ javac -d out $(find src -name "*.java")
+$ find out -name "*.class" | sort
+out/com/beanbar/app/Main.class
+out/com/beanbar/menu/Drink.class
+out/com/beanbar/menu/Menu.class
+out/com/beanbar/util/Money.class
+$ java -cp out com.beanbar.app.Main latte mocha flatwhite Tea
+latte        3.20
+mocha        3.60
+flatwhite  not on the menu
+tea          1.80
+tax          0.43
+TOTAL        9.03
+```
+
+`-d out` built the same folder shape as `src`. Now the two classic mistakes: using the short name, and forgetting the classpath. Both give the same message, because in both cases the JVM can't find the file it's looking for.
+
+```shell
+$ java -cp out Main latte
+Error: Could not find or load main class Main
+Caused by: java.lang.ClassNotFoundException: Main
+$ java com.beanbar.app.Main latte
+Error: Could not find or load main class com.beanbar.app.Main
+Caused by: java.lang.ClassNotFoundException: com.beanbar.app.Main
+```
+
+The first looked for `Main.class` at the top of `out`. The second had no `-cp`, so it searched the current folder for `com/beanbar/app/Main.class` and found nothing. Compiling `Main.java` on its own fails too, with 11 errors starting `package com.beanbar.menu does not exist`, because javac was given neither the other sources nor a `--source-path`.
+
+And the package-private rule, enforced by the compiler. With `Main` changed to call `Menu.normalise(word)`:
+
+```shell
+$ javac -d out $(find src -name "*.java")
+src/com/beanbar/app/Main.java:27: error: normalise(String) is not public in Menu; cannot be accessed from outside package
+            Drink d = Menu.find(Menu.normalise(word));
+                                    ^
+1 error
+```
+
+Since Java 22, the source launcher handles the whole tree too, with no `out` folder:
+
+```shell
+$ java src/com/beanbar/app/Main.java mocha
+mocha        3.60
+tax          0.18
+TOTAL        3.78
+```
+
+### Step 2: one runnable JAR
+
+```shell
+$ jar --create --file cafe.jar --main-class com.beanbar.app.Main -C out .
+$ jar --list --file cafe.jar
+META-INF/
+META-INF/MANIFEST.MF
+com/
+com/beanbar/
+com/beanbar/app/
+com/beanbar/app/Main.class
+com/beanbar/menu/
+com/beanbar/menu/Drink.class
+com/beanbar/menu/Menu.class
+com/beanbar/util/
+com/beanbar/util/Money.class
+$ unzip -p cafe.jar META-INF/MANIFEST.MF
+Manifest-Version: 1.0
+Created-By: 25.0.5.1 (Ubuntu)
+Main-Class: com.beanbar.app.Main
+
+$ java -jar cafe.jar espresso latte
+espresso     2.50
+latte        3.20
+tax          0.29
+TOTAL        5.99
+```
+
+The whole program is a 3,463-byte file that anyone with Java 25 can run. `--main-class` wrote the `Main-Class` line for you; `Created-By` records the JDK that built it.
+
+### Step 3: a library JAR and a manifest of your own
+
+Real programs use libraries. Pretend `Money` is a library shared by several programs: put it in its own JAR and write a manifest that points to it.
+
+```shell
+$ mkdir lib && jar --create --file lib/money.jar -C out com/beanbar/util
+$ cat manifest.txt
+Main-Class: com.beanbar.app.Main
+Class-Path: lib/money.jar
+$ jar --create --file app.jar --manifest manifest.txt -C out com/beanbar/app -C out com/beanbar/menu
+$ jar --list --file app.jar
+META-INF/
+META-INF/MANIFEST.MF
+com/beanbar/app/
+com/beanbar/app/Main.class
+com/beanbar/menu/
+com/beanbar/menu/Drink.class
+com/beanbar/menu/Menu.class
+$ java -jar app.jar mocha
+mocha        3.60
+tax          0.18
+TOTAL        3.78
+$ java -cp app.jar:lib/money.jar com.beanbar.app.Main tea
+tea          1.80
+tax          0.09
+TOTAL        1.89
+```
+
+`app.jar` holds no `Money` class, yet it runs, because its manifest adds `lib/money.jar` to the classpath. The last command does the same by hand with `-cp`. Now move the library away and see what a missing dependency looks like:
+
+```shell
+$ mv lib lib-away
+$ java -jar app.jar mocha; echo "exit $?"
+Exception in thread "main" java.lang.NoClassDefFoundError: com/beanbar/util/Money
+	at com.beanbar.app.Main.main(Main.java:32)
+Caused by: java.lang.ClassNotFoundException: com.beanbar.util.Money
+	at java.base/jdk.internal.loader.BuiltinClassLoader.loadClass(BuiltinClassLoader.java:580)
+	at java.base/java.lang.ClassLoader.loadClass(ClassLoader.java:490)
+	... 1 more
+exit 1
+```
+
+The program started fine: classes are loaded only when first used. It got as far as line 32, the first call to `format`, and only then went looking for `Money`. `NoClassDefFoundError` means "this class was there when the code was compiled but is missing now". That timing is why a missing JAR can hide until some rarely used feature runs.
+
+Two more things we really saw while building this. A manifest saved without a final new line lost its last line, `Main-Class`, without any warning:
+
+```shell
+$ java -jar nonl.jar tea; echo "exit $?"
+no main manifest attribute, in nonl.jar
+exit 1
+```
+
+And with a manifest that has no `Class-Path`, adding the library with `-cp` doesn't help, because `java -jar` ignores `-cp`:
+
+```shell
+$ java -cp lib/money.jar -jar app2.jar tea
+Exception in thread "main" java.lang.NoClassDefFoundError: com/beanbar/util/Money
+	at com.beanbar.app.Main.main(Main.java:32)
+```
+
+### Step 4: the documentation
+
+```shell
+$ javadoc -quiet -d docs --source-path src -subpackages com.beanbar; echo "exit $?"
+exit 0
+$ ls docs | head -5
+allclasses-index.html
+allpackages-index.html
+com
+constant-values.html
+element-list
+```
+
+Open `docs/index.html` and you get the same kind of pages as the JDK's own API documentation, with a page per class and a search box. Our first javadoc run printed five warnings, and they explain the small extras in the files above. `/** @return the drink's name */` gave `warning: no main description`, because a comment that is only a block tag has no summary sentence; `{@return the drink's name}` provides both. And `Main` and `Menu` each gave `warning: use of default constructor, which does not provide a comment`: javac adds an invisible public constructor to a class that has none (you saw it with `javap` in lesson 1), and javadoc wanted it documented. A `private` constructor fixes that and also stops anyone writing `new Menu()`, which makes no sense for a class with only static members.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A file starts with package com.beanbar.menu; and declares public class Menu. Where must the file be?", o:["Anywhere, as long as it is called Menu.java","In a folder path ending com/beanbar/menu/, named Menu.java","In a folder called com.beanbar.menu","Inside a JAR"], a:1, w:"Each part of the package name is a folder. javac -d writes the class to com/beanbar/menu/Menu.class and the JVM looks for it there, so source files follow the same layout."},
+{q:"Does import java.util.*; let you use java.util.function.Function by its short name?", o:["Yes, wildcards include sub-packages","Only with -cp","No, java.util.function is a separate package","Only in Java 25"], a:2, w:"Packages aren't nested in Java's eyes: java.util.function only shares the start of its name with java.util. You need import java.util.function.Function; or import java.util.function.*;"},
+{q:"What does import cost at run time?", o:["Nothing: the class file contains only full names","Each wildcard import loads the whole package","It slows down the first call to each class","It makes the JAR larger"], a:0, w:"Imports are a compile-time shorthand. javac writes full names such as java/util/List into the class file, so import style has no effect on speed or size."},
+{q:"You run java -cp lib/extra.jar -jar app.jar. Is lib/extra.jar on the classpath?", o:["Yes, -cp is always used","Only if it is listed in app.jar's manifest Class-Path","Only on Windows","Yes, but only after app.jar"], a:1, w:"With -jar, the JVM uses the JAR and its manifest's Class-Path, and ignores -cp and the CLASSPATH variable."},
+{q:"java -cp out Main fails with ClassNotFoundException: Main, although out/com/beanbar/app/Main.class exists. What is the fix?", o:["Recompile with -Xlint","Use the full name: java -cp out com.beanbar.app.Main","Rename the file to Main.jar","Add .class: java -cp out Main.class"], a:1, w:"A class in a package must be named in full. The JVM turns com.beanbar.app.Main into com/beanbar/app/Main.class and finds it under out."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Where would the JVM look?
+
+Write a method `static String classFile(String fullName)` that turns a fully qualified class name into the path the JVM searches for inside each classpath entry, for example `com.beanbar.menu.Menu` into `com/beanbar/menu/Menu.class`. Also write `packageOf` and `simpleName`, and print all three for a few names, including one in the unnamed package. Check two of them against `getName()` and `getPackageName()` of real JDK classes.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Class file paths">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] names = {"com.beanbar.menu.Menu", "java.util.Scanner", "Main",
+                          "java.util.function.Function"};
+        for (String n : names) {
+            System.out.printf("%-28s package [%s], class %s%n    -> %s%n",
+                    n, packageOf(n), simpleName(n), classFile(n));
+        }
+        System.out.println(packageOf(java.util.Scanner.class.getName())
+                .equals(java.util.Scanner.class.getPackageName()));
+        System.out.println(packageOf(Main.class.getName())
+                .equals(Main.class.getPackageName()));
+    }
+
+    static String classFile(String fullName) {
+        return fullName.replace('.', '/') + ".class";
+    }
+
+    static String packageOf(String fullName) {
+        int dot = fullName.lastIndexOf('.');
+        return dot < 0 ? "" : fullName.substring(0, dot);   // no dot: unnamed package
+    }
+
+    static String simpleName(String fullName) {
+        return fullName.substring(fullName.lastIndexOf('.') + 1);
+    }
+}
+```
+
+```text
+com.beanbar.menu.Menu        package [com.beanbar.menu], class Menu
+    -> com/beanbar/menu/Menu.class
+java.util.Scanner            package [java.util], class Scanner
+    -> java/util/Scanner.class
+Main                         package [], class Main
+    -> Main.class
+java.util.function.Function  package [java.util.function], class Function
+    -> java/util/function/Function.class
+true
+true
+```
+
+</Run>
+
+`lastIndexOf` returns `-1` when there is no dot, so `simpleName` gets the whole string from index 0. (Nested classes have a `$` in their file names, such as `Outer$Inner.class`; you'll meet them in the Objects section.)
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Document a class
+
+Write a small class `Temperature` (after `Main`, without `public`) with two static methods, `toFahrenheit(double celsius)` and `isFreezing(double celsius)`, and a constant `ABSOLUTE_ZERO`. Give the class, both methods and the constant proper javadoc comments: a summary sentence, `@param`, `@return`, and `{@code}` for code. Call the methods from `main`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A documented class">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        double[] readings = {-5.0, 0.0, 21.5, 100.0};
+        for (double c : readings) {
+            System.out.printf("%6.1f C = %6.1f F%s%n", c, Temperature.toFahrenheit(c),
+                    Temperature.isFreezing(c) ? "  (freezing)" : "");
+        }
+        System.out.println("Absolute zero: " + Temperature.ABSOLUTE_ZERO + " C");
+    }
+}
+
+/**
+ * Conversions for temperatures given in degrees Celsius.
+ * All methods are static; there is nothing to create.
+ */
+final class Temperature {
+    /** The lowest possible temperature, in degrees Celsius. */
+    static final double ABSOLUTE_ZERO = -273.15;
+
+    private Temperature() { }
+
+    /**
+     * Converts a temperature from Celsius to Fahrenheit.
+     *
+     * @param celsius the temperature in degrees Celsius
+     * @return the same temperature in degrees Fahrenheit, for example
+     *         {@code 212.0} for {@code 100.0}
+     */
+    static double toFahrenheit(double celsius) {
+        return celsius * 9 / 5 + 32;
+    }
+
+    /**
+     * Tells whether water freezes at this temperature.
+     *
+     * @param celsius the temperature in degrees Celsius
+     * @return {@code true} at or below 0 degrees
+     */
+    static boolean isFreezing(double celsius) {
+        return celsius <= 0;
+    }
+}
+```
+
+```text
+  -5.0 C =   23.0 F  (freezing)
+   0.0 C =   32.0 F  (freezing)
+  21.5 C =   70.7 F
+ 100.0 C =  212.0 F
+Absolute zero: -273.15 C
+```
+
+</Run>
+
+javadoc documents only `public` and `protected` members by default, so in a real package you'd make `Temperature` and its methods `public` (in a file of their own) and run `javadoc` on it. `-package` or `-private` include the rest.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Tidy up with imports
+
+This program works, but every line repeats a package or class name. Rewrite it with normal imports for the types and static imports for the `Math` helpers, so that `main` contains no package names and no `Math.` at all. The output must stay the same.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        java.util.List<Integer> scores = new java.util.ArrayList<>(java.util.List.of(72, 85, 64));
+        java.util.Collections.sort(scores);
+        double avg = (scores.get(0) + scores.get(1) + scores.get(2)) / 3.0;
+        System.out.println(scores + " average " + Math.round(avg) + ", spread " + Math.abs(64 - 85)
+                + ", best " + Math.max(scores.get(2), 90));
+    }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tidied with imports">
+
+```java
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+import static java.lang.Math.abs;
+import static java.lang.Math.max;
+import static java.lang.Math.round;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> scores = new ArrayList<>(List.of(72, 85, 64));
+        Collections.sort(scores);
+        double avg = (scores.get(0) + scores.get(1) + scores.get(2)) / 3.0;
+        System.out.println(scores + " average " + round(avg) + ", spread " + abs(64 - 85)
+                + ", best " + max(scores.get(2), 90));
+    }
+}
+```
+
+```text
+[64, 72, 85] average 74, spread 21, best 90
+```
+
+</Run>
+
+Six import lines for one short method may feel like a lot, but in a real file the imports are written once and folded away by the IDE, and every use below them gets shorter. `import java.util.*;` would also work here; for `Math`, `import static java.lang.Math.*;` would too.
+
+</details>
+</div>

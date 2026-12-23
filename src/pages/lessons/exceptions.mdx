@@ -1,0 +1,797 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Exceptions"
+track: o
+module: o12
+meta: about 65 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Java reports every kind of failure, from a typo in user input to a missing file to a bug in your own code, by throwing an exception. You'll learn the Throwable hierarchy, the difference between checked and unchecked exceptions, try, catch and finally, multi-catch, try-with-resources and AutoCloseable, how to write your own exceptions and chain their causes, and when not to throw at all. The project is an input reader that survives anything a user, or the end of the input, can throw at it."
+next:
+  href: lessons/generics/
+  label: "Next: Generics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>The family of things you can throw
+
+<Fig name="o12-throwable" wide caption="Every exception is an object whose class extends <b>Throwable</b>. <b>Errors</b> mean the JVM is in trouble. <b>Exceptions</b> are checked, so the compiler makes you catch or declare them, except for <b>RuntimeException</b> and its subclasses, which are unchecked and usually mean a bug or a bad argument." />
+
+Three ideas carry this lesson:
+
+1. **An exception is an object that travels up the call stack.** `throw` stops the current method at once. The JVM then leaves method after method, outwards, until it finds a `catch` that fits. If none does, the thread ends and you see a stack trace.
+2. **Checked exceptions are part of a method's contract.** If a method can fail for reasons outside the program's control, such as a missing file, it says so with `throws IOException`, and javac makes every caller either handle it or pass it on. Unchecked exceptions (`RuntimeException` and `Error`) don't need declaring, because they usually mean a mistake in the code.
+3. **Clean-up must happen whatever goes wrong.** `finally` and, better, **try-with-resources** guarantee that files, connections and other resources get closed whether the code finished, returned early or threw.
+
+## <span class="sec-tag">The theory</span>Throwing, catching and cleaning up
+
+### What happens when something is thrown
+
+```java
+static int perCup(int ml, int cups) {
+    if (cups <= 0) throw new IllegalArgumentException("cups must be positive: " + cups);
+    return ml / cups;
+}
+```
+
+`throw` takes an exception object, usually made right there with `new`. The method ends immediately: nothing after the `throw` runs, and no value is returned. The JVM looks for a matching `catch` in this method, then in its caller, then in *its* caller, unwinding the stack one method at a time. If it reaches the top of the thread with no match, the thread dies and the JVM prints the exception's class, message and **stack trace**; if that thread was `main` and no others are running, the program ends with exit code 1.
+
+Every `Throwable` carries four things: a **message** (`getMessage()`), a **stack trace** recorded when it was created, an optional **cause** (`getCause()`), and a list of **suppressed** exceptions (more on those below).
+
+### The hierarchy
+
+| Branch | Checked? | Means | Examples |
+|---|---|---|---|
+| `Error` | no | the JVM or the program is broken beyond repair | `OutOfMemoryError`, `StackOverflowError`, `AssertionError` |
+| `RuntimeException` | no | a bug, or an argument or state that should never have happened | `NullPointerException`, `IllegalArgumentException`, `IllegalStateException`, `ArithmeticException`, `IndexOutOfBoundsException`, `NumberFormatException` |
+| other `Exception`s | **yes** | something outside the code failed and a caller may be able to recover | `IOException`, `FileNotFoundException`, `InterruptedException` |
+
+### Checked vs unchecked
+
+For a **checked** exception, javac enforces the *catch or declare* rule. Any code that can throw one must either catch it or list it in its method's `throws` clause:
+
+```java
+static String loadMenu() throws IOException {         // declare: my caller deals with it
+    return Files.readString(Path.of("menu.txt"));
+}
+
+static String loadMenuOrDefault() {
+    try {
+        return Files.readString(Path.of("menu.txt"));
+    } catch (IOException e) {                           // catch: I deal with it
+        return "tea, coffee";
+    }
+}
+```
+
+Why have both kinds? The idea is that a missing file or a dropped connection is a normal part of life that a careful program should plan for, so the compiler reminds you. A `NullPointerException` or a bad index, on the other hand, is a bug: the fix is to change the code, not to wrap every line in `try`. So those are unchecked.
+
+Checked exceptions are one of Java's most argued-about features. They make failure visible in method signatures, but they get in the way when you pass code around as lambdas (lesson l5), and they tempt people into catching and ignoring. Many modern libraries throw only unchecked exceptions, and the JDK offers `UncheckedIOException` to wrap an `IOException` when a checked one doesn't fit.
+
+### try, catch and finally
+
+```java
+try {
+    // code that may throw
+} catch (NumberFormatException e) {
+    // runs only if that type (or a subclass) was thrown
+} catch (IllegalArgumentException e) {
+    // a broader type, so it must come later
+} finally {
+    // always runs: after the try, after a catch, even after return
+}
+```
+
+The catch clauses are checked **top to bottom** and the first one whose type fits handles the exception. Because `NumberFormatException` is a subclass of `IllegalArgumentException`, putting the broader one first would make the second unreachable, and javac refuses: *exception NumberFormatException has already been caught*.
+
+`finally` runs no matter how the block ends: normally, by an exception (caught or not), or by `return`, `break` or `continue`. Only `System.exit` or the JVM itself dying stops it. Never `return` from a `finally` block: it silently throws away any exception that was on its way out, and `-Xlint` warns *finally clause cannot complete normally*.
+
+### Multi-catch
+
+When several exceptions get the same treatment, list them in one clause with `|`:
+
+```java
+catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+    System.out.println("badly formed: " + e.getMessage());
+}
+```
+
+The variable `e` is implicitly final, and its type is the closest common superclass. The alternatives can't be subclasses of each other (that would be pointless), and javac says so. If you don't need the exception object at all, Java 22's unnamed variable says so clearly: `catch (NumberFormatException _)`.
+
+### try-with-resources and AutoCloseable
+
+A **resource** is anything that must be closed: a file, a socket, a database connection. Before Java 7, closing one correctly took a `finally` block with null checks and a nested `try`. Now you declare it in brackets after `try`:
+
+```java
+try (BufferedReader in = Files.newBufferedReader(path);
+     BufferedWriter out = Files.newBufferedWriter(copy)) {
+    ...
+}   // out.close(), then in.close(), however the block ends
+```
+
+The rules:
+
+- Any object whose class implements `AutoCloseable` (one method, `void close() throws Exception`) can go in the brackets. `Closeable`, which most I/O classes implement, is a sub-interface whose `close` throws only `IOException`.
+- Resources are closed automatically in **reverse order** of opening, *before* any `catch` or `finally` of the same statement runs.
+- If the body throws and then `close()` throws too, the body's exception wins and the one from `close()` is attached to it as **suppressed** (`getSuppressed()`). Nothing is lost, unlike the old `finally` style where the second exception replaced the first.
+- Since Java 9 you can name an existing effectively final variable: `try (reader) { ... }`.
+
+### Writing your own exceptions
+
+Use the standard exceptions when they fit: `IllegalArgumentException` for a bad argument, `IllegalStateException` for "not now" (like adding to a paid order), `NullPointerException` via `Objects.requireNonNull`, `UnsupportedOperationException`, `IndexOutOfBoundsException`. Write your own when callers need to **tell your failure apart** from others and react to it specifically:
+
+```java
+class InputException extends Exception {                // checked
+    InputException(String message) { super(message); }
+    InputException(String message, Throwable cause) { super(message, cause); }
+}
+
+class NoMoreInputException extends InputException { ... }   // a more specific kind
+```
+
+Extend `Exception` for a checked one, `RuntimeException` for unchecked. Give it the two usual constructors, and a name ending in `Exception` that says what went wrong.
+
+### Chaining causes
+
+When a low-level failure makes a high-level operation fail, throw an exception that makes sense at the higher level, and pass the original as its **cause**:
+
+```java
+try {
+    price = Integer.parseInt(parts[1]);
+} catch (NumberFormatException e) {
+    throw new MenuException("bad price on line " + lineNo, e);   // keep e!
+}
+```
+
+The stack trace then shows both, the second under a `Caused by:` line. The caller sees a meaningful "the menu is broken" message, and the person debugging still sees exactly which line and which number. Dropping the cause is one of the most common ways to make a bug hard to find.
+
+### When not to throw, and not to catch
+
+- **Don't use exceptions for ordinary control flow.** If bad input is expected, as it is whenever a human types, check it and loop; don't throw and catch for every typo in tight code. Creating an exception records the whole stack, which is far slower than an `if`.
+- **Don't swallow.** An empty `catch {}` hides the problem and the program carries on in a broken state. At the very least, log it or rethrow it.
+- **Don't catch what you can't handle.** Catching `Exception` or `Throwable` in the middle of your code also catches bugs you never meant to hide. Catch broadly only at the very top: in `main`, a request handler or a game loop, to report and carry on.
+- **Don't catch `Error`s** such as `OutOfMemoryError`: there's rarely anything sensible left to do.
+- **Do fail fast on bugs.** Check arguments at the start of a method and throw `IllegalArgumentException` straight away, with a message that says what was wrong and what the value was.
+
+<Callout kind="core">
+A <code>try</code> block costs nothing while nothing is thrown. javac doesn't add instructions to it; it writes an <b>exception table</b> beside the method's bytecode, listing "if something of type X is thrown between instruction 4 and instruction 17, jump to instruction 20". Only when a <code>throw</code> happens does the JVM search that table, then the caller's, and so on. The expensive part is making the exception: its constructor calls <code>fillInStackTrace</code>, which walks every frame of the stack. That's one more reason to keep exceptions for exceptional cases. <code>javap -c</code> prints the table under each method that has one.
+</Callout>
+
+## <span class="sec-tag">The code</span>Exceptions at work
+
+Follow the order of the lines. Each call goes through `try`, at most one `catch`, then `finally`, and then carries on after the whole statement.
+
+<Run title="1. try, catch and finally">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        pour("4");
+        pour("zero");
+        pour("0");
+    }
+
+    static void pour(String text) {
+        System.out.println("pour into " + text + " cups:");
+        try {
+            int cups = Integer.parseInt(text);
+            System.out.println("  each gets " + 600 / cups + " ml");
+        } catch (NumberFormatException e) {
+            System.out.println("  not a number: " + e.getMessage());
+        } catch (ArithmeticException e) {
+            System.out.println("  can't share between zero cups");
+        } finally {
+            System.out.println("  finally: wipe the counter");
+        }
+        System.out.println("  carry on");
+    }
+}
+```
+
+```text
+pour into 4 cups:
+  each gets 150 ml
+  finally: wipe the counter
+  carry on
+pour into zero cups:
+  not a number: For input string: "zero"
+  finally: wipe the counter
+  carry on
+pour into 0 cups:
+  can't share between zero cups
+  finally: wipe the counter
+  carry on
+```
+
+</Run>
+
+Nobody catches this one. It leaves `perCup`, then `takeOrder`, then `main`, and the stack trace lists those three methods, newest first, with their line numbers. The last line of `main` never runs.
+
+<Run title="2. An exception travels up the stack">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        takeOrder(3);
+        takeOrder(-1);
+        System.out.println("never printed");
+    }
+
+    static void takeOrder(int cups) {
+        System.out.println("order for " + cups + " cups: " + perCup(600, cups) + " ml each");
+    }
+
+    static int perCup(int ml, int cups) {
+        if (cups <= 0) {
+            throw new IllegalArgumentException("cups must be positive, was " + cups);
+        }
+        return ml / cups;
+    }
+}
+```
+
+```text
+order for 3 cups: 200 ml each
+Exception in thread "main" java.lang.IllegalArgumentException: cups must be positive, was -1
+	at Main.perCup(Main.java:14)
+	at Main.takeOrder(Main.java:9)
+	at Main.main(Main.java:4)
+```
+
+</Run>
+
+`Files.readString` declares `throws IOException`, a checked exception. Call it without catching or declaring and the program doesn't compile. (It isn't run here at all: the compiler stops it first.)
+
+<Run title="3. A checked exception must be handled" check="error">
+
+```java
+import java.nio.file.*;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(loadMenu());
+    }
+
+    static String loadMenu() {
+        return Files.readString(Path.of("menu.txt"));
+    }
+}
+```
+
+```text
+Main.java:9: error: unreported exception IOException; must be caught or declared to be thrown
+        return Files.readString(Path.of("menu.txt"));
+                               ^
+1 error
+```
+
+</Run>
+
+Parsing seat codes like `B,4`. Two kinds of "badly formed" input share a multi-catch, and the broader `IllegalArgumentException` (for a row that doesn't exist) comes after it, because `NumberFormatException` is one of its subclasses.
+
+<Run title="4. Multi-catch and the order of catches">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] codes = { "B,4", "B", "B,x", "Z,4", "A,12" };
+        for (String code : codes) {
+            try {
+                System.out.println(code + " -> " + seatNumber(code));
+            } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+                System.out.println(code + " -> badly formed (" + e.getClass().getSimpleName() + ")");
+            } catch (IllegalArgumentException e) {
+                System.out.println(code + " -> " + e.getMessage());
+            }
+        }
+    }
+
+    static int seatNumber(String code) {             // rows A to E, 12 seats per row
+        String[] parts = code.split(",");
+        char row = parts[0].charAt(0);
+        int seat = Integer.parseInt(parts[1]);
+        if (row < 'A' || row > 'E') throw new IllegalArgumentException("no row " + row);
+        if (seat < 1 || seat > 12) throw new IllegalArgumentException("no seat " + seat);
+        return (row - 'A') * 12 + seat;
+    }
+}
+```
+
+```text
+B,4 -> 16
+B -> badly formed (ArrayIndexOutOfBoundsException)
+B,x -> badly formed (NumberFormatException)
+Z,4 -> no row Z
+A,12 -> 12
+```
+
+</Run>
+
+Two resources made from a small class that prints when it opens and closes. Watch the order: closed in reverse, before the `catch` runs. In the second run both the body and `close()` throw, and the second exception is kept as a suppressed one rather than lost.
+
+<Run title="5. try-with-resources">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        try (Tap milk = new Tap("milk", false); Tap water = new Tap("water", false)) {
+            water.run();
+            milk.run();
+        }
+
+        try (Tap steam = new Tap("steam", true)) {
+            steam.run();
+            throw new IllegalStateException("jug overflowed");
+        } catch (IllegalStateException e) {
+            System.out.println("caught: " + e.getMessage());
+            for (Throwable s : e.getSuppressed()) {
+                System.out.println("  suppressed: " + s.getMessage());
+            }
+        } finally {
+            System.out.println("finally: clean the machine");
+        }
+    }
+}
+
+class Tap implements AutoCloseable {
+    private final String name;
+    private final boolean sticky;
+
+    Tap(String name, boolean sticky) {
+        this.name = name;
+        this.sticky = sticky;
+        System.out.println("open " + name);
+    }
+
+    void run() {
+        System.out.println("  " + name + " running");
+    }
+
+    @Override
+    public void close() {                          // narrower than AutoCloseable: no checked
+        System.out.println("close " + name);
+        if (sticky) throw new IllegalStateException(name + " tap is stuck");
+    }
+}
+```
+
+```text
+open milk
+open water
+  water running
+  milk running
+close water
+close milk
+open steam
+  steam running
+close steam
+caught: jug overflowed
+  suppressed: steam tap is stuck
+finally: clean the machine
+```
+
+</Run>
+
+A custom checked exception that wraps the real cause. The loop in `main` walks the chain by hand; then the last bad menu is left uncaught, so you can see how the JVM prints a chain, with `Caused by:`.
+
+<Run title="6. Custom exceptions and causes">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws MenuException {
+        List<String> good = List.of("latte;320", "tea;210");
+        List<String> bad = List.of("latte;320", "mocha;-40");
+        System.out.println(load(good));
+        try {
+            load(bad);
+        } catch (MenuException e) {
+            for (Throwable t = e; t != null; t = t.getCause()) {
+                System.out.println(t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+        }
+        load(bad);                                  // not caught this time
+    }
+
+    static Map<String, Integer> load(List<String> lines) throws MenuException {
+        Map<String, Integer> menu = new LinkedHashMap<>();
+        for (int i = 0; i < lines.size(); i++) {
+            String[] parts = lines.get(i).split(";");
+            try {
+                menu.put(parts[0], price(parts[1]));
+            } catch (IllegalArgumentException e) {
+                throw new MenuException("menu line " + (i + 1) + " is broken", e);
+            }
+        }
+        return menu;
+    }
+
+    static int price(String text) {
+        int cents = Integer.parseInt(text);
+        if (cents < 0) throw new IllegalArgumentException("price can't be negative: " + cents);
+        return cents;
+    }
+}
+
+class MenuException extends Exception {
+    MenuException(String message, Throwable cause) {
+        super(message, cause);
+    }
+}
+```
+
+```text
+{latte=320, tea=210}
+MenuException: menu line 2 is broken
+IllegalArgumentException: price can't be negative: -40
+Exception in thread "main" MenuException: menu line 2 is broken
+	at Main.load(Main.java:25)
+	at Main.main(Main.java:15)
+Caused by: java.lang.IllegalArgumentException: price can't be negative: -40
+	at Main.price(Main.java:33)
+	at Main.load(Main.java:23)
+	... 1 more
+```
+
+</Run>
+
+The `... 1 more` line means "the rest of this trace is the same as the one above", which saves repeating the frames the two traces share.
+
+<Callout kind="cs">
+C# has no checked exceptions: no method declares what it throws, and the compiler never makes you catch anything. Java's <code>try (var x = ...)</code> is C#'s <code>using</code> statement, and <code>AutoCloseable</code> plays the part of <code>IDisposable</code>. C#'s exception filters, <code>catch (E e) when (...)</code>, have no Java equivalent: you catch, check, and rethrow.
+</Callout>
+
+## <span class="sec-tag">The project</span>An input reader that never crashes
+
+Typed input is where most beginner programs crash: an empty line, a word where a number should be, a number that's out of range, or the input running out. This `SafeReader` wraps all of that. It asks again on bad input, gives up after a set number of tries with a checked exception the caller must handle, turns the end of the input into a checked exception too, and closes its reader with try-with-resources. The **Run** button feeds it the input lines shown in the code's comment, which include every kind of mistake.
+
+<Run title="7. SafeReader" stdin="Moka\nMocha\n\nlots\n-2\nmaybe\nY\n">
+
+```java
+import java.io.*;
+import java.util.*;
+
+public class Main {      // input: Moka, Mocha, (empty), lots, -2, maybe, Y, then nothing
+    public static void main(String[] args) {
+        Reader console = new InputStreamReader(System.in);
+        try (SafeReader in = new SafeReader(new BufferedReader(console), 3, true)) {
+            String drink = in.readChoice("Drink", List.of("latte", "mocha", "tea"));
+            int cups;
+            try {
+                cups = in.readInt("Cups", 1, 10);
+            } catch (TooManyAttemptsException e) {
+                System.out.println(e.getMessage() + ", so 1 cup it is");
+                cups = 1;
+            }
+            boolean takeaway = in.readYesNo("Takeaway");
+            System.out.println("ORDER: " + cups + " x " + drink + (takeaway ? ", to go" : ""));
+            int tip = in.readInt("Tip percent", 0, 30);
+            System.out.println("Tip: " + tip + "%");
+        } catch (NoMoreInputException | TooManyAttemptsException e) {
+            System.out.println("Stopped: " + e.getMessage());
+        }
+        System.out.println("Goodbye. No stack trace today.");
+    }
+}
+
+class InputException extends Exception {
+    InputException(String message) { super(message); }
+    InputException(String message, Throwable cause) { super(message, cause); }
+}
+
+class NoMoreInputException extends InputException {
+    NoMoreInputException(String message) { super(message); }
+    NoMoreInputException(String message, Throwable cause) { super(message, cause); }
+}
+
+class TooManyAttemptsException extends InputException {
+    TooManyAttemptsException(String question, int attempts) {
+        super("no valid answer to '" + question + "' after " + attempts + " tries");
+    }
+}
+
+class SafeReader implements AutoCloseable {
+    private final BufferedReader reader;
+    private final int maxAttempts;
+    private final boolean echo;          // piped input isn't shown, so print it back
+
+    SafeReader(BufferedReader reader, int maxAttempts, boolean echo) {
+        if (maxAttempts < 1) throw new IllegalArgumentException("maxAttempts must be at least 1");
+        this.reader = Objects.requireNonNull(reader);
+        this.maxAttempts = maxAttempts;
+        this.echo = echo;
+    }
+
+    int readInt(String question, int min, int max)
+            throws NoMoreInputException, TooManyAttemptsException {
+        if (min > max) throw new IllegalArgumentException("min " + min + " > max " + max);
+        for (int i = 0; i < maxAttempts; i++) {
+            String text = ask(question + " (" + min + "-" + max + ")");
+            try {
+                int n = Integer.parseInt(text);
+                if (n >= min && n <= max) return n;
+                System.out.println("  " + n + " is not between " + min + " and " + max);
+            } catch (NumberFormatException _) {
+                System.out.println("  '" + text + "' is not a whole number");
+            }
+        }
+        throw new TooManyAttemptsException(question, maxAttempts);
+    }
+
+    String readChoice(String question, List<String> options)
+            throws NoMoreInputException, TooManyAttemptsException {
+        for (int i = 0; i < maxAttempts; i++) {
+            String text = ask(question + " " + options).toLowerCase();
+            if (options.contains(text)) return text;
+            System.out.println("  please type one of " + options);
+        }
+        throw new TooManyAttemptsException(question, maxAttempts);
+    }
+
+    boolean readYesNo(String question) throws NoMoreInputException, TooManyAttemptsException {
+        for (int i = 0; i < maxAttempts; i++) {
+            switch (ask(question + " (y/n)").toLowerCase()) {
+                case "y", "yes" -> { return true; }
+                case "n", "no" -> { return false; }
+                default -> System.out.println("  please answer y or n");
+            }
+        }
+        throw new TooManyAttemptsException(question, maxAttempts);
+    }
+
+    private String ask(String prompt) throws NoMoreInputException {
+        if (!echo) System.out.print(prompt + "? ");
+        String line;
+        try {
+            line = reader.readLine();
+        } catch (IOException e) {
+            throw new NoMoreInputException("could not read the input", e);   // keep the cause
+        }
+        if (echo) System.out.println((prompt + "? " + (line == null ? "" : line)).stripTrailing());
+        else if (line == null) System.out.println();
+        if (line == null) {
+            throw new NoMoreInputException("the input ended before '" + prompt + "' was answered");
+        }
+        return line.strip();
+    }
+
+    @Override
+    public void close() {
+        try {
+            reader.close();
+            System.out.println("(input closed)");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+}
+```
+
+```text
+Drink [latte, mocha, tea]? Moka
+  please type one of [latte, mocha, tea]
+Drink [latte, mocha, tea]? Mocha
+Cups (1-10)?
+  '' is not a whole number
+Cups (1-10)? lots
+  'lots' is not a whole number
+Cups (1-10)? -2
+  -2 is not between 1 and 10
+no valid answer to 'Cups' after 3 tries, so 1 cup it is
+Takeaway (y/n)? maybe
+  please answer y or n
+Takeaway (y/n)? Y
+ORDER: 1 x mocha, to go
+Tip percent (0-30)?
+(input closed)
+Stopped: the input ended before 'Tip percent (0-30)' was answered
+Goodbye. No stack trace today.
+```
+
+</Run>
+
+The interesting parts:
+
+- **Expected mistakes are handled with checks, not by crashing.** An empty line, a word, a number out of range or an unknown drink only print a hint and ask again. The single `catch (NumberFormatException _)` is the standard way to ask "is this text a whole number?" in Java, and `_` says the exception object itself isn't needed.
+- **Giving up is the caller's decision.** After `maxAttempts` failures the reader throws `TooManyAttemptsException`. It's checked, so `main` can't forget it: for the number of cups, `main` catches it and picks a sensible default; for everything else, the outer multi-catch stops politely.
+- **The end of input is an exception, but a checked, specific one.** `readLine()` returns `null` when the input runs out (a closed pipe, or Ctrl+D in a terminal). `ask` turns that into `NoMoreInputException`, and turns an `IOException` into one too, *with the cause attached*, so nothing about a real I/O failure is lost.
+- **One family, two specific kinds.** Both custom exceptions extend `InputException`, so a caller that doesn't care which went wrong can catch the parent instead.
+- **Programmer mistakes stay unchecked.** Calling `readInt` with `min > max` or building a reader with 0 attempts is a bug in the calling code, so those throw `IllegalArgumentException` straight away rather than asking the user anything.
+- **try-with-resources closes the reader before the catch runs**, which is why `(input closed)` appears before `Stopped:`. In a real terminal, where the user's typing is already on screen, pass `false` for `echo`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which of these must a method either catch or declare with throws?", o:["NullPointerException","IOException","IllegalArgumentException","StackOverflowError"], a:1, w:"IOException extends Exception but not RuntimeException, so it's checked. The others are unchecked: two RuntimeExceptions and an Error."},
+{q:"try { return 1; } finally { System.out.println(\"bye\"); } What happens?", o:["It returns 1 without printing","It prints bye, and the method returns 1","It doesn't compile","It prints bye and returns nothing"], a:1, w:"finally runs on every way out of the try, including return. The return value 1 was already decided, so the method prints bye, then returns 1."},
+{q:"Why doesn't catch (IllegalArgumentException e) {...} catch (NumberFormatException e) {...} compile?", o:["Two catches can't both use e","NumberFormatException is checked","NumberFormatException is a subclass of IllegalArgumentException, so the first catch already handles it","catch clauses must be in alphabetical order"], a:2, w:"Catches are tried from the top. A subclass after its superclass could never run, so javac says it has already been caught. Put the specific one first."},
+{q:"In try (A a = new A(); B b = new B()) { ... }, in what order are the resources closed?", o:["b, then a, before any catch or finally of the statement runs","a, then b","a, then b, after the finally block","Only if no exception was thrown"], a:0, w:"Resources close in reverse order of opening, always, and before the statement's own catch and finally blocks run."},
+{q:"You catch a NumberFormatException while loading a config file and want to report a ConfigException instead. What should you do?", o:["throw new ConfigException(\"bad config\");","Print the stack trace and return null","Catch Exception instead, to be safe","throw new ConfigException(\"bad config on line 3\", e); passing the original as the cause"], a:3, w:"Chaining keeps the original exception, with its message and stack trace, under Caused by. Without it the real reason for the failure is lost."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A safe average
+
+Write `static double average(String[] scores)` that skips entries that aren't whole numbers (counting them) and throws `IllegalArgumentException` if no valid scores remain. Call it on three arrays, one of them with no valid numbers, and print the result or the error message.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Safe average">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[][] tests = { {"80", "90", "70"}, {"75", "n/a", "", "95"}, {"absent", "ill"} };
+        for (String[] scores : tests) {
+            try {
+                System.out.printf("%.1f%n", average(scores));
+            } catch (IllegalArgumentException e) {
+                System.out.println("no average: " + e.getMessage());
+            }
+        }
+    }
+
+    static double average(String[] scores) {
+        int sum = 0, count = 0, skipped = 0;
+        for (String s : scores) {
+            try {
+                sum += Integer.parseInt(s.strip());
+                count++;
+            } catch (NumberFormatException _) {
+                skipped++;
+            }
+        }
+        if (skipped > 0) System.out.println("(skipped " + skipped + ")");
+        if (count == 0) {
+            throw new IllegalArgumentException("none of " + scores.length + " scores is a number");
+        }
+        return (double) sum / count;
+    }
+}
+```
+
+```text
+80.0
+(skipped 2)
+85.0
+(skipped 2)
+no average: none of 2 scores is a number
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A ticket machine that refuses politely
+
+Write a checked exception `NotEnoughCreditException` that stores how much more is needed (with a getter), and a `TicketMachine` whose `buy(int priceCents)` throws it when the credit is too low. Use `IllegalArgumentException` for a negative price, since that's a bug. Show both a successful purchase and a refused one, printing the shortfall.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ticket machine">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        TicketMachine machine = new TicketMachine();
+        machine.insert(500);
+        try {
+            machine.buy(350);
+            machine.buy(350);
+        } catch (NotEnoughCreditException e) {
+            System.out.println(e.getMessage() + ": insert " + e.shortfall() + " more");
+        }
+        System.out.println("credit left: " + machine.credit());
+    }
+}
+
+class NotEnoughCreditException extends Exception {
+    private final int shortfall;
+
+    NotEnoughCreditException(int shortfall) {
+        super("not enough credit");
+        this.shortfall = shortfall;
+    }
+
+    int shortfall() { return shortfall; }
+}
+
+class TicketMachine {
+    private int credit;
+
+    void insert(int cents) { credit += cents; }
+
+    int credit() { return credit; }
+
+    void buy(int priceCents) throws NotEnoughCreditException {
+        if (priceCents < 0) throw new IllegalArgumentException("negative price " + priceCents);
+        if (priceCents > credit) throw new NotEnoughCreditException(priceCents - credit);
+        credit -= priceCents;
+        System.out.println("ticket printed, " + priceCents + " paid");
+    }
+}
+```
+
+```text
+ticket printed, 350 paid
+not enough credit: insert 200 more
+credit left: 150
+```
+
+</Run>
+
+An exception is an ordinary class, so it can carry data. The caller gets the exact shortfall instead of parsing it out of a message.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Three resources, one failure
+
+Make a class `Step implements AutoCloseable` that prints when it starts and closes. Open three steps in one try-with-resources (`grind`, `brew`, `pour`), throw an exception from the body, and add a `finally`. Predict the order of every line before you run it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Close order">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        try (var _ = new Step("grind");
+             var _ = new Step("brew");
+             var _ = new Step("pour")) {
+            System.out.println("body runs");
+            throw new IllegalStateException("cup cracked");
+        } catch (IllegalStateException e) {
+            System.out.println("catch: " + e.getMessage());
+        } finally {
+            System.out.println("finally");
+        }
+    }
+}
+
+class Step implements AutoCloseable {
+    private final String name;
+
+    Step(String name) {
+        this.name = name;
+        System.out.println("start " + name);
+    }
+
+    @Override
+    public void close() {
+        System.out.println("close " + name);
+    }
+}
+```
+
+```text
+start grind
+start brew
+start pour
+body runs
+close pour
+close brew
+close grind
+catch: cup cracked
+finally
+```
+
+</Run>
+
+Opened in order, closed in reverse, and all three are closed before the `catch` even starts. The body never needs the steps themselves, so each is declared as `_`: the unnamed variable works in try-with-resources too, and it may appear several times in one statement.
+
+</details>
+</div>

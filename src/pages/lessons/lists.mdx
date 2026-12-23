@@ -1,0 +1,790 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Lists and the collections framework"
+track: l
+module: l2
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "A list keeps things in order and lets you reach them by position: the songs in a playlist, the orders in a queue, the moves in a game. You'll meet the collections framework's family of interfaces, choose between ArrayList and LinkedList by what each operation costs, make lists that can't be changed, remove items while looping without a crash, and sort with Comparator. The project is a playlist manager with shuffle and sort."
+next:
+  href: lessons/sets-and-maps/
+  label: "Next: Sets and maps"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>An array that grows, or a chain of nodes
+
+<Fig name="l2-lists" wide caption="<b>ArrayList</b> keeps references in one array with spare room at the end, so reaching index i is one step and adding at the end is cheap. <b>LinkedList</b> keeps each element in its own node, so the ends are cheap but finding index i means walking the chain. For almost every program, ArrayList wins." />
+
+Three ideas carry this lesson:
+
+1. **Program to the interface.** Write `List<Song> songs = new ArrayList<>();`. The variable's type says *what* you can do (a `List`), the right-hand side says *how* it's stored (`ArrayList`). Your methods take and return `List`, so you can change the storage later in one place.
+2. **Every operation has a cost, and the implementation decides it.** `get(i)` is instant on an `ArrayList` and slow on a `LinkedList`; inserting at the front is the other way round. Knowing the costs in the figure is what lets you pick.
+3. **A list you're looping over must not change under you.** Removing items inside a for-each loop throws `ConcurrentModificationException`. Use `Iterator.remove()` or `removeIf` instead.
+
+## <span class="sec-tag">The theory</span>The framework, two lists and how to use them
+
+### The collections framework
+
+`java.util` holds a family of interfaces and the classes that implement them. You'll meet all of them in this section:
+
+| Interface | Means | Main implementations |
+|---|---|---|
+| `Iterable<T>` | can be used in a for-each loop | every collection |
+| `Collection<E>` | a group of elements: add, remove, contains, size | everything below |
+| `List<E>` | ordered, allows duplicates, reach by index | `ArrayList`, `LinkedList` |
+| `Set<E>` | no duplicates | `HashSet`, `LinkedHashSet`, `TreeSet` (lesson 3) |
+| `Queue<E>`, `Deque<E>` | take from the front, or from both ends | `ArrayDeque`, `PriorityQueue` (lesson 4) |
+| `Map<K, V>` | keys to values; not a `Collection` | `HashMap`, `TreeMap` (lesson 3) |
+
+Since Java 21 there's also `SequencedCollection`, for collections with a defined first and last element. `List` is one, which gives every list `getFirst()`, `getLast()`, `addFirst`, `removeLast` and `reversed()`. Lesson 4 covers them properly.
+
+### What every Collection can do
+
+| Method | Does |
+|---|---|
+| `add(e)`, `addAll(other)` | add one, or all of another collection |
+| `remove(o)` | remove the first element that `equals` `o`; returns `true` if it found one |
+| `contains(o)` | is there an element that `equals` `o`? |
+| `size()`, `isEmpty()`, `clear()` | how many, none?, remove all |
+| `removeAll(other)`, `retainAll(other)` | remove everything in `other`, or keep only that |
+| `removeIf(test)` | remove every element the test says yes to |
+| `toArray(String[]::new)` | copy into an array of the right type |
+
+`contains` and `remove` use `equals`, which is why Objects 7 made you write `equals` properly. A record gets it for free.
+
+### What a List adds: positions
+
+| Method | Does |
+|---|---|
+| `get(i)`, `set(i, e)` | read or replace the element at index `i` (0-based) |
+| `add(i, e)` | insert at `i`, shifting the rest right |
+| `remove(i)` | remove the element at `i`, shifting the rest left |
+| `indexOf(o)`, `lastIndexOf(o)` | where is it? `-1` if absent |
+| `subList(from, to)` | a *view* of part of the list, `from` inclusive, `to` exclusive |
+| `sort(comparator)` | sort in place |
+
+There's one famous trap. `List<Integer>` has two `remove` methods: `remove(int index)` and `remove(Object o)`. `scores.remove(1)` picks the `int` version and removes **index** 1, not the number 1. To remove the value, write `scores.remove(Integer.valueOf(1))`.
+
+### ArrayList: an array that grows
+
+`ArrayList` keeps its elements in an ordinary array, `elementData`, with spare room at the end. When the array is full, `add` makes a new array 1.5 times the size and copies everything across. That copy is slow, but it happens rarely enough that adding at the end costs O(1) **amortised**: averaged over many adds, each one is constant time. Inserting or removing near the front is O(n), because every later element has to shift along by one. If you know roughly how many elements are coming, `new ArrayList<>(10_000)` sets the starting capacity and skips the early copies.
+
+### LinkedList: a chain of nodes
+
+`LinkedList` stores each element in a `Node` object with three references: the element, the previous node and the next. Adding or removing at either end only rewires a couple of references, O(1). But `get(500)` has to walk 500 nodes from the nearer end, O(n), and each element costs an extra node object (about 24 bytes) scattered around the heap, which modern processors read far more slowly than one tidy array.
+
+| Operation | `ArrayList` | `LinkedList` |
+|---|---|---|
+| `get(i)`, `set(i, e)` | O(1) | O(n) |
+| `add(e)` at the end | O(1) amortised | O(1) |
+| `add(0, e)`, `remove(0)` | O(n) | O(1) |
+| `contains`, `indexOf` | O(n) | O(n) |
+| remove through an iterator, mid-list | O(n) | O(1) |
+| memory per element | one reference | one reference plus a node |
+
+The verdict most Java developers reach: **use `ArrayList`**. If you need fast adds and removes at both ends, use `ArrayDeque` (lesson 4), which beats `LinkedList` at that too.
+
+### Lists that can't be changed
+
+| How you make it | Can you change it? | Notes |
+|---|---|---|
+| `List.of("a", "b")` | no | truly immutable; rejects `null` elements |
+| `List.copyOf(list)` | no | an immutable copy; later changes to `list` don't show |
+| `Collections.unmodifiableList(list)` | not through this reference | a read-only **view**: changes to `list` do show |
+| `Arrays.asList(array)` | `set` yes, `add` and `remove` no | fixed size, backed by the array |
+| `new ArrayList<>(other)` | yes | a fresh, changeable copy |
+
+A forbidden change throws `UnsupportedOperationException` at run time; the compiler can't help, because all of them have the type `List`. Immutable lists are worth the trouble: you can hand one to any method, or share it between threads, and know nobody will change it behind your back. Return `List.copyOf(...)` from a getter instead of your private `ArrayList`, the same defensive copy you met in Objects 3.
+
+### Looping, and removing while you loop
+
+There are four ways to walk a list:
+
+```java
+for (Song s : songs) { ... }                       // for-each: the usual choice
+for (int i = 0; i < songs.size(); i++) { ... }     // when you need the index
+Iterator<Song> it = songs.iterator();               // when you need to remove
+while (it.hasNext()) { Song s = it.next(); ... }
+ListIterator<Song> li = songs.listIterator();       // forwards and backwards, set and add
+```
+
+The for-each loop is turned into the `Iterator` version by javac. Every `ArrayList` keeps a counter, `modCount`, of structural changes (adds and removes). The iterator remembers the value it started with, and each `next()` checks it. If the list changed behind the iterator's back, `next()` throws `ConcurrentModificationException`. The name mentions concurrency, but one thread is enough to cause it:
+
+```java
+for (Song s : songs) {
+    if (s.seconds() < 60) songs.remove(s);         // ConcurrentModificationException
+}
+```
+
+The safe ways:
+
+```java
+Iterator<Song> it = songs.iterator();
+while (it.hasNext()) {
+    if (it.next().seconds() < 60) it.remove();     // the iterator removes, and stays in step
+}
+
+songs.removeIf(s -> s.seconds() < 60);             // the same thing in one line
+```
+
+`s -> s.seconds() < 60` is a **lambda**: a tiny unnamed method that takes a song `s` and returns `true` if it's short. `removeIf` calls it on every element. Lesson 5 covers lambdas in full; for now read the arrow as "given `s`, answer this".
+
+<Callout kind="warn">
+The check is a best effort, called <b>fail-fast</b>, not a promise. Removing the second-to-last element inside a for-each loop happens to make <code>hasNext()</code> return false, so the loop ends quietly and skips the last element with no exception at all. Never rely on the exception to find this bug: use <code>removeIf</code> or an iterator every time.
+</Callout>
+
+### Sorting with Comparable and Comparator
+
+A list sorts in its elements' **natural order** if they implement `Comparable` (Objects 7): `names.sort(null)` or `Collections.sort(names)`. For any other order you pass a `Comparator`, an object that compares two elements. You build them from small pieces:
+
+```java
+songs.sort(Comparator.comparing(Song::artist));                        // by artist A to Z
+songs.sort(Comparator.comparing(Song::artist).thenComparing(Song::title));
+songs.sort(Comparator.comparingInt(Song::seconds).reversed());          // longest first
+names.sort(String.CASE_INSENSITIVE_ORDER);
+names.sort(Comparator.reverseOrder());
+```
+
+`Song::artist` is a **method reference**: "call `artist()` on each song". `Comparator.comparing` uses it to pull out a key, and compares songs by that key. `comparingInt` does the same for an `int` key without boxing. `thenComparing` breaks ties, `reversed()` flips the order, and `Comparator.nullsFirst(...)` decides where `null`s go.
+
+`List.sort` is **stable**: elements that compare equal keep their original order. That's why sorting by title, then sorting that result by artist, gives artists in order with titles in order inside each artist. It uses TimSort, a merge sort tuned for data that's already partly sorted, and costs O(n log n).
+
+<Callout kind="core">
+<code>ArrayList.sort</code> hands its internal array straight to <code>Arrays.sort</code>, so sorting an <code>ArrayList</code> needs no copying. <code>LinkedList</code> has no array, so the default <code>List.sort</code> copies the elements into one, sorts that, and writes them back node by node. The same pattern shows up all over the framework: the interface has a simple default method, and the fast classes override it.
+</Callout>
+
+### Shuffling
+
+`Collections.shuffle(list)` puts the elements in random order using the Fisher-Yates algorithm: every ordering is equally likely. Pass your own `Random` with a fixed seed, `Collections.shuffle(list, new Random(42))`, and you get the same "random" order every run, which is what you want for tests, replays and this course's programs.
+
+## <span class="sec-tag">The code</span>Lists at work
+
+The everyday methods, and the `remove(int)` versus `remove(Object)` trap. Watch what `scores.remove(1)` takes out.
+
+<Run title="1. A List from the top">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> orders = new ArrayList<>();
+        orders.add("latte");
+        orders.add("tea");
+        orders.add("mocha");
+        orders.add(1, "espresso");            // insert at index 1
+        orders.set(3, "hot chocolate");       // replace index 3
+        System.out.println(orders + " size " + orders.size());
+
+        System.out.println("first " + orders.getFirst() + ", last " + orders.getLast());
+        System.out.println("tea at " + orders.indexOf("tea") + ", chai at " + orders.indexOf("chai"));
+        System.out.println("contains latte? " + orders.contains("latte"));
+
+        List<String> middle = orders.subList(1, 3);      // a view of indexes 1 and 2
+        System.out.println("middle " + middle);
+        middle.clear();                                  // clears them from orders too
+        System.out.println("after clearing the view " + orders);
+
+        List<Integer> scores = new ArrayList<>(List.of(5, 1, 9, 1));
+        scores.remove(1);                                // index 1!
+        System.out.println("remove(1) -> " + scores);
+        scores.remove(Integer.valueOf(1));               // the value 1
+        System.out.println("remove(Integer.valueOf(1)) -> " + scores);
+
+        String[] asArray = orders.toArray(String[]::new);
+        System.out.println(asArray.length + " in an array: " + Arrays.toString(asArray));
+    }
+}
+```
+
+```text
+[latte, espresso, tea, hot chocolate] size 4
+first latte, last hot chocolate
+tea at 2, chai at -1
+contains latte? true
+middle [espresso, tea]
+after clearing the view [latte, hot chocolate]
+remove(1) -> [5, 9, 1]
+remove(Integer.valueOf(1)) -> [5, 9]
+2 in an array: [latte, hot chocolate]
+```
+
+</Run>
+
+`subList` doesn't copy: clearing the view removed "espresso" and "tea" from `orders` itself. That's handy (`list.subList(0, 3).clear()` deletes the first three) and a trap if you expected a copy. Wrap it in `new ArrayList<>(...)` when you want one.
+
+Now the costs, measured. This program times the same work on both lists. It can't be checked automatically because timings change from machine to machine, so the output below is from one of our runs; yours will differ, but the shape won't.
+
+<Run title="2. ArrayList against LinkedList" check="skip">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        for (int round = 1; round <= 2; round++) {   // round 1 only warms up the JIT
+            report(round, "add 100,000 at the end", addAtEnd(new ArrayList<>()), addAtEnd(new LinkedList<>()));
+            report(round, "add 100,000 at the front", addAtFront(new ArrayList<>()), addAtFront(new LinkedList<>()));
+            report(round, "get(i) on 20,000 items", getEach(new ArrayList<>()), getEach(new LinkedList<>()));
+        }
+    }
+
+    static long addAtEnd(List<Integer> list) {
+        long start = System.nanoTime();
+        for (int i = 0; i < 100_000; i++) list.add(i);
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static long addAtFront(List<Integer> list) {
+        long start = System.nanoTime();
+        for (int i = 0; i < 100_000; i++) list.add(0, i);
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static long getEach(List<Integer> list) {
+        for (int i = 0; i < 20_000; i++) list.add(i);
+        long start = System.nanoTime();
+        long sum = 0;
+        for (int i = 0; i < list.size(); i++) sum += list.get(i);
+        if (sum != 199_990_000L) throw new AssertionError(sum);
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    static void report(int round, String what, long arrayMs, long linkedMs) {
+        if (round == 2) {
+            System.out.printf("%-25s ArrayList %4d ms   LinkedList %4d ms%n", what, arrayMs, linkedMs);
+        }
+    }
+}
+```
+
+```text
+add 100,000 at the end    ArrayList    1 ms   LinkedList    3 ms
+add 100,000 at the front  ArrayList  381 ms   LinkedList   10 ms
+get(i) on 20,000 items    ArrayList    3 ms   LinkedList  161 ms
+```
+
+</Run>
+
+Adding at the end is a tie. Adding at the front costs `ArrayList` a shift of every element each time, so it's dozens of times slower. Indexed reads are the opposite: `LinkedList` walks the chain for every `get(i)`, so a simple counting loop becomes O(n²). Code that loops with `get(i)` over a `List` it was handed is one of the commonest accidental slow spots in Java, because the caller might pass a `LinkedList`.
+
+Four kinds of read-only list, and what happens when you try to change each one. `try` and `catch` keep the program going so you can see every result.
+
+<Run title="3. Lists you can't change">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> menu = List.of("tea", "coffee");
+        try {
+            menu.add("cake");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("List.of: can't add");
+        }
+        try {
+            List.of("tea", null);
+        } catch (NullPointerException e) {
+            System.out.println("List.of: no nulls allowed");
+        }
+
+        String[] seats = {"A1", "A2", "A3"};
+        List<String> fixed = Arrays.asList(seats);
+        fixed.set(0, "B1");                                  // allowed, and writes through
+        System.out.println("Arrays.asList set: array is now " + Arrays.toString(seats));
+        try {
+            fixed.add("A4");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("Arrays.asList: fixed size, can't add");
+        }
+
+        List<String> live = new ArrayList<>(List.of("Mahin", "Rafi"));
+        List<String> view = Collections.unmodifiableList(live);
+        List<String> copy = List.copyOf(live);
+        live.add("Ana");
+        System.out.println("view " + view + ", copy " + copy);
+
+        List<String> mine = new ArrayList<>(menu);           // a changeable copy
+        mine.add("cake");
+        System.out.println("my own copy " + mine + ", menu still " + menu);
+    }
+}
+```
+
+```text
+List.of: can't add
+List.of: no nulls allowed
+Arrays.asList set: array is now [B1, A2, A3]
+Arrays.asList: fixed size, can't add
+view [Mahin, Rafi, Ana], copy [Mahin, Rafi]
+my own copy [tea, coffee, cake], menu still [tea, coffee]
+```
+
+</Run>
+
+The difference between the view and the copy is the one to remember. `Collections.unmodifiableList` stops *you* changing the list but shows Ana as soon as the original changes; `List.copyOf` is a snapshot taken at that moment.
+
+Removing while looping. The first loop crashes; the other three work.
+
+<Run title="4. Removing safely">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> cups = new ArrayList<>(List.of(3, 0, 2, 0, 5, 1));
+        try {
+            for (Integer c : cups) {
+                if (c == 0) cups.remove(c);           // changes the list under the loop
+            }
+        } catch (ConcurrentModificationException e) {
+            System.out.println("for-each + remove: " + e.getClass().getSimpleName());
+        }
+
+        cups = new ArrayList<>(List.of(3, 0, 2, 0, 5, 1));
+        Iterator<Integer> it = cups.iterator();
+        while (it.hasNext()) {
+            if (it.next() == 0) it.remove();          // the iterator does the removing
+        }
+        System.out.println("iterator.remove: " + cups);
+
+        cups = new ArrayList<>(List.of(3, 0, 2, 0, 5, 1));
+        cups.removeIf(c -> c == 0);                    // "given c, is it zero?"
+        System.out.println("removeIf: " + cups);
+
+        cups = new ArrayList<>(List.of(3, 0, 2, 0, 5, 1));
+        for (int i = cups.size() - 1; i >= 0; i--) {   // backwards, so indexes don't shift
+            if (cups.get(i) == 0) cups.remove(i);
+        }
+        System.out.println("backwards by index: " + cups);
+
+        ListIterator<Integer> li = cups.listIterator();
+        while (li.hasNext()) {
+            int c = li.next();
+            li.set(c * 2);                             // replace as you go
+            if (c == 5) li.add(99);                    // insert after the current one
+        }
+        System.out.println("ListIterator set and add: " + cups);
+    }
+}
+```
+
+```text
+for-each + remove: ConcurrentModificationException
+iterator.remove: [3, 2, 5, 1]
+removeIf: [3, 2, 5, 1]
+backwards by index: [3, 2, 5, 1]
+ListIterator set and add: [6, 4, 10, 99, 2]
+```
+
+</Run>
+
+The backwards loop works because removing index `i` only shifts elements *after* `i`, which you've already visited. Going forwards, you'd skip the element that slides into the gap. `ListIterator` can also replace and insert in place, which a for-each loop can't.
+
+Sorting a class register several ways. `Comparator.comparing` pulls out a key with a method reference, `thenComparing` breaks ties, and `reversed()` flips the whole order.
+
+<Run title="5. Sorting with Comparator">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Student> register = new ArrayList<>(List.of(
+                new Student("Tom", 3, 81),
+                new Student("ana", 2, 92),
+                new Student("Rafi", 3, 92),
+                new Student("Nadia", 2, 75),
+                new Student("Mahin", 3, 81)));
+
+        List<String> names = new ArrayList<>();
+        for (Student s : register) names.add(s.name());
+        names.sort(null);                                   // natural order: capitals first
+        System.out.println(names);
+        names.sort(String.CASE_INSENSITIVE_ORDER);
+        System.out.println(names);
+
+        register.sort(Comparator.comparing(Student::name, String.CASE_INSENSITIVE_ORDER));
+        print("by name", register);
+
+        register.sort(Comparator.comparingInt(Student::mark).reversed()
+                .thenComparing(Student::name));
+        print("best mark first, then name", register);
+
+        register.sort(Comparator.comparingInt(Student::year));   // stable: keeps the last order
+        print("by year (ties stay in mark order)", register);
+    }
+
+    static void print(String heading, List<Student> list) {
+        System.out.println(heading + ":");
+        for (Student s : list) System.out.println("  " + s);
+    }
+}
+
+record Student(String name, int year, int mark) {
+    @Override
+    public String toString() { return name + " (year " + year + ") " + mark; }
+}
+```
+
+```text
+[Mahin, Nadia, Rafi, Tom, ana]
+[ana, Mahin, Nadia, Rafi, Tom]
+by name:
+  ana (year 2) 92
+  Mahin (year 3) 81
+  Nadia (year 2) 75
+  Rafi (year 3) 92
+  Tom (year 3) 81
+best mark first, then name:
+  Rafi (year 3) 92
+  ana (year 2) 92
+  Mahin (year 3) 81
+  Tom (year 3) 81
+  Nadia (year 2) 75
+by year (ties stay in mark order):
+  ana (year 2) 92
+  Nadia (year 2) 75
+  Rafi (year 3) 92
+  Mahin (year 3) 81
+  Tom (year 3) 81
+```
+
+</Run>
+
+In natural `String` order every capital letter comes before every lower-case one, so "ana" sorts last; `CASE_INSENSITIVE_ORDER` fixes that. The last sort only looks at the year, yet within each year the students are still best-first, because the sort is stable and they were best-first before it.
+
+## <span class="sec-tag">The project</span>A playlist manager
+
+A `Playlist` class keeps its songs in a private `ArrayList` and offers what a music app needs: add, insert, move, remove by a rule, shuffle with a seed, sort by any `Comparator`, and the total running time. Its getter hands out an immutable copy, so nobody outside can change the order behind its back.
+
+<Run title="6. Playlist">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Playlist mix = new Playlist("Study mix");
+        mix.add(new Song("Rain on Glass", "Nadia", 214));
+        mix.add(new Song("Espresso Lane", "Tom", 187));
+        mix.add(new Song("Intro", "Rafi", 41));
+        mix.add(new Song("Night Bus", "Nadia", 263));
+        mix.add(new Song("Blue Hour", "Ana", 198));
+        mix.insert(1, new Song("Paper Planes", "Tom", 176));
+        mix.print();
+
+        mix.sortBy(Comparator.comparing(Song::title));
+        mix.print();
+
+        mix.sortBy(Comparator.comparing(Song::artist).thenComparing(Song::title));
+        mix.print();
+
+        mix.sortBy(Comparator.comparingInt(Song::seconds).reversed());
+        mix.print();
+
+        mix.shuffle(42);
+        mix.print();
+
+        System.out.println("removed " + mix.removeShorterThan(60) + " short song(s)");
+        mix.move(4, 0);
+        mix.print();
+
+        List<Song> outside = mix.songs();
+        try {
+            outside.clear();
+        } catch (UnsupportedOperationException e) {
+            System.out.println("songs() is read-only; still " + mix.songs().size() + " songs");
+        }
+    }
+}
+
+record Song(String title, String artist, int seconds) {
+    String length() { return seconds / 60 + ":" + String.format("%02d", seconds % 60); }
+}
+
+class Playlist {
+    private final String name;
+    private final List<Song> songs = new ArrayList<>();
+    private String lastAction = "created";
+
+    Playlist(String name) { this.name = name; }
+
+    void add(Song song) { songs.add(song); lastAction = "added " + song.title(); }
+    void insert(int index, Song song) { songs.add(index, song); lastAction = "inserted at " + index; }
+
+    void move(int from, int to) {
+        Song song = songs.remove(from);
+        songs.add(to, song);
+        lastAction = "moved " + song.title() + " to " + to;
+    }
+
+    int removeShorterThan(int seconds) {
+        int before = songs.size();
+        songs.removeIf(s -> s.seconds() < seconds);
+        return before - songs.size();
+    }
+
+    void sortBy(Comparator<? super Song> order) { songs.sort(order); lastAction = "sorted"; }
+
+    void shuffle(long seed) { Collections.shuffle(songs, new Random(seed)); lastAction = "shuffled"; }
+
+    List<Song> songs() { return List.copyOf(songs); }
+
+    int totalSeconds() {
+        int total = 0;
+        for (Song s : songs) total += s.seconds();
+        return total;
+    }
+
+    void print() {
+        System.out.printf("%n%s, %d songs, %d:%02d (%s)%n", name, songs.size(),
+                totalSeconds() / 60, totalSeconds() % 60, lastAction);
+        for (int i = 0; i < songs.size(); i++) {
+            Song s = songs.get(i);
+            System.out.printf("%2d. %-14s %-6s %s%n", i + 1, s.title(), s.artist(), s.length());
+        }
+    }
+}
+```
+
+```text
+
+Study mix, 6 songs, 17:59 (inserted at 1)
+ 1. Rain on Glass  Nadia  3:34
+ 2. Paper Planes   Tom    2:56
+ 3. Espresso Lane  Tom    3:07
+ 4. Intro          Rafi   0:41
+ 5. Night Bus      Nadia  4:23
+ 6. Blue Hour      Ana    3:18
+
+Study mix, 6 songs, 17:59 (sorted)
+ 1. Blue Hour      Ana    3:18
+ 2. Espresso Lane  Tom    3:07
+ 3. Intro          Rafi   0:41
+ 4. Night Bus      Nadia  4:23
+ 5. Paper Planes   Tom    2:56
+ 6. Rain on Glass  Nadia  3:34
+
+Study mix, 6 songs, 17:59 (sorted)
+ 1. Blue Hour      Ana    3:18
+ 2. Night Bus      Nadia  4:23
+ 3. Rain on Glass  Nadia  3:34
+ 4. Intro          Rafi   0:41
+ 5. Espresso Lane  Tom    3:07
+ 6. Paper Planes   Tom    2:56
+
+Study mix, 6 songs, 17:59 (sorted)
+ 1. Night Bus      Nadia  4:23
+ 2. Rain on Glass  Nadia  3:34
+ 3. Blue Hour      Ana    3:18
+ 4. Espresso Lane  Tom    3:07
+ 5. Paper Planes   Tom    2:56
+ 6. Intro          Rafi   0:41
+
+Study mix, 6 songs, 17:59 (shuffled)
+ 1. Rain on Glass  Nadia  3:34
+ 2. Night Bus      Nadia  4:23
+ 3. Paper Planes   Tom    2:56
+ 4. Intro          Rafi   0:41
+ 5. Espresso Lane  Tom    3:07
+ 6. Blue Hour      Ana    3:18
+removed 1 short song(s)
+
+Study mix, 5 songs, 17:18 (moved Blue Hour to 0)
+ 1. Blue Hour      Ana    3:18
+ 2. Rain on Glass  Nadia  3:34
+ 3. Night Bus      Nadia  4:23
+ 4. Paper Planes   Tom    2:56
+ 5. Espresso Lane  Tom    3:07
+songs() is read-only; still 5 songs
+```
+
+</Run>
+
+The interesting parts:
+
+- **`move` is a remove and an add.** `songs.remove(from)` returns the song it took out, which goes straight back in at `to`. On an `ArrayList` both calls shift elements, O(n); for a playlist of a few hundred songs that's nothing.
+- **`sortBy` takes `Comparator<? super Song>`.** That's PECS from lesson 1: the comparator *consumes* songs, so a `Comparator<Object>` or a `Comparator<Record>` would be accepted too. It's exactly how `List.sort` is declared.
+- **The shuffle is repeatable.** `new Random(seed)` with seed 42 gives the same order on every run and every computer, so the output above is the output you'll get. A music app would use `new Random()` with no seed.
+- **`songs()` returns `List.copyOf(songs)`.** The caller gets a snapshot it can read but not change, so `Playlist` stays in charge of its own order and its `lastAction` stays true. Returning the private `ArrayList` itself would let any caller clear it.
+- **`removeShorterThan` counts by comparing sizes.** `removeIf` returns only `true` or `false`, so the method measures the size before and after.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"list is a List<Integer> holding [5, 9, 1]. What is it after list.remove(1)?", o:["[5, 9]","[9, 1]","[5, 1]","[5, 9, 1]"], a:2, w:"An int argument picks remove(int index), so the element at index 1, the 9, goes. To remove the value 1 instead, write list.remove(Integer.valueOf(1)), which gives [5, 9]."},
+{q:"Which operation is O(n) on an ArrayList but O(1) on a LinkedList?", o:["get(i)","add(e) at the end","add(0, e)","contains(e)"], a:2, w:"Inserting at the front shifts every element of the array along by one. A LinkedList only rewires the first node. get(i) is the other way round, and contains is O(n) on both."},
+{q:"You loop over a list with for-each and call list.remove(x) inside. What usually happens?", o:["The element is removed and the loop carries on normally","ConcurrentModificationException on the next step of the loop","A compile error","The list is copied first, so nothing goes wrong"], a:1, w:"The iterator notices the list's modification count changed and throws on the next call to next(). Use iterator.remove() or removeIf instead."},
+{q:"live is an ArrayList [a, b]. v = Collections.unmodifiableList(live); c = List.copyOf(live); then live.add(\"z\"). What do v and c hold?", o:["v [a, b], c [a, b]","v [a, b, z], c [a, b, z]","v [a, b], c [a, b, z]","v [a, b, z], c [a, b]"], a:3, w:"unmodifiableList is a read-only view of live, so it shows the new element. copyOf made an independent immutable copy when it was called."},
+{q:"What does Comparator.comparing(Song::artist).thenComparing(Song::title) sort by?", o:["Title, then artist","Artist, and title only where artists are equal","Artist and title added together as one string","Whichever field is shorter"], a:1, w:"thenComparing is only used to break ties left by the first comparator."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Clean up the order log
+
+You have `List<String> log` with entries like `"latte"`, `""`, `"tea"`, `"  "`, `"LATTE"`. Remove every blank entry (empty or only spaces) using an `Iterator`, then turn every entry into lower case in place with a `ListIterator`, then remove the second and later copies of each drink without using a `Set` (use `indexOf`). Print the list after each step.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Order log">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> log = new ArrayList<>(List.of("latte", "", "tea", "  ", "LATTE", "Mocha", "tea"));
+
+        Iterator<String> it = log.iterator();
+        while (it.hasNext()) {
+            if (it.next().isBlank()) it.remove();
+        }
+        System.out.println("no blanks:   " + log);
+
+        ListIterator<String> li = log.listIterator();
+        while (li.hasNext()) {
+            li.set(li.next().toLowerCase());
+        }
+        System.out.println("lower case:  " + log);
+
+        for (int i = log.size() - 1; i >= 0; i--) {
+            if (log.indexOf(log.get(i)) != i) log.remove(i);   // an earlier copy exists
+        }
+        System.out.println("first copies: " + log);
+    }
+}
+```
+
+```text
+no blanks:   [latte, tea, LATTE, Mocha, tea]
+lower case:  [latte, tea, latte, mocha, tea]
+first copies: [latte, tea, mocha]
+```
+
+</Run>
+
+`indexOf` finds the *first* position of an equal element, so an element whose first position isn't its own index is a later copy. Each `indexOf` is O(n), making the whole loop O(n²); lesson 3's `LinkedHashSet` does it in O(n).
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A game leaderboard
+
+A `record Run(String player, int score, int seconds)` holds one finished game. Sort a list of runs so the highest score comes first, ties go to the faster time, and remaining ties are by player name. Print the top three with their position.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Leaderboard">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Run> runs = new ArrayList<>(List.of(
+                new Run("Rafi", 900, 312),
+                new Run("Ana", 1200, 405),
+                new Run("Tom", 900, 298),
+                new Run("Nadia", 1200, 405),
+                new Run("Mahin", 1100, 350)));
+
+        runs.sort(Comparator.comparingInt(Run::score).reversed()
+                .thenComparingInt(Run::seconds)
+                .thenComparing(Run::player));
+
+        for (int i = 0; i < 3; i++) {
+            Run r = runs.get(i);
+            System.out.printf("%d. %-6s %5d pts %4ds%n", i + 1, r.player(), r.score(), r.seconds());
+        }
+        System.out.println("last place: " + runs.getLast().player());
+    }
+}
+
+record Run(String player, int score, int seconds) {}
+```
+
+```text
+1. Ana     1200 pts  405s
+2. Nadia   1200 pts  405s
+3. Mahin   1100 pts  350s
+last place: Rafi
+```
+
+</Run>
+
+Ana and Nadia tie on score and time, so the name decides. Note where `reversed()` sits: it flips everything built *before* it, so put it right after the score and add the tie-breakers afterwards.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Pages of results
+
+Write `static <T> List<T> page(List<T> items, int size, int number)` that returns page `number` (starting at 1) of `size` items as an immutable list, an empty list past the end, and throws `IllegalArgumentException` for a size or number below 1. Use `subList`, and make sure the result doesn't change if the original list changes later.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Paging">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> menu = new ArrayList<>(List.of("tea", "latte", "mocha", "chai", "flat white",
+                "cortado", "americano"));
+        for (int p = 1; p <= 4; p++) {
+            System.out.println("page " + p + ": " + page(menu, 3, p));
+        }
+
+        List<String> first = page(menu, 3, 1);
+        menu.set(0, "green tea");
+        System.out.println("kept: " + first + ", menu now starts " + menu.getFirst());
+
+        try {
+            page(menu, 0, 1);
+        } catch (IllegalArgumentException e) {
+            System.out.println("caught: " + e.getMessage());
+        }
+    }
+
+    static <T> List<T> page(List<T> items, int size, int number) {
+        if (size < 1 || number < 1) throw new IllegalArgumentException("size and number start at 1");
+        int from = (number - 1) * size;
+        if (from >= items.size()) return List.of();
+        int to = Math.min(from + size, items.size());
+        return List.copyOf(items.subList(from, to));
+    }
+}
+```
+
+```text
+page 1: [tea, latte, mocha]
+page 2: [chai, flat white, cortado]
+page 3: [americano]
+page 4: []
+kept: [tea, latte, mocha], menu now starts green tea
+caught: size and number start at 1
+```
+
+</Run>
+
+`subList` alone would return a live view, so changing `menu` would change the page too. `List.copyOf` turns it into a snapshot. `Math.min` stops the last page running off the end.
+
+</details>
+</div>

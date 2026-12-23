@@ -1,0 +1,785 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Nested, inner and anonymous classes"
+track: o
+module: o11
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Java lets you declare a class inside another class, inside a method, or right in the middle of an expression. Each kind sees a different amount of the code around it and carries a different amount of baggage. You'll learn static nested classes, inner classes and Outer.this, local classes, anonymous classes, exactly what each one captures, and how to choose. The project is a linked list with a nested Node class and an inner iterator that works with the for-each loop."
+next:
+  href: lessons/exceptions/
+  label: "Next: Exceptions"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Classes that live inside others
+
+<Fig name="o11-nested" wide caption="A <b>static nested</b> object has no link to an outer object. An <b>inner</b> object holds a hidden field, <code>this$0</code>, pointing at the outer object that created it. <b>Local</b> and <b>anonymous</b> objects hold copies of the local variables they use, named <code>val$...</code>, and a <code>this$0</code> as well when they use the outer object." />
+
+Three ideas carry this lesson:
+
+1. **Nesting is about where a class belongs.** A class that only makes sense as part of another, like a list's node or a pizza's builder, can be declared inside it. It gets a name like `Pizza.Builder`, and it may use the outer class's private members.
+2. **`static` decides whether there's an outer object.** A static nested class is independent. An inner class (no `static`) is tied to one outer object and can use that object's fields directly, because each inner object secretly holds a reference to it.
+3. **Local and anonymous classes capture by copying.** A class declared inside a method can use the method's local variables, but it gets *copies* of them. That's why those variables must never change: Java insists they be *effectively final* so the copy and the original can't disagree.
+
+## <span class="sec-tag">The theory</span>Four kinds of nested class
+
+### The four kinds at a glance
+
+| Kind | Declared | Has an outer object? | Typical use |
+|---|---|---|---|
+| **static nested** | `static class Node` inside a class | no | helpers, builders, nodes, `Map.Entry` |
+| **inner** | `class Itr` (no `static`) inside a class | yes, `Outer.this` | iterators and views over the outer object |
+| **local** | a named class inside a method body | if the method is an instance method | a helper used a few times in one method |
+| **anonymous** | `new Type() { ... }` in an expression | same as local | a one-off implementation of an interface or abstract class |
+
+Nested interfaces, enums and records are always static, whether or not you write the word.
+
+### Static nested classes
+
+A static nested class is a normal class that happens to be declared inside another one. It has no link to any outer object, so you create it with only the outer class's name:
+
+```java
+class Pizza {
+    private Pizza(Builder b) { ... }          // private: only Builder may call it
+
+    static class Builder {
+        Builder topping(String t) { ... }
+        Pizza build() { return new Pizza(this); }
+    }
+}
+
+Pizza p = new Pizza.Builder().topping("olive").build();
+```
+
+Why nest it rather than writing a top-level `PizzaBuilder`? Three reasons. The name says it belongs to `Pizza`. The outer and nested classes can use each other's **private** members, so `Pizza`'s constructor can stay private. And the nested class itself can be private, hiding a helper (like a list's `Node`) that nobody outside should know about. The JDK does this everywhere: `Map.Entry`, `AbstractMap.SimpleEntry`, `Character.UnicodeBlock`.
+
+### Inner classes and Outer.this
+
+Leave out `static` and you get an **inner class**. Every inner object belongs to exactly one outer object and can read and write that object's fields as if they were its own:
+
+```java
+class Cafe {
+    private int takings;
+
+    class Till {
+        void ring(int cents) { takings += cents; }   // this Till's Cafe
+    }
+}
+```
+
+To create one you need an outer object. Inside an instance method of `Cafe`, `new Till()` uses `this` automatically. From outside, you write the outer object before `new`, which looks odd the first time you see it:
+
+```java
+Cafe bean = new Cafe();
+Cafe.Till front = bean.new Till();
+```
+
+If the inner class has a member with the same name as the outer one, the inner one **shadows** it. You reach the outer one with `Outer.this.name`:
+
+```java
+class Till {
+    private final String name;                     // shadows Cafe's name
+    void ring(int cents) {
+        System.out.println(name + " at " + Cafe.this.name);
+    }
+}
+```
+
+Since Java 16 an inner class may also declare static members, which older Java refused.
+
+### Local classes
+
+A **local class** is declared inside a method (or any block) and is visible only from there down to the end of that block. It can use the method's parameters and local variables, and in an instance method the outer object too:
+
+```java
+static int countLongerThan(String[] words, int limit) {
+    class Longer {
+        boolean test(String s) { return s.length() > limit; }   // captures limit
+    }
+    ...
+}
+```
+
+Use one when a helper class is needed only inside one method and you want to give it a name, a constructor or more than one method.
+
+### Anonymous classes
+
+An **anonymous class** is declared and instantiated in one expression. It implements an interface or extends a class, and has no name:
+
+```java
+Greeter formal = new Greeter() {
+    @Override
+    public String greet(String name) { return "Good morning, " + name + "."; }
+};
+```
+
+It can't have a constructor, but it can pass arguments to its superclass's constructor (`new Discount("happy hour") { ... }`), have fields, and run code in an **instance initialiser** block. Anonymous classes were Java's way to pass behaviour around before Java 8. Today, when the interface has exactly one abstract method, a **lambda** (lesson l5) is shorter: `Greeter formal = name -> "Good morning, " + name + ".";`. Anonymous classes are still the tool when you need state, several methods, or to extend an abstract class. One difference to remember: inside an anonymous class, `this` means the anonymous object; inside a lambda, `this` means the enclosing object.
+
+### What gets captured, and why it must be effectively final
+
+When a local or anonymous class uses a local variable, javac doesn't share the variable. It **copies the value** into a hidden field of the new object (`val$limit`). The method may finish and its local variables disappear, but the object can live on, so it needs its own copy.
+
+A copy that could go out of date would be a nasty bug, so Java forbids the situation: a captured local must be **final** or **effectively final**, meaning it's never assigned again after it's initialised. Try to change it, inside or outside the class, and you get:
+
+```text
+error: local variables referenced from an inner class must be final or effectively final
+```
+
+If you really need a changing value, keep it in a **field** (of the local class, or of an object both sides share). The old trick of a one-element array `int[] count = {0}` works too, but it hides what's going on; prefer a field, or an `AtomicInteger` once you reach Section 4.
+
+### The hidden reference and memory leaks
+
+An inner object's `this$0` is a real reference. As long as the inner object is reachable, so is its outer object, and everything the outer object holds. Picture a `Photo` with a 20 MB pixel array and an inner `Thumbnail` holding a short label. Keep a thousand thumbnails in a cache and you keep a thousand photos alive too.
+
+So the standard advice is: **if a nested class doesn't need the outer object, make it static.** It's smaller, it can be created on its own, and it can't leak its outer object. Recent versions of javac leave out `this$0` when an inner class never uses it, but don't rely on that: say what you mean with `static`.
+
+### Which one should I use?
+
+1. Does the helper need to be visible outside one method? If not, a **local** class, or an **anonymous** class for a one-off, or a lambda for a single-method interface.
+2. Does it need the fields of a particular outer object? Then an **inner** class (iterators, views, event handlers tied to one window).
+3. Otherwise, a **static nested** class. That's the right default.
+4. And if it doesn't really belong to the outer class at all, make it a top-level class.
+
+<Callout kind="core">
+The JVM has no idea what a nested class is: every nested class becomes its own <code>.class</code> file, such as <code>Pizza$Builder.class</code>, <code>Cafe$Till.class</code>, <code>Main$1.class</code> for the first anonymous class and <code>Main$1Longer.class</code> for a local class. Before Java 11, a nested class reading its outer class's private field made javac generate hidden <code>access$000</code> methods, because to the JVM they were unrelated classes. Since Java 11 the class files list each other as <b>nestmates</b> (the <code>NestHost</code> and <code>NestMembers</code> attributes), and the JVM allows private access between them directly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Each kind at work
+
+A static nested builder. Notice that `Pizza`'s constructor is private, yet `Builder.build()` may call it, and `Pizza`'s constructor may read the builder's private fields.
+
+<Run title="1. A static nested builder">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Pizza dinner = new Pizza.Builder("medium")
+                .cheese()
+                .topping("mushroom")
+                .topping("olive")
+                .build();
+        System.out.println(dinner);
+
+        Pizza.Builder plain = new Pizza.Builder("small");   // no Pizza object needed
+        System.out.println(plain.build());
+    }
+}
+
+class Pizza {
+    private final String size;
+    private final boolean extraCheese;
+    private final List<String> toppings;
+
+    private Pizza(Builder b) {                 // only code inside Pizza can call this
+        size = b.size;                         // reads the builder's private fields
+        extraCheese = b.extraCheese;
+        toppings = List.copyOf(b.toppings);
+    }
+
+    @Override
+    public String toString() {
+        return size + " pizza" + (extraCheese ? " with extra cheese" : "")
+                + (toppings.isEmpty() ? "" : ", topped with " + String.join(" and ", toppings));
+    }
+
+    static class Builder {
+        private final String size;
+        private boolean extraCheese;
+        private final List<String> toppings = new ArrayList<>();
+
+        Builder(String size) { this.size = size; }
+        Builder cheese() { extraCheese = true; return this; }
+        Builder topping(String t) { toppings.add(t); return this; }
+        Pizza build() { return new Pizza(this); }
+    }
+}
+```
+
+```text
+medium pizza with extra cheese, topped with mushroom and olive
+small pizza
+```
+
+</Run>
+
+An inner class: each `Till` adds to the takings of the `Cafe` it belongs to. Two tills of one café share one total; a second café keeps its own. `Cafe.this.name` reaches past the till's own `name`.
+
+<Run title="2. Inner classes and Outer.this">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Cafe bean = new Cafe("Bean Bar");
+        Cafe.Till front = bean.new Till("front");
+        Cafe.Till window = bean.new Till("window");
+        front.ring(320);
+        window.ring(250);
+        front.ring(410);
+        System.out.println(bean.report());
+
+        Cafe leaf = new Cafe("Leaf and Cup");
+        leaf.openTill().ring(180);
+        System.out.println(leaf.report());
+    }
+}
+
+class Cafe {
+    private final String name;
+    private int takings;                       // in cents
+    private int sales;
+
+    Cafe(String name) { this.name = name; }
+
+    Till openTill() {
+        return new Till("main");               // means this.new Till("main")
+    }
+
+    String report() {
+        return String.format("%s: %d sales, %d.%02d", name, sales, takings / 100, takings % 100);
+    }
+
+    class Till {
+        private final String name;             // shadows Cafe's name
+
+        Till(String name) { this.name = name; }
+
+        void ring(int cents) {
+            takings += cents;                  // the outer object's private fields
+            sales++;
+            System.out.println(name + " till at " + Cafe.this.name + " rang " + cents);
+        }
+    }
+}
+```
+
+```text
+front till at Bean Bar rang 320
+window till at Bean Bar rang 250
+front till at Bean Bar rang 410
+Bean Bar: 3 sales, 9.80
+main till at Leaf and Cup rang 180
+Leaf and Cup: 1 sales, 1.80
+```
+
+</Run>
+
+A local class captures the parameter `limit`. Because `Longer` is a real class, it can have a field of its own, which is where the changing count lives.
+
+<Run title="3. A local class">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        String[] menu = {"tea", "latte", "flat white", "mocha", "hot chocolate"};
+        System.out.println(longerThan(menu, 4));
+        System.out.println(longerThan(menu, 6));
+    }
+
+    static String longerThan(String[] words, int limit) {
+        class Longer {                                   // visible only in this method
+            int found;                                   // state belongs in a field
+
+            boolean test(String s) {
+                boolean yes = s.length() > limit;        // captures the parameter limit
+                if (yes) found++;
+                return yes;
+            }
+        }
+        Longer check = new Longer();
+        StringJoiner out = new StringJoiner("; ");
+        for (String w : words) {
+            if (check.test(w)) out.add(w);
+        }
+        return check.found + " longer than " + limit + ": " + out;
+    }
+}
+```
+
+```text
+4 longer than 4: latte; flat white; mocha; hot chocolate
+2 longer than 6: flat white; hot chocolate
+```
+
+</Run>
+
+And here's what happens if you try to change a captured local. The class gets a copy of `count`, so changing it makes no sense, and javac says so.
+
+<Run title="4. Captured variables must be effectively final" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int count = 0;
+        Runnable tick = new Runnable() {
+            @Override
+            public void run() {
+                count++;                       // tries to change the captured copy
+            }
+        };
+        tick.run();
+        System.out.println(count);
+    }
+}
+```
+
+```text
+Main.java:7: error: local variables referenced from an inner class must be final or effectively final
+                count++;                       // tries to change the captured copy
+                ^
+1 error
+```
+
+</Run>
+
+Anonymous classes: one implements an interface, one keeps state and captures a local, one extends an abstract class and passes an argument to its constructor. The last lines show the names javac gave them.
+
+<Run title="5. Anonymous classes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Greeter formal = new Greeter() {
+            @Override
+            public String greet(String name) { return "Good morning, " + name + "."; }
+        };
+
+        String drink = "cocoa";                    // effectively final, so it can be captured
+        Greeter friendly = new Greeter() {
+            private int served;                    // an anonymous class may have fields
+
+            @Override
+            public String greet(String name) {
+                served++;
+                return "Hey " + name + "! Your " + drink + " is ready (#" + served + ")";
+            }
+        };
+
+        Discount happyHour = new Discount("happy hour") {
+            {   // an instance initialiser runs when the object is made
+                System.out.println("made the " + label + " discount");
+            }
+            @Override
+            int apply(int cents) { return cents * 80 / 100; }
+        };
+
+        System.out.println(formal.greet("Ms Rahman"));
+        System.out.println(friendly.greet("Tom"));
+        System.out.println(friendly.greet("Ana"));
+        System.out.println("350 becomes " + happyHour.apply(350));
+        System.out.println(formal.getClass().getName() + " " + friendly.getClass().getName()
+                + " " + happyHour.getClass().getName());
+        System.out.println("anonymous? " + formal.getClass().isAnonymousClass());
+    }
+}
+
+interface Greeter {
+    String greet(String name);
+}
+
+abstract class Discount {
+    final String label;
+
+    Discount(String label) { this.label = label; }
+
+    abstract int apply(int cents);
+}
+```
+
+```text
+made the happy hour discount
+Good morning, Ms Rahman.
+Hey Tom! Your cocoa is ready (#1)
+Hey Ana! Your cocoa is ready (#2)
+350 becomes 280
+Main$1 Main$2 Main$3
+anonymous? true
+```
+
+</Run>
+
+<Callout kind="cs">
+C# nested classes are all like Java's <b>static</b> nested classes: they never hold a reference to an outer object, and you pass one in yourself if you need it. Java's inner classes, with their hidden <code>Outer.this</code>, have no direct C# equivalent, and Java's anonymous classes do the job that C# gives to lambdas and delegates.
+</Callout>
+
+## <span class="sec-tag">The project</span>A linked list with an inner iterator
+
+A linked list stores each value in a small **node** object that points to the next one. The node is a perfect static nested class: it belongs to the list, nobody else should see it, and it doesn't need to know which list it's in. The **iterator** is the opposite: it walks one particular list and, when you remove through it, changes that list's `head`, `tail` and `size`. So it's an inner class. Because the list implements `Iterable<String>`, the for-each loop uses our iterator automatically.
+
+<Run title="6. StringList">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        StringList orders = new StringList();
+        orders.add("latte");
+        orders.add("mocha");
+        orders.add("tea");
+        orders.add("mint tea");
+        orders.addFirst("espresso");
+        System.out.println(orders + ", size " + orders.size() + ", second is " + orders.get(1));
+
+        StringJoiner loud = new StringJoiner(" ");
+        for (String drink : orders) {                    // uses our inner iterator
+            loud.add(drink.toUpperCase());
+        }
+        System.out.println(loud);
+
+        Iterator<String> it = orders.iterator();
+        while (it.hasNext()) {
+            if (it.next().startsWith("m")) it.remove(); // remove through the iterator
+        }
+        System.out.println("without m drinks: " + orders + ", size " + orders.size());
+
+        int shortOnes = orders.count(new StringList.Filter() {   // anonymous class
+            @Override
+            public boolean keep(String s) { return s.length() <= 5; }
+        });
+        System.out.println(shortOnes + " short names");
+
+        try {
+            for (String drink : orders) {
+                if (drink.equals("espresso")) orders.add("cake");   // changes the list mid-loop
+            }
+        } catch (ConcurrentModificationException e) {
+            System.out.println("caught: the list changed during the loop");
+        }
+        System.out.println(orders);
+    }
+}
+
+class StringList implements Iterable<String> {
+    interface Filter { boolean keep(String s); }        // nested interface: always static
+
+    private static class Node {                         // static: a node needs no list
+        final String value;
+        Node next;
+        Node(String value, Node next) { this.value = value; this.next = next; }
+    }
+
+    private Node head, tail;
+    private int size;
+    private int modCount;                               // counts changes, for fail-fast loops
+
+    void addFirst(String value) {
+        head = new Node(value, head);
+        if (tail == null) tail = head;
+        size++;
+        modCount++;
+    }
+
+    void add(String value) {
+        Node node = new Node(value, null);
+        if (tail == null) head = node; else tail.next = node;
+        tail = node;
+        size++;
+        modCount++;
+    }
+
+    String get(int index) {
+        Objects.checkIndex(index, size);
+        Node n = head;
+        for (int i = 0; i < index; i++) n = n.next;
+        return n.value;
+    }
+
+    int size() { return size; }
+
+    int count(Filter filter) {
+        int n = 0;
+        for (String s : this) if (filter.keep(s)) n++;
+        return n;
+    }
+
+    @Override
+    public Iterator<String> iterator() { return new Itr(); }
+
+    @Override
+    public String toString() {
+        StringJoiner out = new StringJoiner(", ", "[", "]");
+        for (String s : this) out.add(s);
+        return out.toString();
+    }
+
+    private class Itr implements Iterator<String> {     // inner: works on one list
+        private Node next = head;                       // StringList.this.head
+        private Node current;                           // last node returned
+        private Node previous;                          // the node before current
+        private int expectedModCount = modCount;
+
+        @Override
+        public boolean hasNext() { return next != null; }
+
+        @Override
+        public String next() {
+            if (modCount != expectedModCount) throw new ConcurrentModificationException();
+            if (next == null) throw new NoSuchElementException();
+            if (current != null) previous = current;
+            current = next;
+            next = next.next;
+            return current.value;
+        }
+
+        @Override
+        public void remove() {
+            if (current == null) throw new IllegalStateException("call next() first");
+            if (previous == null) head = next; else previous.next = next;
+            if (current == tail) tail = previous;
+            current = null;
+            StringList.this.size--;                     // the outer object, spelled out
+            modCount++;
+            expectedModCount = modCount;
+        }
+    }
+}
+```
+
+```text
+[espresso, latte, mocha, tea, mint tea], size 5, second is latte
+ESPRESSO LATTE MOCHA TEA MINT TEA
+without m drinks: [espresso, latte, tea], size 3
+2 short names
+caught: the list changed during the loop
+[espresso, latte, tea, cake]
+```
+
+</Run>
+
+The interesting parts:
+
+- **`Node` is private and static.** Code outside `StringList` can't even name it, so nobody can build a broken chain of nodes, and a node carries only a value and a link, no hidden reference to a list.
+- **`Itr` is a private inner class.** Its field initialisers `next = head` and `expectedModCount = modCount` read the fields of the list that called `new Itr()`. `remove()` changes that list's `head`, `tail`, `size` and `modCount`; writing `StringList.this.size--` makes the hidden reference visible. Every call to `iterator()` makes a fresh, independent `Itr`.
+- **Fail-fast iteration.** Each change to the list bumps `modCount`. An iterator remembers the value it started with, and if the list changes behind its back it throws `ConcurrentModificationException` at its next step rather than walking a half-changed chain. That's what happens to the loop in `main`: the `add("cake")` itself succeeds, and the very next step of the loop throws. Removing through the iterator itself updates both counts, so it's allowed. `ArrayList` and the other JDK collections work exactly this way (lesson l2).
+- **`Filter` is a nested interface**, so callers write `StringList.Filter`, and `main` passes an anonymous class that implements it. `count`, `toString` and the for-each loops all reuse the same iterator.
+- The list holds only `String`s. In lesson l1 you'll turn it into `LinkedList<T>`, which holds any type, with generics.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Cafe has an inner class Till (no static). How do you create a Till for the Cafe object bean from outside Cafe?", o:["new Cafe.Till()","Cafe.Till.new(bean)","bean.new Till()","new Till(bean)"], a:2, w:"An inner object must belong to an outer object, so you name that object before new. Inside Cafe's own instance methods, new Till() means this.new Till()."},
+{q:"Inside the inner class Till, both Till and Cafe have a field called name. How does Till's code read Cafe's name?", o:["Cafe.this.name","super.name","outer.name","Cafe.name"], a:0, w:"Outer.this is the hidden reference to the enclosing object. Cafe.name would mean a static field."},
+{q:"Why must a local variable used inside an anonymous class be effectively final?", o:["So the JIT can inline it","Because anonymous classes can't have fields","Because local variables live on the heap","Because the class gets a copy of its value, and a copy of a changing variable would silently go out of date"], a:3, w:"javac copies the value into a hidden val$ field when the object is made. Forbidding changes guarantees the copy and the original always agree."},
+{q:"Which kind of nested class never holds a reference to an outer object?", o:["An inner class","A static nested class","An anonymous class created in an instance method","A local class in an instance method"], a:1, w:"A static nested class has no enclosing instance. Inner, local and anonymous classes in instance code may hold this$0."},
+{q:"A cache keeps thousands of small Summary objects, and memory fills up with the huge Report objects they came from. Summary is an inner class of Report. What's the usual fix?", o:["Call System.gc() more often","Make Report final","Use an anonymous class instead","Make Summary a static nested class and pass it only the values it needs"], a:3, w:"Each inner Summary keeps its Report reachable through this$0. A static nested class has no such link, so the reports can be collected."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Two cursors on one playlist
+
+Write a class `Playlist` holding a list of song names, with an inner class `Cursor` that has `String current()`, `void forward()` and `void back()`, wrapping around at both ends. Make two cursors on the same playlist, move them differently, and show that they're independent but read the same songs. Then add a song to the playlist and show that both cursors can reach it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Playlist cursors">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Playlist rainy = new Playlist(List.of("Intro", "Drizzle", "Puddles"));
+        Playlist.Cursor mine = rainy.new Cursor();
+        Playlist.Cursor yours = rainy.new Cursor();
+
+        mine.forward();
+        yours.back();
+        System.out.println("mine: " + mine.current() + ", yours: " + yours.current());
+
+        rainy.add("Sunshine");
+        yours.forward();
+        System.out.println("yours after one forward: " + yours.current());
+        mine.back();
+        mine.back();
+        System.out.println("mine after two backs: " + mine.current());
+    }
+}
+
+class Playlist {
+    private final List<String> songs;
+
+    Playlist(List<String> songs) { this.songs = new ArrayList<>(songs); }
+
+    void add(String song) { songs.add(song); }
+
+    class Cursor {
+        private int index;
+
+        String current() { return songs.get(index); }
+        void forward() { index = (index + 1) % songs.size(); }
+        void back() { index = (index - 1 + songs.size()) % songs.size(); }
+    }
+}
+```
+
+```text
+mine: Drizzle, yours: Puddles
+yours after one forward: Sunshine
+mine after two backs: Sunshine
+```
+
+</Run>
+
+Each cursor keeps its own `index`, but both read the outer object's `songs`, so a song added to the playlist is visible to both at once.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Three ways to set an alarm
+
+A `Kitchen` keeps a list of `Alarm` objects (`interface Alarm { void ring(String time); }`) and rings them all with `ringAll(String time)`. Register three alarms: one written as a static nested class, one as a local class inside `main` that captures a local variable, and one as an anonymous class. Print each class's name with `getClass().getName()`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Alarms">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class OvenAlarm implements Alarm {             // static nested
+        @Override
+        public void ring(String time) { System.out.println(time + " oven: bread is ready"); }
+    }
+
+    public static void main(String[] args) {
+        String cook = "Rafi";
+        class CookAlarm implements Alarm {                 // local, captures cook
+            @Override
+            public void ring(String time) { System.out.println(time + " " + cook + ": break time"); }
+        }
+
+        Kitchen kitchen = new Kitchen();
+        kitchen.register(new OvenAlarm());
+        kitchen.register(new CookAlarm());
+        kitchen.register(new Alarm() {                     // anonymous
+            @Override
+            public void ring(String time) { System.out.println(time + " door: open for lunch"); }
+        });
+        kitchen.ringAll("11:30");
+    }
+}
+
+interface Alarm {
+    void ring(String time);
+}
+
+class Kitchen {
+    private final List<Alarm> alarms = new ArrayList<>();
+
+    void register(Alarm a) { alarms.add(a); }
+
+    void ringAll(String time) {
+        for (Alarm a : alarms) {
+            a.ring(time);
+            System.out.println("    (" + a.getClass().getName() + ")");
+        }
+    }
+}
+```
+
+```text
+11:30 oven: bread is ready
+    (Main$OvenAlarm)
+11:30 Rafi: break time
+    (Main$1CookAlarm)
+11:30 door: open for lunch
+    (Main$1)
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Fix the leak
+
+Here `Thumbnail` is an inner class of `Photo`, so every thumbnail keeps its whole photo, pixels and all, alive. Rewrite `Thumbnail` as a static nested class that receives only the title it needs, and use reflection (`Thumbnail.class.getDeclaredFields()`) to print its field names before and after, sorted.
+
+```java
+class Photo {
+    private final String title;
+    private final byte[] pixels = new byte[20_000_000];
+    Photo(String title) { this.title = title; }
+
+    class Thumbnail {
+        String label() { return "[" + title + "]"; }
+    }
+}
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="No more leak">
+
+```java
+import java.lang.reflect.Field;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Photo beach = new Photo("Cox's Bazar");
+        Photo.Thumbnail small = beach.thumbnail();
+        System.out.println(small.label());
+        System.out.println("Thumbnail fields: " + fieldNames(Photo.Thumbnail.class));
+        System.out.println("pixels kept by the photo: " + beach.size());
+        // beach can now be garbage collected while small lives on
+    }
+
+    static List<String> fieldNames(Class<?> type) {
+        List<String> names = new ArrayList<>();
+        for (Field f : type.getDeclaredFields()) names.add(f.getName());
+        Collections.sort(names);
+        return names;
+    }
+}
+
+class Photo {
+    private final String title;
+    private final byte[] pixels = new byte[2_000];   // smaller here, to keep the demo light
+
+    Photo(String title) { this.title = title; }
+
+    int size() { return pixels.length; }
+
+    Thumbnail thumbnail() { return new Thumbnail(title); }
+
+    static class Thumbnail {                          // no hidden this$0
+        private final String title;
+
+        Thumbnail(String title) { this.title = title; }
+
+        String label() { return "[" + title + "]"; }
+    }
+}
+```
+
+```text
+[Cox's Bazar]
+Thumbnail fields: [title]
+pixels kept by the photo: 2000
+```
+
+</Run>
+
+With the original inner class, the sorted list is `[this$0]`: the only thing the thumbnail stores is a reference to the photo. The static version stores only `title`.
+
+</details>
+</div>

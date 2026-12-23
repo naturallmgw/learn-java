@@ -1,0 +1,453 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Your first Java program"
+track: f
+module: f1
+meta: about 45 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Java programs are written once and run on any computer with a Java Virtual Machine. You'll install JDK 25, write Hello, World, compile it with javac, run it with java, try the one-file shortcuts that modern Java gives beginners, meet JShell and an IDE, and finish by looking inside the .class file to see the bytecode the JVM actually runs."
+next:
+  href: lessons/variables-and-types/
+  label: "Next: Variables and primitive types"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Write once, run anywhere
+
+<Fig name="f1-pipeline" wide caption="<b>javac</b> turns your source into <b>bytecode</b> in a .class file. The <b>JVM</b> loads that file, starts running it straight away in its interpreter, and compiles the parts that run often into real machine code." />
+
+Three ideas carry this lesson:
+
+1. **Java is compiled twice.** First `javac` turns `Main.java` into `Main.class`, which holds *bytecode*: instructions for an imaginary computer called the Java Virtual Machine. Later, while your program runs, the JVM's JIT compiler turns busy bytecode into real machine code for your actual processor.
+2. **The JDK is the toolbox, the JVM is the engine.** The Java Development Kit gives you `javac`, `java`, `jshell`, `javap`, `jar` and the whole standard library. The JVM is the part inside `java` that runs bytecode.
+3. **Every program starts at `main`.** The JVM looks for a method called `main` and runs it from top to bottom. When `main` returns, the program ends.
+
+## <span class="sec-tag">The theory</span>The tools and the shape of a program
+
+### What Java is
+
+Java is a general-purpose, statically typed, object-oriented language created at Sun Microsystems and released in 1996. It is now developed in the open as **OpenJDK**, led by Oracle with help from Red Hat, Amazon, Microsoft, Google, SAP and many others. A new version comes out every March and September. Every two years one version is a **long-term support (LTS)** release that companies stay on for years: Java 17, Java 21, and **Java 25** (September 2025), which this course uses.
+
+Java runs bank systems, Android apps, Minecraft, big-data tools like Kafka and Spark, and most of the web back ends you've never heard of. It's popular for the same reasons it's sometimes called verbose: it is explicit, it checks a lot at compile time, and it changes carefully, so code written fifteen years ago still compiles today.
+
+### Installing JDK 25
+
+You need a **JDK**, not just a runtime. Any OpenJDK build works; they're all built from the same source:
+
+- **Windows and macOS**: download *Eclipse Temurin 25* from adoptium.net and run the installer, or use `winget install EclipseAdoptium.Temurin.25.JDK` on Windows and `brew install --cask temurin@25` on macOS.
+- **Ubuntu and Debian**: `sudo apt install openjdk-25-jdk`.
+- **Any system**: SDKMAN! (`sdk install java 25-tem`) lets you keep several versions side by side.
+
+Then check it worked:
+
+```shell
+$ java -version
+openjdk version "25.0.1" 2025-10-21 LTS
+$ javac -version
+javac 25.0.1
+```
+
+If `java` works but `javac` doesn't, you installed only a runtime (a JRE). Install the full JDK.
+
+### Compile, then run
+
+Save this as `Main.java`. The file name must match the public class name, capital letters included.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, Java!");
+    }
+}
+```
+
+```shell
+$ javac Main.java      # writes Main.class next to it
+$ java Main            # runs the class (no .class on the end)
+Hello, Java!
+```
+
+Line by line:
+
+| Code | Means |
+|---|---|
+| `public class Main` | Every Java method lives inside a class. This one is called `Main` and anyone may use it. |
+| `public static void main(String[] args)` | The entry point. `public` so the JVM can call it, `static` so no object is needed, `void` because it returns nothing, and `args` holds any words typed after the class name. |
+| `System.out.println(...)` | `System` is a class in `java.lang`, `out` is its standard-output stream, and `println` prints a line. |
+| `;` and `{ }` | Every statement ends with a semicolon. Braces group statements into blocks. |
+
+### Two shortcuts for small programs
+
+**Run a source file directly.** Since Java 11, `java Main.java` compiles the file in memory and runs it, with no `.class` left behind. Since Java 22 this even works when the program is spread over several `.java` files in the same folder. It's perfect for learning and for scripts.
+
+**Compact source files.** Java 25 made the beginner's version official. A file that contains only methods and fields is wrapped in a class for you, `main` doesn't need `public static` or `String[] args`, and the new `IO` class gives you simple `println` and `readln` methods:
+
+```java
+// Hi.java
+void main() {
+    IO.println("Hello from a compact source file!");
+    String name = IO.readln("Your name? ");
+    IO.println("Hi, " + name);
+}
+```
+
+```shell
+$ java Hi.java
+Hello from a compact source file!
+Your name? Ana
+Hi, Ana
+```
+
+This course writes full classes with `public static void main(String[] args)`, because that's what you'll see in every real project, library and job interview. Use compact files whenever you want a quick experiment.
+
+### JShell: Java one line at a time
+
+`jshell` is an interactive prompt. Type an expression and see its value at once, without a class or `main`:
+
+```shell
+$ jshell
+jshell> 7 * 6
+$1 ==> 42
+jshell> "Java".toUpperCase()
+$2 ==> "JAVA"
+jshell> /exit
+```
+
+Keep it open while you work through this course: it's the fastest way to answer "what does this do?".
+
+### An IDE
+
+For anything bigger than one file, use an editor that understands Java. **IntelliJ IDEA Community Edition** is free and the most popular. **VS Code** with the *Extension Pack for Java* and **Eclipse** are good too. An IDE compiles as you type, underlines mistakes, completes method names, and has a debugger (lesson 10). Pressing its green Run button does exactly what you did by hand: it runs `javac`, then `java`.
+
+<Callout kind="cs">
+If you know C#, Java will feel familiar: <code>javac</code> plays the part of Roslyn, bytecode plays the part of IL, and the JVM plays the part of the CLR with its JIT. The biggest early differences: Java has no top-level statements in normal files, method names start with lower case (<code>println</code>, not <code>WriteLine</code>), and there's no <code>var</code> for fields, only for local variables.
+</Callout>
+
+## <span class="sec-tag">The code</span>Your first programs
+
+Every program on this site has a **Run it** button. It sends the code to Compiler Explorer, which compiles it with a real JDK 25 and runs it. Press **Edit** to change the code first. The output under each program is what our own run printed.
+
+<Run title="1. Hello, Java">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Hello, Java!");
+    }
+}
+```
+
+```text
+Hello, Java!
+```
+
+</Run>
+
+`println` ends the line; `print` doesn't. `printf` fills in a template, which you'll use a lot from lesson 3 on.
+
+<Run title="2. print, println and printf">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.print("Brewing");
+        System.out.print("...");
+        System.out.println(" done.");
+        System.out.println("Java " + 25 + " is an LTS release");
+        System.out.printf("%s has %d letters%n", "Bytecode", "Bytecode".length());
+        System.out.println();              // an empty line
+        System.out.println("Tabs\tand\nnew lines");
+    }
+}
+```
+
+```text
+Brewing... done.
+Java 25 is an LTS release
+Bytecode has 8 letters
+
+Tabs	and
+new lines
+```
+
+</Run>
+
+Programs can be wrong in two ways. A **compile error** means `javac` refused to make a `.class` file at all. Run this one and read the message: it names the file, the line, and what it expected.
+
+<Run title="3. A compile error" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Missing a semicolon")
+    }
+}
+```
+
+```text
+Main.java:3: error: ';' expected
+        System.out.println("Missing a semicolon")
+                                                 ^
+1 error
+```
+
+</Run>
+
+A **runtime exception** means the program compiled but something went wrong while it ran. The JVM prints the exception and a *stack trace*: the chain of method calls that led to the problem, newest first.
+
+<Run title="4. A runtime exception">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Before the problem");
+        int cups = 0;
+        System.out.println(12 / cups);
+        System.out.println("Never printed");
+    }
+}
+```
+
+```text
+Before the problem
+Exception in thread "main" java.lang.ArithmeticException: / by zero
+	at Main.main(Main.java:5)
+```
+
+</Run>
+
+The program stopped at line 5 with a non-zero exit code. Lesson 10 is all about reading these messages; for now, notice that `Main.java:5` tells you exactly where to look.
+
+`args` holds the words typed after the class name: `java Main espresso 2` makes `args` an array holding `"espresso"` and `"2"`. With no words it's an empty array, never `null`. The Run button below passes those two words for you.
+
+<Run title="5. Command-line arguments" args="espresso 2">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("You passed " + args.length + " arguments");
+        for (String a : args) {
+            System.out.println("- " + a);
+        }
+    }
+}
+```
+
+```text
+You passed 2 arguments
+- espresso
+- 2
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>Hello three ways, then look inside
+
+First, the same greeting written three ways inside one program: a plain `println`, a method you write yourself, and a second class with its own method. A file may contain several classes, but at most one `public` one, named after the file.
+
+<Run title="6. Three ways to say hello">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        // 1. Straight from main
+        System.out.println("Hello, Java!");
+
+        // 2. From a static method in the same class
+        greet("Mahin");
+
+        // 3. From an object of another class
+        Barista barista = new Barista("Rafi");
+        barista.serve("flat white");
+    }
+
+    static void greet(String name) {
+        System.out.println("Hello, " + name + "!");
+    }
+}
+
+class Barista {
+    private final String name;
+
+    Barista(String name) {
+        this.name = name;
+    }
+
+    void serve(String drink) {
+        System.out.println(name + " says: one " + drink + ", coming up.");
+    }
+}
+```
+
+```text
+Hello, Java!
+Hello, Mahin!
+Rafi says: one flat white, coming up.
+```
+
+</Run>
+
+Now look inside. Compile the one-class version from the top of this lesson and ask `javap`, the class-file disassembler that comes with the JDK, to show the bytecode:
+
+```shell
+$ javac Main.java
+$ javap -c Main
+Compiled from "Main.java"
+public class Main {
+  public Main();
+    Code:
+       0: aload_0
+       1: invokespecial #1      // Method java/lang/Object."<init>":()V
+       4: return
+
+  public static void main(java.lang.String[]);
+    Code:
+       0: getstatic     #7      // Field java/lang/System.out:Ljava/io/PrintStream;
+       3: ldc           #13     // String Hello, Java!
+       5: invokevirtual #15     // Method java/io/PrintStream.println:(Ljava/lang/String;)V
+       8: return
+}
+```
+
+Four instructions run your one line. `getstatic` pushes `System.out` onto the JVM's operand stack, `ldc` pushes the string, `invokevirtual` calls `println` on the stream with the string as its argument, and `return` ends `main`. The numbers after `#` point into the class file's *constant pool*, a table of every name and string the class uses.
+
+Two surprises are worth noticing. You never wrote a constructor, yet there's a `public Main()`: when a class has none, javac adds a default one that just calls `Object`'s constructor. And `main`'s parameter type is `java.lang.String[]`: `String` is short for its full name, because everything in `java.lang` is imported for you.
+
+<Callout kind="core">
+The whole file is only about 400 bytes. It holds no machine code at all, which is why the same <code>Main.class</code> runs unchanged on a Windows laptop, a Mac with an Apple chip and a Linux server. Section 5, The JVM underneath, opens up class files, the operand stack and the JIT properly.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does javac produce from Main.java?", o:["Machine code for your processor","Main.class, containing bytecode","An .exe file","A copy of Main.java without comments"], a:1, w:"javac compiles source to bytecode in a .class file. Machine code is produced later, by the JVM's JIT compiler, while the program runs."},
+{q:"You saved public class Main in a file called Hello.java. What happens when you run javac Hello.java?", o:["It compiles fine","A compile error: class Main is public, should be declared in a file named Main.java","It renames the class to Hello","It runs the program"], a:1, w:"A public top-level class must live in a file with exactly its name, capital letters included."},
+{q:"Which command compiles and runs a single source file in one step, leaving no .class file behind?", o:["javac -run Main.java","java Main.java","jshell Main","jar Main.java"], a:1, w:"Since Java 11 the java launcher can run a source file directly. It compiles it in memory first."},
+{q:"Why is main declared static?", o:["So it runs faster","So the JVM can call it without first creating an object of the class","So it can't print anything","Because every method must be static"], a:1, w:"A static method belongs to the class itself. The JVM has no object to call main on when the program starts, so main must be static (except in Java 25's compact source files, where the launcher makes the object for you)."},
+{q:"A program compiles, prints one line, then stops with java.lang.ArithmeticException: / by zero. What kind of problem is that?", o:["A compile error","A runtime exception","A warning","A JDK installation problem"], a:1, w:"It compiled, so javac was happy. The division by zero only happened while the program ran, so the JVM threw an exception and printed a stack trace."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A coffee receipt
+
+Write a program that prints a small receipt: a title line, three drinks with prices, a dashed line and a total. Use `println` for the lines and `printf` with `%-12s` (left-aligned text 12 wide) and `%5.2f` (a number with two decimals, 5 wide) to line up the columns.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Receipt">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("== Bean Bar ==");
+        System.out.printf("%-12s %5.2f%n", "Espresso", 2.50);
+        System.out.printf("%-12s %5.2f%n", "Cappuccino", 3.20);
+        System.out.printf("%-12s %5.2f%n", "Croissant", 2.75);
+        System.out.println("------------------");
+        System.out.printf("%-12s %5.2f%n", "Total", 2.50 + 3.20 + 2.75);
+    }
+}
+```
+
+```text
+== Bean Bar ==
+Espresso      2.50
+Cappuccino    3.20
+Croissant     2.75
+------------------
+Total         8.45
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the three mistakes
+
+This program has three compile errors. Find them by reading the messages, one at a time, the way you'll fix real code.
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        system.out.println("Good morning")
+        System.out.printn("Ready to code?");
+    }
+```
+
+<details>
+<summary>Show a solution</summary>
+
+`system` must be `System` (Java is case-sensitive), the first statement needs a `;`, `printn` should be `println`, and the class is missing its closing `}`. javac reports the missing brace and the semicolon first, because it can't make sense of the rest until the structure is right.
+
+<Run title="Fixed">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("Good morning");
+        System.out.println("Ready to code?");
+    }
+}
+```
+
+```text
+Good morning
+Ready to code?
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A name card from a method
+
+Write a method `static void card(String name, String role)` that prints a three-line card with a border, and call it for two people.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Name cards">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        card("Mahin", "Student");
+        card("Rafi", "Barista");
+    }
+
+    static void card(String name, String role) {
+        System.out.println("+------------------+");
+        System.out.printf("| %-16s |%n", name);
+        System.out.printf("| %-16s |%n", role);
+        System.out.println("+------------------+");
+    }
+}
+```
+
+```text
++------------------+
+| Mahin            |
+| Student          |
++------------------+
++------------------+
+| Rafi             |
+| Barista          |
++------------------+
+```
+
+</Run>
+
+</details>
+</div>

@@ -1,0 +1,733 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Enums"
+track: o
+module: o8
+meta: about 55 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Some types have a fixed, known list of values: cup sizes, days of the week, suits in a deck, the colours of a traffic light. A Java enum turns that list into a real type whose values are objects with their own fields and methods. You'll use values() and valueOf, give enums constructors and behaviour, switch over them safely, store them in the fast EnumSet and EnumMap, and finish with a traffic light state machine and a deck of cards."
+next:
+  href: lessons/records/
+  label: "Next: Records"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A class with a guest list
+
+<Fig name="o8-constants" wide caption="<code>enum Size</code> creates exactly three objects when the class is loaded, each with a name, an ordinal (its position) and any fields you give it. Because there is only ever one <code>LARGE</code>, comparing with <code>==</code> is safe. <b>EnumSet</b> stores a set of constants as bits, and <b>EnumMap</b> stores values in an array indexed by ordinal." />
+
+Three ideas carry this lesson:
+
+1. **An enum is a type with a closed list of values.** `Size s` can hold `SMALL`, `MEDIUM`, `LARGE` or `null`, and nothing else. The compiler checks it, so the typo `"lrage"` that a `String` would let through becomes a compile error.
+2. **Each constant is a full object.** Enum constants can have fields, constructors, methods, and even their own version of a method. A traffic light colour can know how long it lasts and which colour comes next.
+3. **The JDK is built to use them.** `switch` checks that you covered every constant, `EnumSet` and `EnumMap` are faster than any general-purpose set or map, and enums sort, print and compare correctly with no extra code.
+
+## <span class="sec-tag">The theory</span>From named constants to objects with behaviour
+
+### Enum basics
+
+Before Java 5, a fixed list looked like this:
+
+```java
+static final int SMALL = 0, MEDIUM = 1, LARGE = 2;
+void order(int size) { ... }      // order(7) and order(MONDAY) compile too
+```
+
+Nothing stopped a wrong number getting in, and printing a size printed `2`. An enum fixes both:
+
+```java
+enum Size { SMALL, MEDIUM, LARGE }
+
+Size s = Size.LARGE;
+System.out.println(s);            // LARGE
+void order(Size size) { ... }     // only a Size, or null, can be passed
+```
+
+What javac makes of that declaration:
+
+- `Size` is a class. `SMALL`, `MEDIUM` and `LARGE` are `public static final` fields holding the only three `Size` objects that will ever exist. They're created when the class is first used.
+- You can't write `new Size()`: an enum's constructor is always private.
+- Every enum extends `java.lang.Enum`, so it can't extend anything else. It can implement interfaces.
+- Because each constant is one object, **`==` is the right way to compare enums**. It's null-safe and can't be fooled. `equals` works too, and does the same thing.
+- Enums implement `Comparable`, in declaration order, so `SMALL.compareTo(LARGE) < 0` and sorting a list of sizes puts them in the order you wrote them.
+- `toString()` returns the constant's name, and you may override it. `name()` always returns the exact name and can't be overridden.
+
+Naming: the type is a singular noun in `UpperCamelCase` (`Size`, not `Sizes`), and constants are `UPPER_SNAKE_CASE`, like other constants.
+
+### values(), valueOf, name and ordinal
+
+Every enum gets two static methods from javac and two instance methods from `Enum`:
+
+| Method | Gives | Notes |
+|---|---|---|
+| `Size.values()` | `Size[]` of every constant, in order | a new array on every call, so you can't break the enum by changing it |
+| `Size.valueOf("LARGE")` | the constant with that exact name | case-sensitive; an unknown name throws `IllegalArgumentException`, `null` throws `NullPointerException` |
+| `s.name()` | `"LARGE"` | the name as written in the source |
+| `s.ordinal()` | `2` | the position, counting from 0 |
+
+`valueOf` is how text from a file, a form or the command line becomes an enum, so expect it to fail and handle it (program 1). And don't store ordinals in a file or database: the day someone adds `EXTRA_SMALL` at the top, every saved number means a different size. Store `name()` instead, or a field you control.
+
+### Fields, constructors and methods
+
+Constants can pass arguments to a constructor, written in brackets after each name. The list of constants must come first and end with a semicolon when anything follows it:
+
+```java
+enum CoffeeSize {
+    SMALL(250, 2.40), MEDIUM(350, 2.90), LARGE(450, 3.30);
+
+    private final int ml;
+    private final double price;
+
+    CoffeeSize(int ml, double price) {      // implicitly private
+        this.ml = ml;
+        this.price = price;
+    }
+
+    int ml() { return ml; }
+    double pricePer100ml() { return price / ml * 100; }
+}
+```
+
+Make enum fields `final`. An enum constant is shared by the whole program, so a changeable field on it is a global variable in disguise. Static methods fit naturally too, like a lookup `CoffeeSize.forMl(350)` that loops over `values()`.
+
+### Enums in switch
+
+`switch` works on enums, and inside the cases you write the bare constant name, `LARGE`, not `Size.LARGE` (Java 21 allows the long form too, but the short one is usual):
+
+```java
+String cup = switch (size) {
+    case SMALL -> "paper cup";
+    case MEDIUM, LARGE -> "cup with sleeve";
+};
+```
+
+A switch **expression** over an enum must cover every constant, and when it does, it needs no `default`. That's a feature: add `EXTRA_LARGE` to the enum and every switch expression that forgot it becomes a compile error, so the compiler finds all the places you need to update. If you write a `default`, you lose that check. (If a class compiled against the old enum meets a new constant at run time, the JVM throws a `MatchException`.)
+
+The older switch **statement** with `case X:` and `break` still works and doesn't have to be exhaustive. Prefer the arrow form for new code.
+
+### EnumSet and EnumMap
+
+When the elements of a set or the keys of a map are enum constants, use the special versions in `java.util`:
+
+```java
+EnumSet<DayOfWeek> weekend = EnumSet.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY);
+EnumSet<DayOfWeek> weekdays = EnumSet.complementOf(weekend);
+EnumSet<DayOfWeek> midweek = EnumSet.range(DayOfWeek.TUESDAY, DayOfWeek.THURSDAY);
+EnumMap<CoffeeSize, Integer> sold = new EnumMap<>(CoffeeSize.class);
+```
+
+`EnumSet` keeps one bit per constant (in a single `long` when there are 64 or fewer), so `contains` is a bit test and a union is one OR instruction. `EnumMap` is an array indexed by ordinal. Both iterate in declaration order, print neatly, and are smaller and faster than `HashSet` and `HashMap`. They're also the modern replacement for "bit flags" stored in an `int`. Create an `EnumSet` with its factory methods (`of`, `noneOf`, `allOf`, `range`, `complementOf`, `copyOf`), never with `new`.
+
+### Enums with behaviour
+
+A constant can have its own class body that overrides a method. Declare the method `abstract` in the enum, and every constant must supply it:
+
+```java
+enum Operation {
+    PLUS("+")  { int apply(int a, int b) { return a + b; } },
+    TIMES("*") { int apply(int a, int b) { return a * b; } };
+
+    final String symbol;
+    Operation(String symbol) { this.symbol = symbol; }
+    abstract int apply(int a, int b);
+}
+```
+
+Adding `MINUS` without an `apply` is a compile error, which is safer than a `switch` somewhere else that someone forgets to update. Enums can also implement an interface, so an enum constant can be passed anywhere that interface is wanted, the strategy pattern from lesson o5 in a few lines.
+
+Two more uses you'll meet. An enum with one constant, `enum Registry { INSTANCE; ... }`, is the simplest correct way to make a **singleton**: the JVM guarantees one instance, even across threads. And an enum whose constants know their successor is a tidy **state machine**, which is the project.
+
+<Callout kind="cs">
+A C# <code>enum</code> is a named integer: <code>(Size)7</code> compiles, and the type can't have methods (you write extension methods instead). A Java enum is a class with a fixed set of objects: you can't make one from a number, and it can hold fields, constructors and methods directly. The closest C# equivalent is a sealed class with static readonly instances.
+</Callout>
+
+## <span class="sec-tag">The code</span>Enums at work
+
+The basics: looping over `values()`, comparing with `==`, turning text into a constant with `valueOf`, and what happens when the text is wrong.
+
+<Run title="1. Enum basics">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (Size s : Size.values()) {
+            System.out.println(s.ordinal() + " " + s.name());
+        }
+
+        Size mine = Size.valueOf("LARGE");
+        System.out.println("mine == LARGE?   " + (mine == Size.LARGE));
+        System.out.println("bigger than SMALL? " + (mine.compareTo(Size.SMALL) > 0));
+        System.out.println("printed: " + mine);
+
+        String[] typed = { "MEDIUM", "medium", "HUGE" };
+        for (String t : typed) {
+            try {
+                System.out.println(t + " -> " + Size.valueOf(t));
+            } catch (IllegalArgumentException e) {
+                System.out.println(t + " -> " + e.getMessage());
+            }
+        }
+    }
+}
+
+enum Size { SMALL, MEDIUM, LARGE }
+```
+
+```text
+0 SMALL
+1 MEDIUM
+2 LARGE
+mine == LARGE?   true
+bigger than SMALL? true
+printed: LARGE
+MEDIUM -> MEDIUM
+medium -> No enum constant Size.medium
+HUGE -> No enum constant Size.HUGE
+```
+
+</Run>
+
+`valueOf` wants the exact name, so `"medium"` fails. To accept any case, convert first: `Size.valueOf(t.strip().toUpperCase())`.
+
+Constants with data: each size knows its volume and price, and the enum has a static lookup and a method that walks to the next constant.
+
+<Run title="2. Fields, constructors and methods">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (CoffeeSize s : CoffeeSize.values()) {
+            System.out.printf("%-6s %3d ml  %.2f  (%.2f per 100 ml)%n",
+                    s, s.ml(), s.price(), s.pricePer100ml());
+        }
+        System.out.println("350 ml is " + CoffeeSize.forMl(350));
+        System.out.println("upsize SMALL -> " + CoffeeSize.SMALL.upsize());
+        System.out.println("upsize LARGE -> " + CoffeeSize.LARGE.upsize());
+    }
+}
+
+enum CoffeeSize {
+    SMALL(250, 2.40), MEDIUM(350, 2.90), LARGE(450, 3.30);
+
+    private final int ml;
+    private final double price;
+
+    CoffeeSize(int ml, double price) {
+        this.ml = ml;
+        this.price = price;
+    }
+
+    int ml() { return ml; }
+    double price() { return price; }
+    double pricePer100ml() { return price / ml * 100; }
+
+    CoffeeSize upsize() {                       // the next size, or stay at the top
+        CoffeeSize[] all = values();
+        return ordinal() + 1 < all.length ? all[ordinal() + 1] : this;
+    }
+
+    static CoffeeSize forMl(int ml) {
+        for (CoffeeSize s : values()) if (s.ml == ml) return s;
+        throw new IllegalArgumentException("no size holds " + ml + " ml");
+    }
+}
+```
+
+```text
+SMALL  250 ml  2.40  (0.96 per 100 ml)
+MEDIUM 350 ml  2.90  (0.83 per 100 ml)
+LARGE  450 ml  3.30  (0.73 per 100 ml)
+350 ml is MEDIUM
+upsize SMALL -> MEDIUM
+upsize LARGE -> LARGE
+```
+
+</Run>
+
+The large cup is the best value per 100 ml, which is exactly the kind of fact that belongs in a method on the enum rather than scattered around the program. Using `ordinal()` inside the enum, as `upsize` does, is fine: the order is part of the enum's own definition.
+
+Both kinds of switch. The statement form falls through without `break`; the expression form must cover every constant and needs no `default`.
+
+<Run title="3. Enums in switch">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (Weather w : Weather.values()) {
+            System.out.printf("%-6s %-20s %s%n", w, advice(w), drink(w));
+        }
+    }
+
+    static String advice(Weather w) {
+        String a;
+        switch (w) {                     // the classic statement
+            case SUNNY:
+                a = "sit outside";
+                break;
+            case RAIN:
+            case STORM:                  // two labels share one body
+                a = "take an umbrella";
+                break;
+            default:
+                a = "wear a coat";
+        }
+        return a;
+    }
+
+    static String drink(Weather w) {
+        return switch (w) {              // an expression: every constant, no default
+            case SUNNY -> "iced latte";
+            case RAIN, STORM -> "hot chocolate";
+            case SNOW -> {
+                String d = "mulled apple juice";
+                yield d.toUpperCase();
+            }
+        };
+    }
+}
+
+enum Weather { SUNNY, RAIN, STORM, SNOW }
+```
+
+```text
+SUNNY  sit outside          iced latte
+RAIN   take an umbrella     hot chocolate
+STORM  take an umbrella     hot chocolate
+SNOW   wear a coat          MULLED APPLE JUICE
+```
+
+</Run>
+
+Try adding `FOG` to `Weather`. `advice` still compiles (its `default` swallows fog), but `drink` stops with "the switch expression does not cover all possible input values", which is the reminder you want.
+
+`java.time.DayOfWeek` is an enum from the JDK, which makes it a good test bed for `EnumSet` and `EnumMap`. Notice that every set and map prints in Monday-to-Sunday order, whatever order the elements were added in.
+
+<Run title="4. EnumSet and EnumMap">
+
+```java
+import java.time.DayOfWeek;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        EnumSet<DayOfWeek> weekend = EnumSet.of(DayOfWeek.SUNDAY, DayOfWeek.SATURDAY);
+        EnumSet<DayOfWeek> weekdays = EnumSet.complementOf(weekend);
+        EnumSet<DayOfWeek> lateOpening = EnumSet.range(DayOfWeek.THURSDAY, DayOfWeek.SATURDAY);
+        System.out.println("weekend:      " + weekend);
+        System.out.println("weekdays:     " + weekdays);
+        System.out.println("late opening: " + lateOpening);
+
+        EnumSet<DayOfWeek> lateWeekdays = EnumSet.copyOf(lateOpening);
+        lateWeekdays.retainAll(weekdays);                    // intersection
+        System.out.println("late on a weekday: " + lateWeekdays);
+        System.out.println("open late on Monday? " + lateOpening.contains(DayOfWeek.MONDAY));
+
+        EnumMap<DayOfWeek, Integer> cups = new EnumMap<>(DayOfWeek.class);
+        int[] sales = { 140, 95, 120, 160, 210, 260, 180 };   // Monday first
+        for (DayOfWeek d : DayOfWeek.values()) cups.put(d, sales[d.ordinal()]);
+        cups.put(DayOfWeek.FRIDAY, cups.get(DayOfWeek.FRIDAY) + 5);   // a late order
+
+        int weekendTotal = 0;
+        for (DayOfWeek d : weekend) weekendTotal += cups.get(d);
+        System.out.println("cups: " + cups);
+        System.out.println("weekend cups: " + weekendTotal);
+    }
+}
+```
+
+```text
+weekend:      [SATURDAY, SUNDAY]
+weekdays:     [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY]
+late opening: [THURSDAY, FRIDAY, SATURDAY]
+late on a weekday: [THURSDAY, FRIDAY]
+open late on Monday? false
+cups: {MONDAY=140, TUESDAY=95, WEDNESDAY=120, THURSDAY=160, FRIDAY=215, SATURDAY=260, SUNDAY=180}
+weekend cups: 440
+```
+
+</Run>
+
+`weekend` was built with Sunday first and still printed Saturday first: an `EnumSet` has no memory of insertion order, only of which bits are set.
+
+Enums with behaviour. Each `Operation` constant has its own `apply`, and `Rounding` implements an interface so its constants can be handed to code that knows nothing about enums.
+
+<Run title="5. Enums with behaviour">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (Operation op : Operation.values()) {
+            System.out.println("12 " + op.symbol + " 5 = " + op.apply(12, 5));
+        }
+        System.out.println("found by symbol: " + Operation.bySymbol("*"));
+        System.out.println("PLUS's class: " + Operation.PLUS.getClass().getName()
+                + ", declared in " + Operation.PLUS.getDeclaringClass().getName());
+
+        double bill = 7.43;
+        for (Rounding r : Rounding.values()) show(r, bill);
+    }
+
+    static void show(PriceRule rule, double price) {          // knows only the interface
+        System.out.printf("%-10s %.2f -> %.2f%n", rule, price, rule.adjust(price));
+    }
+}
+
+enum Operation {
+    PLUS("+")  { int apply(int a, int b) { return a + b; } },
+    MINUS("-") { int apply(int a, int b) { return a - b; } },
+    TIMES("*") { int apply(int a, int b) { return a * b; } };
+
+    final String symbol;
+    Operation(String symbol) { this.symbol = symbol; }
+    abstract int apply(int a, int b);
+
+    static Operation bySymbol(String s) {
+        for (Operation op : values()) if (op.symbol.equals(s)) return op;
+        throw new IllegalArgumentException("unknown operator " + s);
+    }
+}
+
+interface PriceRule {
+    double adjust(double price);
+}
+
+enum Rounding implements PriceRule {
+    EXACT    { public double adjust(double p) { return p; } },
+    UP_TO_10P { public double adjust(double p) { return Math.ceil(p * 10) / 10; } },
+    WHOLE    { public double adjust(double p) { return Math.round(p); } };
+}
+```
+
+```text
+12 + 5 = 17
+12 - 5 = 7
+12 * 5 = 60
+found by symbol: TIMES
+PLUS's class: Operation$1, declared in Operation
+EXACT      7.43 -> 7.43
+UP_TO_10P  7.43 -> 7.50
+WHOLE      7.43 -> 7.00
+```
+
+</Run>
+
+`PLUS` has a class body, so javac made it an object of a hidden subclass called `Operation$1`. That's why `getDeclaringClass()` exists: it always gives the enum type itself, which is what you want when you need "the enum this constant belongs to".
+
+<Callout kind="core">
+<code>enum Size &#123; SMALL, LARGE &#125;</code> compiles to roughly <code>final class Size extends Enum&lt;Size&gt;</code> with <code>public static final</code> fields <code>SMALL</code> and <code>LARGE</code>, a private constructor that takes the name and ordinal, and a hidden array <code>$VALUES</code>. The static initialiser creates the objects once, when the class is first used. <code>values()</code> returns a clone of <code>$VALUES</code>, which is why it's a fresh array each time. Run <code>javap -p Size</code> on the class file to see it. A constant with a body becomes a nested subclass such as <code>Size$1</code>, and the enum is then no longer <code>final</code>.
+</Callout>
+
+## <span class="sec-tag">The project</span>A traffic light state machine and a card deck
+
+Two classic enum jobs in one program. The traffic light uses the UK sequence (red, red and amber, green, amber), and each state knows its duration, which lamps are lit and which state comes next. The deck is built from two enums, `Suit` and `Rank`, and analysed with `EnumMap` and `EnumSet`.
+
+<Run title="6. Traffic light and deck">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("== Traffic light ==");
+        Light light = Light.RED;
+        int clock = 0;
+        for (int step = 0; step < 6; step++) {
+            System.out.printf("t=%3ds  %-9s [%s]  walk: %s%n", clock, light, light.lamps(),
+                    light.pedestriansMayCross() ? "yes" : "no");
+            clock += light.seconds();
+            light = light.next();
+        }
+
+        System.out.println("== Deck ==");
+        List<Card> deck = new ArrayList<>();
+        for (Suit s : Suit.values())
+            for (Rank r : Rank.values()) deck.add(new Card(r, s));
+        System.out.println(deck.size() + " cards, first " + deck.get(0) + ", last " + deck.get(51));
+
+        Collections.shuffle(deck, new Random(7));
+        List<Card> hand = deck.subList(0, 6);
+        System.out.println("hand: " + hand);
+
+        EnumMap<Suit, Integer> perSuit = new EnumMap<>(Suit.class);
+        EnumSet<Suit> present = EnumSet.noneOf(Suit.class);
+        Card best = hand.get(0);
+        int points = 0;
+        for (Card c : hand) {
+            perSuit.merge(c.suit, 1, Integer::sum);
+            present.add(c.suit);
+            points += c.rank.points;
+            if (c.rank.compareTo(best.rank) > 0) best = c;
+        }
+        System.out.println("per suit: " + perSuit + ", missing: " + EnumSet.complementOf(present));
+        System.out.println("points: " + points + ", best card: " + best);
+        String colour = switch (best.suit) {
+            case HEARTS, DIAMONDS -> "red";
+            case CLUBS, SPADES -> "black";
+        };
+        System.out.println("best card is " + colour);
+    }
+}
+
+enum Light {
+    RED(30, "R--")       { Light next() { return RED_AMBER; } },
+    RED_AMBER(2, "RA-")  { Light next() { return GREEN; } },
+    GREEN(25, "--G")     { Light next() { return AMBER; } },
+    AMBER(3, "-A-")      { Light next() { return RED; } };
+
+    private final int seconds;
+    private final String lamps;
+
+    Light(int seconds, String lamps) { this.seconds = seconds; this.lamps = lamps; }
+
+    int seconds() { return seconds; }
+    String lamps() { return lamps; }
+    boolean pedestriansMayCross() { return this == RED; }
+    abstract Light next();
+}
+
+enum Suit {
+    CLUBS('C'), DIAMONDS('D'), HEARTS('H'), SPADES('S');
+    final char symbol;
+    Suit(char symbol) { this.symbol = symbol; }
+}
+
+enum Rank {
+    TWO("2", 2), THREE("3", 3), FOUR("4", 4), FIVE("5", 5), SIX("6", 6), SEVEN("7", 7),
+    EIGHT("8", 8), NINE("9", 9), TEN("10", 10), JACK("J", 10), QUEEN("Q", 10), KING("K", 10),
+    ACE("A", 11);
+
+    final String label;
+    final int points;
+    Rank(String label, int points) { this.label = label; this.points = points; }
+}
+
+final class Card {
+    final Rank rank;
+    final Suit suit;
+    Card(Rank rank, Suit suit) { this.rank = rank; this.suit = suit; }
+    @Override public String toString() { return rank.label + suit.symbol; }
+}
+```
+
+```text
+== Traffic light ==
+t=  0s  RED       [R--]  walk: yes
+t= 30s  RED_AMBER [RA-]  walk: no
+t= 32s  GREEN     [--G]  walk: no
+t= 57s  AMBER     [-A-]  walk: no
+t= 60s  RED       [R--]  walk: yes
+t= 90s  RED_AMBER [RA-]  walk: no
+== Deck ==
+52 cards, first 2C, last AS
+hand: [AS, JS, 10H, 4C, KC, AH]
+per suit: {CLUBS=2, HEARTS=2, SPADES=2}, missing: [DIAMONDS]
+points: 56, best card: AS
+best card is black
+```
+
+</Run>
+
+How it fits together:
+
+- **The state machine lives in the enum.** Each `Light` constant overrides `next()`, so the sequence is written in one place and can't have a missing case: a new state without `next()` won't compile. The loop in `main` knows nothing about the order of colours; it asks the current state for its duration and its successor.
+- **State-dependent questions are methods.** `pedestriansMayCross()` belongs to the light, not to the code that uses it. Compare `this == RED` with `==`, the right way for enums.
+- **Two enums make 52 cards.** Nested loops over `Suit.values()` and `Rank.values()` build the deck in a known order, with no lists of strings to mistype. `Rank`'s declaration order is its natural order, so `compareTo` finds the best card with no comparator.
+- **`EnumMap.merge` counts.** `perSuit.merge(c.suit, 1, Integer::sum)` means "put 1, or add 1 to what's there"; `Integer::sum` is a method reference (lesson l5). The map and the missing-suit set print in suit order.
+- **The colour switch has no `default`.** Add a fifth suit and the program stops compiling until you decide its colour.
+
+<Callout kind="warn">
+An enum's constructor runs while the enum's static fields are still being set up, so it may not read or write the enum's own non-constant static fields: javac reports "illegal reference to static field from initializer". If constants need a shared lookup table, such as a map from symbol to constant, build it in a <code>static</code> block that comes after the constants, or loop over <code>values()</code> as <code>bySymbol</code> does.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which is the right way to check whether size holds the LARGE constant?", o:["size.name() == \"LARGE\"","size == Size.LARGE","size.ordinal() == 2","size.toString().equals(\"large\")"], a:1, w:"There is exactly one LARGE object, so == is correct, fast and null-safe. Comparing names or ordinals works by accident and breaks when someone renames, reorders or overrides toString."},
+{q:"What does Size.valueOf(\"large\") do when the constant is declared as LARGE?", o:["Returns LARGE","Returns null","Throws IllegalArgumentException","Returns the closest match"], a:2, w:"valueOf needs the exact, case-sensitive name. Convert input first, for example with strip().toUpperCase(), and catch IllegalArgumentException for text that still doesn't match."},
+{q:"A switch expression covers SMALL, MEDIUM and LARGE with no default. Someone adds EXTRA_LARGE to the enum. What happens when the code is recompiled?", o:["It compiles; EXTRA_LARGE returns null","It compiles; EXTRA_LARGE uses the last case","Compile error: the switch expression does not cover all possible input values","It compiles, then always throws"], a:2, w:"Exhaustiveness checking is the reason to leave out default: the compiler points you to every switch that needs the new case."},
+{q:"Why is storing s.ordinal() in a database a bad idea?", o:["Ordinals are random","Ordinals change if constants are added or reordered, so old numbers would mean different constants","ordinal() is slow","Ordinals can be negative"], a:1, w:"The ordinal is only the position in the declaration. Store name() or a field you control, which survive reordering."},
+{q:"Which is true of EnumSet?", o:["It's created with new EnumSet<>()","It iterates in the order elements were added","It stores the constants as bits and iterates in declaration order","It can hold constants from two different enums"], a:2, w:"EnumSet is made with factory methods like of, noneOf, allOf and range. It keeps one bit per constant and always iterates in declaration order, whatever order you added them in."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Change in coins
+
+Make an enum `Coin` for UK coins (1p, 2p, 5p, 10p, 20p, 50p, £1, £2) with a `pence` field and a `label`. Write a method that gives change for an amount in pence using the fewest coins: go through the coins from the largest down, using each as many times as it fits. Store the result in an `EnumMap<Coin, Integer>` and print it for 387p.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Coins">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(change(387));
+        System.out.println(change(40));
+    }
+
+    static String change(int pence) {
+        EnumMap<Coin, Integer> result = new EnumMap<>(Coin.class);
+        Coin[] coins = Coin.values();
+        for (int i = coins.length - 1; i >= 0; i--) {          // largest first
+            int n = pence / coins[i].pence;
+            if (n > 0) {
+                result.put(coins[i], n);
+                pence -= n * coins[i].pence;
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<Coin, Integer> e : result.entrySet())
+            sb.append(e.getValue()).append(" x ").append(e.getKey().label).append("  ");
+        return sb.toString().strip();
+    }
+}
+
+enum Coin {
+    P1(1, "1p"), P2(2, "2p"), P5(5, "5p"), P10(10, "10p"), P20(20, "20p"), P50(50, "50p"),
+    POUND(100, "1 pound"), TWO_POUNDS(200, "2 pounds");
+
+    final int pence;
+    final String label;
+    Coin(int pence, String label) { this.pence = pence; this.label = label; }
+}
+```
+
+```text
+1 x 2p  1 x 5p  1 x 10p  1 x 20p  1 x 50p  1 x 1 pound  1 x 2 pounds
+2 x 20p
+```
+
+</Run>
+
+The map prints smallest coin first because `EnumMap` iterates in declaration order, even though the coins were added largest first.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Forgiving input
+
+Write `static Size parse(String text)` for `enum Size { SMALL, MEDIUM, LARGE }` that accepts any capitalisation and surrounding spaces, also accepts the first letter alone (`"m"` means `MEDIUM`), and returns `MEDIUM` as a default for anything it doesn't recognise, printing a warning. Test it on `" Large"`, `"s"`, `"MEDIUM"`, `"venti"` and `""`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Forgiving parse">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] inputs = { " Large", "s", "MEDIUM", "venti", "" };
+        for (String in : inputs) {
+            System.out.println("'" + in + "' -> " + parse(in));
+        }
+    }
+
+    static Size parse(String text) {
+        String t = text.strip().toUpperCase();
+        for (Size s : Size.values()) {
+            if (s.name().equals(t)) return s;
+            if (t.length() == 1 && s.name().charAt(0) == t.charAt(0)) return s;
+        }
+        System.out.println("  (unknown size '" + text + "', using MEDIUM)");
+        return Size.MEDIUM;
+    }
+}
+
+enum Size { SMALL, MEDIUM, LARGE }
+```
+
+```text
+' Large' -> LARGE
+'s' -> SMALL
+'MEDIUM' -> MEDIUM
+  (unknown size 'venti', using MEDIUM)
+'venti' -> MEDIUM
+  (unknown size '', using MEDIUM)
+'' -> MEDIUM
+```
+
+</Run>
+
+Looping over `values()` avoids the exception from `valueOf` entirely. The single-letter rule works only because no two sizes start with the same letter; adding `MINI` would make `"m"` ambiguous, so a real program would check for that.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A to-do list by priority
+
+Make an enum `Priority` with `HIGH`, `NORMAL` and `LOW`, each with a marker string such as `"!!"`. Put seven tasks into an `EnumMap<Priority, List<String>>` (create an empty list for every priority first), then print the tasks grouped by priority, highest first, with a count per group. Finally print, using an `EnumSet`, which priorities have no tasks.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tasks by priority">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        EnumMap<Priority, List<String>> todo = new EnumMap<>(Priority.class);
+        for (Priority p : Priority.values()) todo.put(p, new ArrayList<>());
+
+        add(todo, Priority.NORMAL, "order oat milk");
+        add(todo, Priority.HIGH, "fix the grinder");
+        add(todo, Priority.NORMAL, "update menu board");
+        add(todo, Priority.HIGH, "pay the bean supplier");
+        add(todo, Priority.NORMAL, "train Tom on latte art");
+        add(todo, Priority.HIGH, "health inspection at 3");
+        add(todo, Priority.NORMAL, "water the plants");
+
+        EnumSet<Priority> empty = EnumSet.noneOf(Priority.class);
+        for (Map.Entry<Priority, List<String>> e : todo.entrySet()) {
+            List<String> tasks = e.getValue();
+            if (tasks.isEmpty()) { empty.add(e.getKey()); continue; }
+            System.out.println(e.getKey() + " (" + tasks.size() + ")");
+            for (String t : tasks) System.out.println("  " + e.getKey().marker + " " + t);
+        }
+        System.out.println("nothing at: " + empty);
+    }
+
+    static void add(EnumMap<Priority, List<String>> todo, Priority p, String task) {
+        todo.get(p).add(task);
+    }
+}
+
+enum Priority {
+    HIGH("!!"), NORMAL("- "), LOW("..");
+    final String marker;
+    Priority(String marker) { this.marker = marker; }
+}
+```
+
+```text
+HIGH (3)
+  !! fix the grinder
+  !! pay the bean supplier
+  !! health inspection at 3
+NORMAL (4)
+  -  order oat milk
+  -  update menu board
+  -  train Tom on latte art
+  -  water the plants
+nothing at: [LOW]
+```
+
+</Run>
+
+Declaring `HIGH` first is what makes the map print highest priority first; the enum's order is the display order.
+
+</details>
+</div>

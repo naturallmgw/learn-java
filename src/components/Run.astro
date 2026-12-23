@@ -1,0 +1,25 @@
+---
+// A Java program students can run. Put the code fence first and the output it prints second:
+//   <Run title="1. Hello">
+//   ```java
+//   public class Main {
+//       public static void main(String[] args) {
+//           System.out.println("Hi");
+//       }
+//   }
+//   ```
+//   ```text
+//   Hi
+//   ```
+//   </Run>
+// Programs are Java 25: one file, one class with public static void main(String[] args), any other
+// top-level classes in the same file. The Run button compiles and runs it on Compiler Explorer (JDK 25).
+// args: command-line arguments, space separated. stdin: text fed to System.in (\n between lines). check: "skip" (only compile; output is from a real local run),
+// "local" (compile and run here, but the site shows no Run button, for programs that use files, the network or many threads).
+// tools/check.py compiles and runs every Run block with JDK 25 and compares the output.
+const { title, stdin = '', check = '', args = '' } = Astro.props;
+---
+<div class="run" data-stdin={stdin} data-args={args || undefined} data-norun={check.includes('local') ? '1' : undefined}>
+  <div class="run-h"><span class="run-t">{title}</span><span class="run-l">Java 25</span></div>
+  <slot />
+</div>

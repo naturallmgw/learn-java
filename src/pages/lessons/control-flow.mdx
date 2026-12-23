@@ -1,0 +1,781 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Control flow"
+track: f
+module: f4
+meta: about 70 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "So far every program has run from top to bottom. Control flow lets a program choose and repeat: serve tea or coffee, keep asking until the answer is right, try every seat in a cinema until one is free. You'll learn if and else, the classic switch statement, modern switch expressions with arrows and yield, the while, do while, for and enhanced for loops, break and continue, and labelled loops. The project is a number-guessing game with a play-again loop."
+next:
+  href: lessons/methods/
+  label: "Next: Methods"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Choosing and repeating
+
+<Fig name="f4-loops" wide caption="The three loop shapes. A <b>while</b> loop tests first, so its body may never run. A <b>do while</b> loop runs its body once before the first test. A <b>for</b> loop packs a counter's start, test and update into one line." />
+
+Three ideas carry this lesson:
+
+1. **Every decision is a `boolean`.** `if`, `while`, `do while` and the test of a `for` all take an expression that is `true` or `false`, nothing else. Java won't treat a number as true or false, which rules out a famous family of C bugs.
+2. **`switch` has two forms, and the new one is safer.** The classic `case ...: break;` form falls through from one case to the next unless you stop it. The arrow form `case ... ->` never falls through, and a `switch` *expression* gives back a value and must cover every case.
+3. **A loop needs something that changes.** Each loop runs while its test stays true, so something inside it must eventually make the test false, or a `break` must jump out. Most infinite loops are a forgotten `i++` or a test that can never fail.
+
+## <span class="sec-tag">The theory</span>Decisions and loops
+
+### if and else
+
+`if` runs a block only when its condition is true. `else` runs when it's false, and `else if` chains more tests, checked from the top until one matches:
+
+```java
+if (temperature > 70) {
+    System.out.println("Careful, it's hot");
+} else if (temperature > 55) {
+    System.out.println("Perfect drinking temperature");
+} else {
+    System.out.println("Time for the microwave");
+}
+```
+
+Order matters in a chain: put the most specific tests first. If the first test were `temperature > 55`, a 90-degree cup would match it and never reach the "hot" branch.
+
+The condition must be a `boolean`. `if (cups)` doesn't compile when `cups` is an `int`, and neither does the classic typo `if (cups = 3)`, because an assignment of an `int` gives an `int`. Write `if (cups != 0)` and `if (cups == 3)`.
+
+Braces are optional when a branch is one statement, but always write them. Without braces, only the very next statement belongs to the `if`. Add a second line later, indented to look as if it's inside, and it runs every time:
+
+```java
+if (stock == 0)
+    System.out.println("Sold out");
+    orderMore();      // runs whatever stock is: the indentation lies
+```
+
+### The classic switch statement
+
+When one value is compared against many constants, a `switch` is clearer than a chain of `else if`. It works on `int` (and `byte`, `short`, `char`), `String`, enums, and the wrapper classes:
+
+```java
+switch (day) {
+    case "Sat":
+    case "Sun":
+        System.out.println("Open 9 to 5");
+        break;
+    case "Mon":
+        System.out.println("Closed");
+        break;
+    default:
+        System.out.println("Open 7 to 7");
+}
+```
+
+Java jumps to the matching `case` label and runs from there **until it reaches a `break`**, falling through any labels on the way. That's how `"Sat"` reaches the weekend hours. Forget a `break` and the next case's code runs too, which is one of the oldest bugs in Java, C and C++. `default` catches everything not listed; it's optional in a statement, and when it's missing and nothing matches, nothing happens.
+
+### Arrow switches and switch expressions
+
+Java 14 added a second form. With `->` there is no fall-through, several labels share one case with commas, and each case is a single expression, a block in braces, or a `throw`:
+
+```java
+switch (day) {
+    case "Sat", "Sun" -> System.out.println("Open 9 to 5");
+    case "Mon"        -> System.out.println("Closed");
+    default           -> System.out.println("Open 7 to 7");
+}
+```
+
+The bigger change is that `switch` can be an **expression**: it gives back a value you can store, return or print.
+
+```java
+int pricePence = switch (size) {
+    case "S" -> 250;
+    case "M" -> 290;
+    case "L" -> 330;
+    default -> {
+        System.out.println("Unknown size " + size + ", charging for M");
+        yield 290;
+    }
+};
+```
+
+Three rules make switch expressions safer than statements:
+
+- **They must be exhaustive.** Every possible value must lead to a result. For a `String` or `int` that means a `default`. For an enum that lists every constant, the compiler can check you've covered them all, and you'll see that in section 2.
+- **A block gives its value with `yield`**, not `return` (which would leave the whole method). `yield` also works in the old colon form inside a switch expression: `case "S": yield 250;`.
+- **The value has one type.** If one case gives an `int` and another a `double`, the result is a `double`.
+
+Use the arrow form in new code. You still need to read the colon form, because millions of lines of existing Java use it. Section 2 adds the most powerful form, switching on the *type* of an object with patterns.
+
+### while and do while
+
+A `while` loop tests, runs the body, and tests again, for as long as the test is true. If the test is false at the start, the body never runs:
+
+```java
+int savings = 0;
+while (savings < 500) {
+    savings += 35;      // something must change, or the loop never ends
+}
+```
+
+A `do while` loop runs the body first and tests at the end, so the body always runs at least once. That fits "do something, then ask whether to do it again", such as reading input until it's valid or a game's play-again prompt. Note the semicolon after the test:
+
+```java
+do {
+    roll = dice.nextInt(6) + 1;
+} while (roll != 6);
+```
+
+### for and the enhanced for
+
+A `for` loop puts the three parts of a counting loop on one line: the start, the test, and the update that runs after each pass.
+
+```java
+for (int i = 1; i <= 5; i++) {
+    System.out.println("Cup " + i);
+}
+```
+
+The variable `i` exists only inside the loop. Any part may be left empty, so `for (;;)` loops forever (until a `break`), and you can update two variables at once with a comma: `for (int lo = 0, hi = 9; lo < hi; lo++, hi--)`.
+
+The **enhanced for** (often called for-each) walks through every element of an array or a collection, without a counter:
+
+```java
+String[] menu = {"espresso", "latte", "mocha"};
+for (String drink : menu) {
+    System.out.println(drink);
+}
+```
+
+Read the colon as "in". It's shorter and can't go out of bounds, so prefer it whenever you need each element but not its position. When you need the index, or want to go backwards or skip elements, use the counting `for`. Arrays get their own lesson next but two; here they're only something to loop over.
+
+Which loop to pick:
+
+| Situation | Loop |
+|---|---|
+| A known number of steps, or you need the index | `for` |
+| Every element of an array or collection | enhanced `for` |
+| Repeat until something happens, possibly zero times | `while` |
+| Do it once, then maybe again (menus, retries, play again) | `do while` |
+
+### break, continue and labels
+
+`break` leaves the innermost loop (or `switch`) at once. `continue` skips the rest of the current pass and goes on to the next one: in a `while` or `do while` it jumps to the test, in a `for` it jumps to the update first.
+
+With nested loops, a plain `break` leaves only the inner loop. To leave both, put a **label** on the outer loop and name it:
+
+```java
+search:
+for (int row = 0; row < 8; row++) {
+    for (int seat = 0; seat < 10; seat++) {
+        if (isFree(row, seat)) {
+            System.out.println("Found row " + row + " seat " + seat);
+            break search;       // leaves both loops
+        }
+    }
+}
+```
+
+`continue search;` works the same way: it abandons the inner loop and starts the next pass of the outer one. Labels are rare, and a lot of nesting is often better as a method that returns when it finds the answer (lesson 5). But when you need to escape two loops at once, a label is clear and much better than a `boolean found` flag tested in three places.
+
+<Callout kind="note">
+Java has no <code>goto</code>. The word is reserved so nobody can use it as a name, but it does nothing. Labelled <code>break</code> and <code>continue</code> cover the one sensible use of <code>goto</code>, escaping nested loops, without letting a program jump anywhere it likes.
+</Callout>
+
+## <span class="sec-tag">The code</span>Decisions and loops in action
+
+An `if` chain, tested with a few temperatures. Notice that only the first matching branch runs.
+
+<Run title="1. if, else if and else">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        int[] readings = {95, 62, 40, 70};
+        for (int t : readings) {
+            if (t > 70) {
+                System.out.println(t + ": careful, it's hot");
+            } else if (t > 55) {
+                System.out.println(t + ": perfect");
+            } else {
+                System.out.println(t + ": time for the microwave");
+            }
+        }
+
+        int cups = 3;
+        boolean member = true;
+        if (cups >= 3 && member) {
+            System.out.println("Free biscuit!");
+        }
+        if (!member) {
+            System.out.println("Join the club for free biscuits");
+        }
+    }
+}
+```
+
+```text
+95: careful, it's hot
+62: perfect
+40: time for the microwave
+70: perfect
+Free biscuit!
+```
+
+</Run>
+
+70 counts as "perfect" because the test is `t > 70`, not `t >= 70`. Boundaries are where `if` chains go wrong, so always try the exact edge values.
+
+The classic switch statement, with one case that is missing its `break` on purpose:
+
+<Run title="2. The classic switch and fall-through" check="nowarn">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] days = {"Mon", "Wed", "Sat", "Sun"};
+        for (String day : days) {
+            System.out.print(day + ": ");
+            switch (day) {
+                case "Sat":
+                case "Sun":
+                    System.out.println("open 9 to 5");
+                    break;
+                case "Mon":
+                    System.out.println("closed");
+                    break;
+                default:
+                    System.out.println("open 7 to 7");
+            }
+        }
+
+        int stamps = 8;
+        System.out.println("Rewards for " + stamps + " stamps:");
+        switch (stamps) {
+            case 10:
+                System.out.println("  a free coffee");
+            case 8:
+                System.out.println("  a free pastry");
+            case 5:
+                System.out.println("  a free biscuit");
+                break;
+            default:
+                System.out.println("  keep collecting");
+        }
+    }
+}
+```
+
+```text
+Mon: closed
+Wed: open 7 to 7
+Sat: open 9 to 5
+Sun: open 9 to 5
+Rewards for 8 stamps:
+  a free pastry
+  a free biscuit
+```
+
+</Run>
+
+With 8 stamps, Java jumps to `case 8` and falls through into `case 5`, printing two rewards. Here that's deliberate (the rewards add up), but it's so often a mistake that `javac -Xlint:fallthrough` (included in `-Xlint:all`) warns *possible fall-through into case* at both places. This page normally treats warnings as failures, so this one program is marked to allow them.
+
+<Callout kind="tip">
+Fall-through between labels with no code in between, like <code>case "Sat": case "Sun":</code>, is normal. Fall-through after real code is the risky kind. If you mean it, write a comment such as <code>// falls through</code> so the next reader knows, or better, use the arrow form with <code>case "Sat", "Sun" -></code>.
+</Callout>
+
+Switch expressions with arrows, several labels per case, and a block that uses `yield`:
+
+<Run title="3. Switch expressions and yield">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        String[] sizes = {"S", "L", "XL"};
+        for (String size : sizes) {
+            int pence = switch (size) {
+                case "S" -> 250;
+                case "M" -> 290;
+                case "L" -> 330;
+                default -> {
+                    System.out.println("  (no size " + size + ", charging for M)");
+                    yield 290;
+                }
+            };
+            System.out.printf("%s costs %d.%02d%n", size, pence / 100, pence % 100);
+        }
+
+        int month = 2;
+        String season = switch (month) {
+            case 12, 1, 2 -> "winter";
+            case 3, 4, 5 -> "spring";
+            case 6, 7, 8 -> "summer";
+            case 9, 10, 11 -> "autumn";
+            default -> throw new IllegalArgumentException("no month " + month);
+        };
+        System.out.println("Month " + month + " is in " + season);
+
+        char grade = 'B';
+        String comment = switch (grade) {
+            case 'A':
+                yield "excellent";
+            case 'B':
+            case 'C':
+                yield "good";
+            default:
+                yield "keep practising";
+        };
+        System.out.println(grade + ": " + comment);
+    }
+}
+```
+
+```text
+S costs 2.50
+L costs 3.30
+  (no size XL, charging for M)
+XL costs 2.90
+Month 2 is in winter
+B: good
+```
+
+</Run>
+
+The last switch uses the old colon labels but is still an expression, so each case ends with `yield` instead of `break`. The month switch shows `throw` as a case result: an impossible month is a bug, and failing loudly is better than inventing a season.
+
+`while` and `do while`. The dice use `new Random(42)`: a fixed *seed* makes the "random" numbers the same on every run, which is useful for testing.
+
+<Run title="4. while and do while">
+
+```java
+import java.util.Random;
+
+public class Main {
+    public static void main(String[] args) {
+        int savings = 0;
+        int weeks = 0;
+        while (savings < 200) {
+            savings += 35;
+            weeks++;
+        }
+        System.out.println("Saved " + savings + " in " + weeks + " weeks");
+
+        int n = 2025;
+        int digits = 0;
+        while (n != 0) {
+            n /= 10;
+            digits++;
+        }
+        System.out.println("2025 has " + digits + " digits");
+
+        int never = 10;
+        while (never < 5) {
+            System.out.println("this never prints");
+        }
+
+        Random dice = new Random(42);
+        int roll;
+        int rolls = 0;
+        do {
+            roll = dice.nextInt(6) + 1;      // 0..5, plus 1
+            rolls++;
+            System.out.print(roll + " ");
+        } while (roll != 6);
+        System.out.println("-> a six after " + rolls + " rolls");
+    }
+}
+```
+
+```text
+Saved 210 in 6 weeks
+2025 has 4 digits
+3 4 1 3 1 2 6 -> a six after 7 rolls
+```
+
+</Run>
+
+The `do while` is the right shape for the dice: you can't test a roll before you've rolled. Writing it as a `while` would mean giving `roll` a fake first value only to get into the loop.
+
+Counting `for` loops, the enhanced `for`, and one loop inside another:
+
+<Run title="5. for and the enhanced for">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (int i = 3; i >= 1; i--) {
+            System.out.print(i + "... ");
+        }
+        System.out.println("open!");
+
+        double[] prices = {2.50, 3.20, 2.75, 4.10};
+        double total = 0;
+        for (double p : prices) {
+            total += p;
+        }
+        System.out.printf("Total %.2f for %d items%n", total, prices.length);
+
+        for (int i = 0; i < prices.length; i += 2) {      // every other item
+            System.out.println("item " + i + ": " + prices[i]);
+        }
+
+        for (int row = 1; row <= 4; row++) {
+            for (int col = 1; col <= 4; col++) {
+                System.out.printf("%4d", row * col);
+            }
+            System.out.println();
+        }
+    }
+}
+```
+
+```text
+3... 2... 1... open!
+Total 12.55 for 4 items
+item 0: 2.5
+item 2: 2.75
+   1   2   3   4
+   2   4   6   8
+   3   6   9  12
+   4   8  12  16
+```
+
+</Run>
+
+The enhanced `for` is ideal for the total, where positions don't matter. The "every other item" loop needs the index, so it uses the counting form with `i += 2`. In the times table, the inner loop runs four times for each pass of the outer loop: sixteen numbers in all.
+
+`continue` skips one pass, `break` stops the loop, and a label lets `break` and `continue` reach an outer loop. The cinema has 3 rows of 5 seats; `true` means the seat is taken.
+
+<Run title="6. break, continue and labels">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (int day = 1; day <= 7; day++) {
+            if (day == 1) {
+                continue;                        // closed on day 1
+            }
+            if (day == 5) {
+                System.out.println("Out of beans on day 5");
+                break;
+            }
+            System.out.println("Open on day " + day);
+        }
+
+        boolean[][] taken = {
+            {true, true, true, true, true},
+            {true, true, false, false, true},
+            {false, false, false, false, false},
+        };
+
+        int wanted = 2;   // two seats side by side
+        search:
+        for (int row = 0; row < taken.length; row++) {
+            seats:
+            for (int seat = 0; seat + wanted <= taken[row].length; seat++) {
+                for (int k = 0; k < wanted; k++) {
+                    if (taken[row][seat + k]) {
+                        continue seats;              // try the next starting seat
+                    }
+                }
+                System.out.println("Row " + row + ", seats " + seat + " and " + (seat + 1));
+                break search;                        // found: leave all three loops
+            }
+            System.out.println("Row " + row + " has no free pair");
+        }
+    }
+}
+```
+
+```text
+Open on day 2
+Open on day 3
+Open on day 4
+Out of beans on day 5
+Row 0 has no free pair
+Row 1, seats 2 and 3
+```
+
+</Run>
+
+`taken[row][seat]` reads one seat from a grid of rows (lesson 7 covers grids like this). The innermost loop checks the `wanted` seats starting at `seat`. If any is taken, `continue seats` abandons that check and moves the middle loop on to the next starting seat. When a whole pair is free, `break search` leaves all three loops at once, so row 2 is never even looked at. Row 0 prints its message because its middle loop ran to the end without a `break`.
+
+## <span class="sec-tag">The project</span>A number-guessing game
+
+The computer picks a number from 1 to 100 and you have seven tries to find it. Each wrong guess gets a hint: too high or too low, and how close you are. Input that isn't a number is ignored, a guess outside 1 to 100 doesn't cost a try, `q` quits at any time, and after each game it asks whether to play again.
+
+The game reads your guesses with `java.util.Scanner`, which splits the input into words (lesson 8 covers it fully): `hasNextInt()` asks whether the next word is a whole number, `nextInt()` reads it, and `next()` reads any word. The **Run** button feeds the input from a box, so what you'd type doesn't appear in the output. That's why each reply starts by repeating your guess.
+
+<Run title="7. Guess the number" stdin="50\nabc\n150\n25\n37\ny\n10\n20\n30\n40\n90\n80\n70\ny\n50\nq">
+
+```java
+import java.util.Random;
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        Random random = new Random(7);         // fixed seed: the same games every run
+        final int maxTries = 7;
+        int played = 0;
+        int won = 0;
+        boolean again;
+
+        game:
+        do {
+            int secret = random.nextInt(1, 101);   // 1 to 100: the end is excluded
+            played++;
+            System.out.println("Game " + played + ": I'm thinking of a number from 1 to 100.");
+            int tries = 0;
+            boolean found = false;
+
+            while (tries < maxTries && !found) {
+                System.out.print("Guess " + (tries + 1) + ": ");
+                if (!in.hasNext()) {               // the input has run out
+                    System.out.println();
+                    break game;
+                }
+                if (!in.hasNextInt()) {
+                    String word = in.next();
+                    switch (word) {
+                        case "q", "quit" -> {
+                            System.out.println("bye!");
+                            break game;            // leaves both loops at once
+                        }
+                        default -> System.out.println(word + " is not a number");
+                    }
+                    continue;
+                }
+                int guess = in.nextInt();
+                if (guess < 1 || guess > 100) {
+                    System.out.println(guess + " is outside 1 to 100, that one's free");
+                    continue;
+                }
+                tries++;
+                if (guess == secret) {
+                    found = true;
+                    won++;
+                    System.out.println(guess + " is right! " + tries + (tries == 1 ? " try" : " tries"));
+                } else {
+                    String heat = switch (Math.min(Math.abs(guess - secret) / 10, 3)) {
+                        case 0 -> "hot";
+                        case 1 -> "warm";
+                        case 2 -> "cool";
+                        default -> "cold";
+                    };
+                    System.out.println(guess + " is too " + (guess < secret ? "low" : "high")
+                            + ", " + heat);
+                }
+            }
+            if (!found) {
+                System.out.println("Out of tries! It was " + secret);
+            }
+
+            System.out.print("Play again? (y/n) ");
+            String answer = in.hasNext() ? in.next() : "n";
+            again = switch (answer) {
+                case "y", "Y", "yes" -> true;
+                default -> false;
+            };
+            System.out.println();
+        } while (again);
+
+        System.out.println("Played " + played + ", won " + won);
+    }
+}
+```
+
+```text
+Game 1: I'm thinking of a number from 1 to 100.
+Guess 1: 50 is too high, warm
+Guess 2: abc is not a number
+Guess 2: 150 is outside 1 to 100, that one's free
+Guess 2: 25 is too low, warm
+Guess 3: 37 is right! 3 tries
+Play again? (y/n) 
+Game 2: I'm thinking of a number from 1 to 100.
+Guess 1: 10 is too low, cold
+Guess 2: 20 is too low, cold
+Guess 3: 30 is too low, cold
+Guess 4: 40 is too low, cool
+Guess 5: 90 is too high, cool
+Guess 6: 80 is too high, warm
+Guess 7: 70 is too high, hot
+Out of tries! It was 65
+Play again? (y/n) 
+Game 3: I'm thinking of a number from 1 to 100.
+Guess 1: 50 is too low, cold
+Guess 2: bye!
+Played 3, won 1
+```
+
+</Run>
+
+Every construct from this lesson has a job here.
+
+**Two loops, two shapes.** The outer `do while` is "play one game, then maybe another", which is exactly the do-at-least-once shape. The inner `while` keeps asking while there are tries left and the number hasn't been found; its test combines both conditions with `&&`.
+
+**`continue` for input that doesn't count.** A word that isn't a number, or a number outside 1 to 100, skips straight back to the test without `tries++`, so the player isn't punished for a typo.
+
+**A labelled `break` for quitting.** Typing `q` happens deep inside the inner loop, inside a `switch`. A plain `break` there would only leave the `switch`. `break game;` leaves the `switch`, the inner loop and the outer loop in one step, and jumps to the final score. The same label handles the input running out.
+
+**Switch expressions for values.** The hint is worked out by switching on how many tens away the guess is (capped at 3 with `Math.min`), and the play-again answer is turned into a `boolean` the same way. Both must be exhaustive, so both have a `default`.
+
+**A fixed seed.** `new Random(7)` makes the secrets 37, 65 and 86 every time, so the game can be tested with the same input and checked against the same output. For a real game, write `new Random()` and every game is different. With seven tries, a player who always guesses the middle of what's left (50, then 25 or 75, and so on) can always win: halving 100 possibilities seven times leaves fewer than one.
+
+<Callout kind="core">
+There is no special loop instruction in the JVM. javac compiles every loop to a test and a jump: an <code>if_icmpge</code> or similar that leaves the loop when the test fails, and a <code>goto</code> at the bottom that jumps back up. A <code>switch</code> over dense <code>int</code> cases becomes a <code>tableswitch</code>, an array of jump targets that finds the case in one step; a <code>switch</code> on a <code>String</code> first switches on the string's hash code, then checks the text with <code>equals</code>.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"In a classic switch statement, what happens when the matching case has no break?", o:["A compile error","The program carries on into the next case's code","The switch restarts from the top","Only the matching case runs anyway"], a:1, w:"The colon form falls through: Java runs from the matching label until it meets a break or the end of the switch. The arrow form never falls through."},
+{q:"How many times does the body of do { ... } while (false); run?", o:["Never","Once","Forever","It doesn't compile"], a:1, w:"A do while loop runs its body before the first test, so even a test that is false from the start allows one pass."},
+{q:"Inside a block in a switch expression, how do you give the case's value?", o:["return value;","break value;","yield value;","value -> ;"], a:2, w:"yield gives the value of a switch expression from a block. return would try to leave the whole method."},
+{q:"Two loops are nested. Which statement inside the inner loop stops both loops at once?", o:["break;","continue;","break outer; with the outer loop labelled outer:","return break;"], a:2, w:"A plain break leaves only the innermost loop. A labelled break leaves the labelled statement, however deep you are."},
+{q:"What does for (int i = 0; i < 10; i += 3) System.out.print(i + \" \"); print?", o:["0 3 6 9 ","0 3 6 9 12 ","3 6 9 ","0 1 2 3 4 5 6 7 8 9 "], a:0, w:"i takes 0, 3, 6 and 9. The next update makes it 12, the test 12 < 10 is false, and the loop ends without printing it."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>FizzBuzz for a café
+
+Print the numbers 1 to 15, but print `Fizz` for multiples of 3, `Buzz` for multiples of 5 and `FizzBuzz` for multiples of both. Use a `for` loop and an `if` chain, and put the numbers on one line separated by spaces.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="FizzBuzz">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (int i = 1; i <= 15; i++) {
+            if (i % 15 == 0) {
+                System.out.print("FizzBuzz");
+            } else if (i % 3 == 0) {
+                System.out.print("Fizz");
+            } else if (i % 5 == 0) {
+                System.out.print("Buzz");
+            } else {
+                System.out.print(i);
+            }
+            System.out.print(i < 15 ? " " : "\n");
+        }
+    }
+}
+```
+
+```text
+1 2 Fizz 4 Buzz Fizz 7 8 Fizz Buzz 11 Fizz 13 14 FizzBuzz
+```
+
+</Run>
+
+The `i % 15` test must come first. If `i % 3 == 0` came first, 15 would print `Fizz` and never reach the `FizzBuzz` branch.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Days in a month
+
+Write a switch expression that gives the number of days in a month (1 to 12) for a given year, with February checking for a leap year: divisible by 4, except century years, which must be divisible by 400. Print the answer for February in 2024, 1900 and 2000, and for April and December.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Days in a month">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        show(2, 2024);
+        show(2, 1900);
+        show(2, 2000);
+        show(4, 2025);
+        show(12, 2025);
+    }
+
+    static void show(int month, int year) {
+        int days = switch (month) {
+            case 4, 6, 9, 11 -> 30;
+            case 2 -> {
+                boolean leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+                yield leap ? 29 : 28;
+            }
+            default -> 31;
+        };
+        System.out.println(month + "/" + year + " has " + days + " days");
+    }
+}
+```
+
+```text
+2/2024 has 29 days
+2/1900 has 28 days
+2/2000 has 29 days
+4/2025 has 30 days
+12/2025 has 31 days
+```
+
+</Run>
+
+A real program would reject months outside 1 to 12 with a `throw` instead of treating them as 31-day months. `java.time.YearMonth.of(year, month).lengthOfMonth()` does all of this for you, as you'll see in the dates lesson.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Read scores until a sentinel
+
+Read whole numbers from the input until the number `-1`. Skip any number below 0 or above 100 with `continue`, and print how many valid scores there were, their average, and the highest. Use `while` and `Scanner`; feed it `72 88 105 64 -5 91 -1 50` (the 50 comes after the sentinel and must be ignored).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Scores" stdin="72 88 105 64 -5 91 -1 50">
+
+```java
+import java.util.Scanner;
+
+public class Main {
+    public static void main(String[] args) {
+        Scanner in = new Scanner(System.in);
+        int count = 0;
+        int sum = 0;
+        int best = 0;
+        while (in.hasNextInt()) {
+            int score = in.nextInt();
+            if (score == -1) {
+                break;
+            }
+            if (score < 0 || score > 100) {
+                System.out.println("skipping " + score);
+                continue;
+            }
+            count++;
+            sum += score;
+            best = Math.max(best, score);
+        }
+        System.out.println(count + " scores, average " + (double) sum / count + ", best " + best);
+    }
+}
+```
+
+```text
+skipping 105
+skipping -5
+4 scores, average 78.75, best 91
+```
+
+</Run>
+
+`while (in.hasNextInt())` also stops safely if the input ends without a sentinel. The cast in `(double) sum / count` makes the average a decimal; without it, integer division would drop the fraction.
+
+</details>
+</div>

@@ -1,0 +1,36 @@
+from svg import Fig
+f = Fig(900, 400)
+f.text(20, 28, 'A String is an immutable object made of UTF-16 chars, reached through a reference', size=14, weight=700, mono=False)
+# panel 1: == vs equals
+f.text(20, 60, '== compares references, equals compares text', size=12.5, weight=700)
+vars_ = [('a', 95), ('b', 150), ('c', 225)]
+for name, y in vars_:
+    f.box(20, y, 120, 36, f'{name}', col='k', size=12.5, sub=None)
+f.lines(20, 288, ['String a = "latte";', 'String b = "latte";', 'String c = new String("latte");'], size=11.5, fill='ink2', gap=16)
+f.rect(185, 78, 235, 120, fill='none', stroke='o', r=10, dash='5 4')
+f.text(197, 96, 'string pool (literals, shared)', size=11, fill='mute')
+f.box(240, 118, 130, 40, '"latte"', col='o', size=13)
+f.box(240, 222, 130, 40, '"latte"', col='o', size=13)
+f.text(240, 280, 'a separate object', size=11, fill='mute')
+f.arrow(142, 113, 238, 132, stroke='o')
+f.arrow(142, 168, 238, 146, stroke='o')
+f.arrow(142, 243, 238, 242, stroke='o')
+f.lines(20, 352, ['a == b       true   one object', 'a == c       false  two objects', 'a.equals(c)  true   same text'], size=12, gap=17)
+f.line(440, 45, 440, 390, stroke='line')
+# panel 2 top: immutability
+f.text(460, 60, 'Methods return new strings; the old one never changes', size=12.5, weight=700)
+f.box(460, 80, 80, 36, 's', col='k', size=12.5)
+f.box(610, 72, 120, 34, '"latte"', col='o', size=12.5, fill_op=.05)
+f.box(610, 116, 120, 34, '"LATTE"', col='o', size=12.5)
+f.arrow(542, 92, 606, 89, stroke='mute', dash='4 3')
+f.arrow(542, 104, 606, 131, stroke='o')
+f.text(745, 93, 'before', size=11, fill='mute')
+f.text(745, 137, 'after', size=11, fill='mute')
+f.text(460, 176, 's = s.toUpperCase();  moves the arrow', size=11.5, fill='ink2')
+# panel 2 bottom: chars vs code points
+f.text(460, 220, 'Text is stored as 16-bit chars (UTF-16)', size=12.5, weight=700)
+f.cells(460, 236, ['c', 'a', 'f', 'é', 'D83D', 'DE00'], w=66, h=34, col='f', labels=['0', '1', '2', '3', '4', '5'], hi=(4, 5))
+f.path('M724 292 Q 724 302, 790 302 Q 856 302, 856 292', stroke='f')
+f.text(790, 320, 'one emoji = 2 chars', size=11, anchor='middle', fill='mute')
+f.lines(460, 345, ['"café" + a smiley emoji', 'length() = 6   codePointCount = 5'], size=12, gap=18)
+f.save('f6-strings')

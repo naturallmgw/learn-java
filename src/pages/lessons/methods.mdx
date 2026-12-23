@@ -1,0 +1,842 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Methods"
+track: f
+module: f5
+meta: about 65 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A method gives a name to a piece of work so you can write it once and use it everywhere. You'll write static methods with parameters and return values, see why Java always passes arguments by value (even arrays), overload a method name, accept any number of arguments with varargs, solve problems with recursion while watching the call stack, and learn where each variable lives and dies. The project is a small maths helper class that you test by hand with your own check methods."
+next:
+  href: lessons/strings-and-text/
+  label: "Next: Strings and text"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Frames and copies
+
+<Fig name="f5-calls" wide caption="Left: each call to <code>factorial</code> pushes a new <b>frame</b> holding its own <code>n</code>; each return pops one and hands its value down to the caller. Right: arguments are always <b>copied</b>. Copying a primitive copies the number; copying a reference copies the arrow, so both frames reach the same array." />
+
+Three ideas carry this lesson:
+
+1. **A method is a named, reusable calculation.** It takes inputs (parameters), does its work with its own private variables, and hands back one result with `return`. Code that calls `vat(price)` reads like the idea, not the arithmetic.
+2. **Each call gets a fresh frame on the call stack.** The frame holds that call's parameters and local variables. When the method returns, its frame is thrown away. That's why a method can call itself (recursion): every call has its own copy of `n`.
+3. **Java passes everything by value.** The method receives a copy of each argument. Change a copied `int` and the caller never notices. Copy a reference to an array and both sides reach the same array, so changes to its *contents* are shared, but pointing the parameter at a new array changes nothing for the caller.
+
+## <span class="sec-tag">The theory</span>Writing and calling methods
+
+### Declaring a static method
+
+A method declaration has a header and a body:
+
+```java
+static double withVat(double net) {
+    return net * 1.20;
+}
+```
+
+| Part | Here | Means |
+|---|---|---|
+| modifiers | `static` | belongs to the class, so no object is needed to call it |
+| return type | `double` | the type of the value it hands back; `void` means none |
+| name | `withVat` | lowerCamelCase, usually a verb or a question: `total`, `isOpen` |
+| parameters | `(double net)` | the inputs, each with a type; `()` if there are none |
+| body | `{ return ...; }` | the code that runs on each call |
+
+Inside the same class you call it by name: `withVat(2.50)`. From another class, put the class name first: `Math.max(3, 7)`, `MathHelp.gcd(12, 18)`. You can add an access modifier such as `public` or `private` in front of `static`; section 2 explains them. For now, leaving it off is fine.
+
+A method that isn't `static` belongs to an *object* and is called on one, like `"latte".length()`. You'll write those from section 2 on. This lesson stays with static methods, which behave like the functions of other languages.
+
+### Parameters and return values
+
+The values you pass in a call are **arguments**; the variables that receive them are **parameters**. They match by position, and each argument must fit its parameter's type (widening is allowed, so an `int` argument works for a `double` parameter).
+
+`return` does two things: it gives the method's result and it ends the method on the spot. A method with a non-`void` return type must return a value on every path, and the compiler checks:
+
+```java
+static String size(int ml) {
+    if (ml < 250) {
+        return "S";
+    } else if (ml < 350) {
+        return "M";
+    }
+}   // error: missing return statement (what if ml is 400?)
+```
+
+A `void` method can use a bare `return;` to stop early, which is handy for guard clauses at the top:
+
+```java
+static void serve(int cups) {
+    if (cups <= 0) {
+        return;                  // nothing to do
+    }
+    System.out.println("Serving " + cups);
+}
+```
+
+A method returns at most one value. When you need several, return an object that holds them, and records (section 2) make that a one-liner.
+
+Why bother with methods at all? Three reasons. **Reuse**: write the VAT rule once and fix it in one place. **Naming**: `isLeapYear(y)` explains itself, the formula doesn't. **Testing**: a small method with clear inputs and an output can be checked on its own, which is exactly what the project does.
+
+### Java always passes by value
+
+When you call a method, each argument's value is copied into the parameter. There are no exceptions, but what "the value" is depends on the type:
+
+- For a **primitive**, the value is the number itself. The method gets its own copy, and changing it changes only the copy.
+- For a **reference type** (arrays, strings, every object), the value is a *reference*: an arrow to the object on the heap. The method gets a copy of the arrow. Both arrows point at the same object, so the method can change what's inside it, and the caller will see that. But if the method points its own copy at a different object, the caller's arrow still points where it did.
+
+```java
+static void addTip(int price) { price += 45; }           // caller's price unchanged
+static void fill(int[] cups) { cups[0] = 5; }            // caller sees cups[0] == 5
+static void replace(int[] cups) { cups = new int[3]; }   // caller's array unchanged
+```
+
+So a method can't swap two of the caller's variables, and it can't make the caller's variable refer to a new object. People sometimes say "Java passes objects by reference"; it doesn't. It passes references by value, which is why `replace` above has no effect outside.
+
+### Overloading
+
+Several methods in one class may share a name if their **parameter lists differ** in number, types or order:
+
+```java
+static double area(double radius)                { return Math.PI * radius * radius; }
+static double area(double width, double height)  { return width * height; }
+```
+
+The compiler picks one at compile time from the arguments' types. It looks for an exact match first, then a match by widening (an `int` argument can use a `long` or `double` parameter), then by boxing (`int` to `Integer`), and only then varargs. If two methods fit equally well, the call is *ambiguous* and doesn't compile.
+
+The return type is not part of the choice. `int parse(String s)` and `double parse(String s)` can't both exist, because a call `parse("3")` gives no clue which one you mean. Overloading is for the same idea taking different inputs, like `println(int)`, `println(double)` and `println(String)`. If the methods do different things, give them different names.
+
+### Varargs
+
+A parameter written `type... name` accepts any number of arguments, including none. Inside the method it's an ordinary array:
+
+```java
+static int total(int... prices) {
+    int sum = 0;
+    for (int p : prices) {
+        sum += p;
+    }
+    return sum;
+}
+total();               // 0
+total(250);            // 250
+total(250, 320, 275);  // 845
+```
+
+The caller's arguments are packed into a new array for you, and you can also pass an existing array. Rules: only one varargs parameter, and it must be last, as in `printf(String format, Object... args)`. Because varargs is the compiler's last resort when it chooses an overload, a fixed-parameter version always wins if it fits.
+
+### Recursion and the call stack
+
+A method may call itself. That's **recursion**, and it suits problems that contain smaller copies of themselves: a factorial is `n` times a smaller factorial, a folder holds smaller folders, a sorted half of a list is a smaller sorting job.
+
+```java
+static long factorial(int n) {
+    if (n <= 1) {
+        return 1;                    // base case: stops the recursion
+    }
+    return n * factorial(n - 1);     // recursive case: a smaller problem
+}
+```
+
+Every recursive method needs a **base case** that answers without recursing, and every recursive call must move toward it. The picture shows what happens: `factorial(4)` can't finish until `factorial(3)` returns, which waits for `factorial(2)`, and so on. Each waiting call keeps its frame, with its own `n`, on the **call stack**. When `factorial(1)` returns 1, the frames finish one by one, top down.
+
+The stack is limited: on a 64-bit JVM each thread typically gets about 1 MB, which you can change with the `-Xss` option. Recursion that never reaches its base case, or that goes too deep, fills it and the JVM throws `StackOverflowError`. Java doesn't turn tail calls into loops, so a recursion 100,000 levels deep will overflow even if it's written in tail form. For simple counting jobs a loop is safer and faster; save recursion for problems that are naturally tree-shaped.
+
+Recursion can also be wasteful. The textbook Fibonacci, `fib(n - 1) + fib(n - 2)`, recomputes the same values again and again, and the number of calls roughly doubles each time `n` goes up by one. Program 5 counts them.
+
+### Local variables and scope
+
+A variable declared inside a method is **local**. Its **scope**, the region of code where its name can be used, runs from its declaration to the end of the block `{ ... }` that contains it. Parameters are locals whose scope is the whole method.
+
+```java
+for (int i = 0; i < 3; i++) {
+    int doubled = i * 2;        // exists only inside this block
+}
+System.out.println(i);          // error: cannot find symbol
+```
+
+Locals are created fresh on every call and disappear when the method returns. Nothing survives from one call to the next unless you return it or store it in a field. Two methods can each have a variable called `total` without any clash, because each lives in its own frame.
+
+Inside one method, Java doesn't let an inner block declare a local with the same name as one that is still in scope. That rule removes a whole class of "which `count` is this?" bugs. A local *may* have the same name as a field of the class, and then the local wins inside its scope; that's called **shadowing**, and you'll use it deliberately with constructors and `this` in section 2.
+
+Keep scopes small: declare each variable where it's first needed, not at the top of the method. A reader then never has to wonder what an unused variable is for, and the compiler can catch more mistakes.
+
+## <span class="sec-tag">The code</span>Methods in action
+
+Three small methods: one that returns a value, one that answers a yes/no question, and a `void` method with a guard clause. Notice how `main` reads almost like a description of the shop's rules.
+
+<Run title="1. Static methods, parameters and return values">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        double net = 2.50;
+        System.out.println("With VAT: " + withVat(net));
+        System.out.println("Cups for 7 guests: " + cupsNeeded(7, 2));
+        System.out.println("Open at 8? " + isOpen(8) + ", at 22? " + isOpen(22));
+        serve(3);
+        serve(0);
+        System.out.println("Bigger of 7 and 3: " + Math.max(7, 3));
+        System.out.println(withVat(withVat(1.00)));   // results can feed other calls
+    }
+
+    static double withVat(double net) {
+        return net * 1.20;
+    }
+
+    static int cupsNeeded(int guests, int cupsEach) {
+        return guests * cupsEach;
+    }
+
+    static boolean isOpen(int hour) {
+        return hour >= 7 && hour < 19;
+    }
+
+    static void serve(int cups) {
+        if (cups <= 0) {
+            System.out.println("Nothing to serve");
+            return;
+        }
+        System.out.println("Serving " + cups + " cups");
+    }
+}
+```
+
+```text
+With VAT: 3.0
+Cups for 7 guests: 14
+Open at 8? true, at 22? false
+Serving 3 cups
+Nothing to serve
+Bigger of 7 and 3: 7
+1.44
+```
+
+</Run>
+
+`withVat(2.50)` printed `3.0`: a `double` drops trailing zeros. `isOpen` returns its condition directly instead of `if (...) return true; else return false;`, which is the same thing in four times as many lines.
+
+This program has two mistakes: a name used outside its scope, and a method that doesn't return on every path. Watch how many javac reports:
+
+<Run title="2. Missing returns and out-of-scope names" check="error">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        for (int i = 0; i < 3; i++) {
+            int doubled = i * 2;
+        }
+        System.out.println(doubled);
+        System.out.println(size(400));
+    }
+
+    static String size(int ml) {
+        if (ml < 250) {
+            return "S";
+        } else if (ml < 350) {
+            return "M";
+        }
+    }
+}
+```
+
+```text
+Main.java:6: error: cannot find symbol
+        System.out.println(doubled);
+                           ^
+  symbol:   variable doubled
+  location: class Main
+1 error
+```
+
+</Run>
+
+Only one error appears. javac works in stages: it first checks names and types, and only when those are all right does it run *flow analysis*, the stage that looks for missing returns and variables read before they're set. Fix `doubled` (declare it before the loop if you need it afterwards) and compile again, and the second error appears, pointing at the closing brace of `size`: `error: missing return statement`. Ending `size` with `return "L";` fixes that. When you fix one compile error and a new one appears, that's often why: you haven't made things worse, the compiler has got further.
+
+Pass by value, in all its forms. Read each output line next to the method that produced it:
+
+<Run title="3. Java always passes by value">
+
+```java
+import java.util.Arrays;
+
+public class Main {
+    public static void main(String[] args) {
+        int price = 300;
+        addTip(price);
+        System.out.println("price after addTip: " + price);
+        price = withTip(price);
+        System.out.println("price after withTip: " + price);
+
+        int[] cups = {2, 0, 1};
+        fill(cups, 5);
+        System.out.println("after fill: " + Arrays.toString(cups));
+        replace(cups);
+        System.out.println("after replace: " + Arrays.toString(cups));
+
+        int a = 1;
+        int b = 2;
+        swap(a, b);
+        System.out.println("after swap: a=" + a + " b=" + b);
+    }
+
+    static void addTip(int price) {
+        price += 45;                      // changes the copy only
+    }
+
+    static int withTip(int price) {
+        return price + 45;                // the caller decides to keep it
+    }
+
+    static void fill(int[] cups, int value) {
+        for (int i = 0; i < cups.length; i++) {
+            cups[i] = value;              // changes the shared array
+        }
+    }
+
+    static void replace(int[] cups) {
+        cups = new int[] {9, 9, 9};       // moves only this method's arrow
+    }
+
+    static void swap(int x, int y) {
+        int t = x;
+        x = y;
+        y = t;                            // swaps the copies, then they vanish
+    }
+}
+```
+
+```text
+price after addTip: 300
+price after withTip: 345
+after fill: [5, 5, 5]
+after replace: [5, 5, 5]
+after swap: a=1 b=2
+```
+
+</Run>
+
+`withTip` shows the usual fix when you want a method to change a value: return the new value and let the caller assign it. `Arrays.toString` prints an array's contents; lesson 7 covers it.
+
+Overloading and varargs. The comments say which method each call picks; the output proves it.
+
+<Run title="4. Overloading and varargs">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.printf("%.2f%n", area(2.0));          // circle
+        System.out.printf("%.2f%n", area(3.0, 4.0));     // rectangle
+
+        describe(7);          // exact match: int
+        describe(7L);         // exact match: long
+        describe('A');        // no char version: widened to int
+        describe(2.5f);       // no float version: widened to double
+
+        System.out.println(total());
+        System.out.println(total(250));
+        System.out.println(total(250, 320, 275));
+        int[] basket = {100, 200, 300};
+        System.out.println(total(basket));                // an array works too
+        System.out.println(total(1, 2));                  // the fixed version wins
+    }
+
+    static double area(double radius) {
+        return Math.PI * radius * radius;
+    }
+
+    static double area(double width, double height) {
+        return width * height;
+    }
+
+    static void describe(int n)    { System.out.println("int " + n); }
+    static void describe(long n)   { System.out.println("long " + n); }
+    static void describe(double n) { System.out.println("double " + n); }
+
+    static int total(int... prices) {
+        int sum = 0;
+        for (int p : prices) {
+            sum += p;
+        }
+        System.out.print("(" + prices.length + " prices) ");
+        return sum;
+    }
+
+    static int total(int a, int b) {
+        System.out.print("(fixed two) ");
+        return a + b;
+    }
+}
+```
+
+```text
+12.57
+12.00
+int 7
+long 7
+int 65
+double 2.5
+(0 prices) 0
+(1 prices) 250
+(3 prices) 845
+(3 prices) 600
+(fixed two) 3
+```
+
+</Run>
+
+`describe('A')` prints `int 65`: there's no `char` version, so the compiler widens the character to its code. And `total(1, 2)` goes to the two-parameter version because varargs is only tried when nothing else fits.
+
+Recursion, with an indented trace so you can see the stack grow and shrink, the Fibonacci call explosion, and what happens with no base case at all:
+
+<Run title="5. Recursion and the call stack">
+
+```java
+public class Main {
+    static long fibCalls = 0;
+
+    public static void main(String[] args) {
+        System.out.println("4! = " + factorial(4, 0));
+
+        System.out.println("digit sum of 2025 = " + digitSum(2025));
+
+        for (int n = 10; n <= 30; n += 10) {
+            fibCalls = 0;
+            long f = fib(n);
+            System.out.println("fib(" + n + ") = " + f + " took " + fibCalls + " calls");
+        }
+
+        try {
+            forever(1);
+        } catch (StackOverflowError e) {
+            System.out.println("No base case: StackOverflowError");
+        }
+    }
+
+    static long factorial(int n, int depth) {
+        String pad = "  ".repeat(depth);
+        System.out.println(pad + "factorial(" + n + ")");
+        long result = n <= 1 ? 1 : n * factorial(n - 1, depth + 1);
+        System.out.println(pad + "returns " + result);
+        return result;
+    }
+
+    static int digitSum(int n) {
+        if (n < 10) {
+            return n;
+        }
+        return n % 10 + digitSum(n / 10);
+    }
+
+    static long fib(int n) {
+        fibCalls++;
+        return n < 2 ? n : fib(n - 1) + fib(n - 2);
+    }
+
+    static int forever(int n) {
+        return forever(n + 1) + 1;
+    }
+}
+```
+
+```text
+factorial(4)
+  factorial(3)
+    factorial(2)
+      factorial(1)
+      returns 1
+    returns 2
+  returns 6
+returns 24
+4! = 24
+digit sum of 2025 = 9
+fib(10) = 55 took 177 calls
+fib(20) = 6765 took 21891 calls
+fib(30) = 832040 took 2692537 calls
+No base case: StackOverflowError
+```
+
+</Run>
+
+The trace is the picture made real: four calls go in, then four results come out in reverse order. `fibCalls` is a static field, a variable that belongs to the class rather than to one call, so it survives between calls (section 2 explains fields). From `fib(20)` to `fib(30)` the calls go from about 22 thousand to 2.7 million: that's what "exponential" means. A loop computes `fib(30)` in 30 steps.
+
+Scope and lifetime. Each call starts with fresh locals, and a field can be shadowed by a local of the same name:
+
+<Run title="6. Local variables and scope">
+
+```java
+public class Main {
+    static int count = 100;                 // a field of the class
+
+    public static void main(String[] args) {
+        System.out.println(visit() + " " + visit() + " " + visit());
+
+        int count = 1;                      // a local: shadows the field
+        System.out.println("local count " + count + ", field count " + Main.count);
+
+        int total = 0;
+        for (int i = 1; i <= 3; i++) {
+            int square = i * i;             // a new square on each pass
+            total += square;
+        }
+        // i and square are gone here; total lives on
+        System.out.println("total " + total);
+
+        {
+            int temp = 42;                  // a bare block makes a tiny scope
+            System.out.println("temp " + temp);
+        }
+        int temp = 7;                       // allowed: the first temp is out of scope
+        System.out.println("temp " + temp);
+    }
+
+    static int visit() {
+        int visits = 0;                     // created fresh on every call
+        visits++;
+        return visits;
+    }
+}
+```
+
+```text
+1 1 1
+local count 1, field count 100
+total 14
+temp 42
+temp 7
+```
+
+</Run>
+
+`visit()` returns 1 every time, because `visits` is born and dies with each call. To count across calls you'd need a field, like `count` here or `fibCalls` in program 5. `Main.count` reaches the field even while the local hides it.
+
+<Callout kind="core">
+A frame holds a method's local variables in numbered slots and an operand stack for working out expressions. javac works out at compile time exactly how many slots and how much stack each method needs, and writes those numbers into the class file as <code>max_locals</code> and <code>max_stack</code>. So the JVM knows each frame's size before the method runs, and pushing a frame is little more than moving a pointer. Run <code>javap -v</code> on a class to see <code>stack=2, locals=1</code> above each method's bytecode.
+</Callout>
+
+## <span class="sec-tag">The project</span>A maths helper you test by hand
+
+Real projects test their code with a framework such as JUnit (section 6). You can get most of the benefit already with a few overloaded `check` methods: each one compares what a method returned with what you know it should return, prints `ok` or `FAIL`, and counts the results.
+
+The helper class `MathHelp` goes after `Main` as a second top-level class. Its methods are `static`, so they're called as `MathHelp.gcd(...)`, the same way you call `Math.max`.
+
+<Run title="7. MathHelp and its hand-made tests">
+
+```java
+public class Main {
+    static int passed = 0;
+    static int failed = 0;
+
+    public static void main(String[] args) {
+        check("gcd(12, 18)", MathHelp.gcd(12, 18), 6);
+        check("gcd(17, 5)", MathHelp.gcd(17, 5), 1);
+        check("lcm(4, 6)", MathHelp.lcm(4, 6), 12);
+        check("isPrime(97)", MathHelp.isPrime(97), true);
+        check("isPrime(1)", MathHelp.isPrime(1), false);
+        check("isPrime(91)", MathHelp.isPrime(91), false);
+        check("factorial(10)", MathHelp.factorial(10), 3_628_800);
+        check("factorial(20)", MathHelp.factorial(20), 2_432_902_008_176_640_000L);
+        check("power(3, 13)", MathHelp.power(3, 13), 1_594_323);
+        check("power(2, 0)", MathHelp.power(2, 0), 1);
+        check("average(2, 4, 9)", MathHelp.average(2, 4, 9), 5.0);
+        check("average()", MathHelp.average(), 0.0);
+        check("roundTo(2.675, 2)", MathHelp.roundTo(2.675, 2), 2.68);
+        check("clamp(130, 0, 100)", MathHelp.clamp(130, 0, 100), 100);
+        check("clamp(-0.5, 0, 1)", MathHelp.clamp(-0.5, 0.0, 1.0), 0.0);
+        check("digits(0)", MathHelp.digits(0), 1);
+        check("digits(-2025)", MathHelp.digits(-2025), 4);
+
+        System.out.println(passed + " passed, " + failed + " failed");
+    }
+
+    static void check(String what, long got, long want) {
+        report(what, got == want, got + "", want + "");
+    }
+
+    static void check(String what, double got, double want) {
+        report(what, Math.abs(got - want) < 1e-9, got + "", want + "");
+    }
+
+    static void check(String what, boolean got, boolean want) {
+        report(what, got == want, got + "", want + "");
+    }
+
+    static void report(String what, boolean ok, String got, String want) {
+        if (ok) {
+            passed++;
+            System.out.printf("  ok    %-20s = %s%n", what, got);
+        } else {
+            failed++;
+            System.out.printf("  FAIL  %-20s = %s, expected %s%n", what, got, want);
+        }
+    }
+}
+
+class MathHelp {
+    static long gcd(long a, long b) {           // Euclid, 2300 years old
+        return b == 0 ? Math.abs(a) : gcd(b, a % b);
+    }
+
+    static long lcm(long a, long b) {
+        return a / gcd(a, b) * b;               // divide first to avoid overflow
+    }
+
+    static boolean isPrime(long n) {
+        if (n < 2) {
+            return false;
+        }
+        for (long d = 2; d * d <= n; d++) {
+            if (n % d == 0) {
+                return false;                   // found a divisor: stop early
+            }
+        }
+        return true;
+    }
+
+    static long factorial(int n) {
+        long result = 1;
+        for (int i = 2; i <= n; i++) {
+            result = Math.multiplyExact(result, i);
+        }
+        return result;
+    }
+
+    static long power(long base, int exp) {     // squaring: about log2(exp) steps
+        if (exp == 0) {
+            return 1;
+        }
+        long half = power(base, exp / 2);
+        return exp % 2 == 0 ? half * half : half * half * base;
+    }
+
+    static double average(double... values) {
+        if (values.length == 0) {
+            return 0.0;
+        }
+        double sum = 0;
+        for (double v : values) {
+            sum += v;
+        }
+        return sum / values.length;
+    }
+
+    static double roundTo(double x, int places) {
+        return new java.math.BigDecimal(Double.toString(x))
+                .setScale(places, java.math.RoundingMode.HALF_UP).doubleValue();
+    }
+
+    static int clamp(int v, int lo, int hi)          { return Math.max(lo, Math.min(hi, v)); }
+    static double clamp(double v, double lo, double hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    static int digits(long n) {
+        return Math.abs(n) < 10 ? 1 : 1 + digits(n / 10);
+    }
+}
+```
+
+```text
+  ok    gcd(12, 18)          = 6
+  ok    gcd(17, 5)           = 1
+  ok    lcm(4, 6)            = 12
+  ok    isPrime(97)          = true
+  ok    isPrime(1)           = false
+  ok    isPrime(91)          = false
+  ok    factorial(10)        = 3628800
+  ok    factorial(20)        = 2432902008176640000
+  ok    power(3, 13)         = 1594323
+  ok    power(2, 0)          = 1
+  ok    average(2, 4, 9)     = 5.0
+  ok    average()            = 0.0
+  ok    roundTo(2.675, 2)    = 2.68
+  ok    clamp(130, 0, 100)   = 100
+  ok    clamp(-0.5, 0, 1)    = 0.0
+  ok    digits(0)            = 1
+  ok    digits(-2025)        = 4
+17 passed, 0 failed
+```
+
+</Run>
+
+The interesting parts:
+
+**Overloaded checks.** There are three `check` methods: for whole numbers, decimals and booleans. The compiler picks one from the argument types, so every test line looks the same. The `double` version compares with a tolerance, because lesson 3 showed that `==` on computed decimals is a trap. All three hand their work to `report`, so the printing rule lives in one place. `got + ""` is a quick way to turn any value into text.
+
+**Choosing test cases.** Each method is tested on an ordinary value *and* on an edge: `isPrime(1)` and `isPrime(91)` (7 × 13, which looks prime), `factorial(20)` (the largest that fits in a `long`), `power(2, 0)`, an empty `average()`, a negative number of digits. Bugs live at the edges, so good tests go there on purpose. `roundTo(2.675, 2)` is the case from lesson 2 that a `double` gets wrong; going through the `String` form makes it come out right.
+
+**Recursion where it fits.** `gcd` uses Euclid's rule that `gcd(a, b) = gcd(b, a % b)`, which shrinks quickly. `power` halves the exponent each call, so `power(3, 13)` takes about 5 calls instead of 13 multiplications. `digits` peels off one digit per call. `factorial` and `isPrime` use loops, which are simpler there. A method's callers neither know nor care which one is inside.
+
+**Small methods, single jobs.** Every method fits on a screen, does one thing and has a name that says what. That's what made each one easy to test, and it's a habit worth more than any syntax in this lesson. Try breaking one: change `d * d <= n` to `d * d < n` in `isPrime` and run again. The check for 91 still passes, but add `check("isPrime(49)", MathHelp.isPrime(49), false);` and watch it fail.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"static void addOne(int x) { x++; } is called as addOne(n) with n equal to 5. What is n afterwards?", o:["6","5","0","It doesn't compile"], a:1, w:"The method gets a copy of n's value. Incrementing the copy has no effect on the caller's variable."},
+{q:"A method receives an int[] and sets element 0 to 99. Does the caller see the change?", o:["No, Java copies the whole array","Yes, because the copied reference points to the same array","Only if the method returns the array","Only if the array is declared final"], a:1, w:"The reference is copied, not the array. Both references point at one array object, so changes to its elements are visible to the caller."},
+{q:"Which pair of methods cannot both exist in one class?", o:["int f(int a) and int f(long a)","int f(int a) and int f(int a, int b)","int f(String s) and double f(String s)","void f() and void f(int... xs)"], a:2, w:"Overloads must differ in their parameter lists. A different return type alone is not enough, because a call couldn't tell them apart."},
+{q:"What does every recursive method need to avoid a StackOverflowError?", o:["A loop inside it","A base case that returns without recursing, reached by every chain of calls","A varargs parameter","The static modifier"], a:1, w:"Each call adds a frame to the stack. Without a base case that is eventually reached, frames pile up until the stack runs out."},
+{q:"static int sum(int... xs) is called as sum(). What is xs inside the method?", o:["null","An empty array of length 0","A compile error: varargs needs at least one argument","An array holding a single 0"], a:1, w:"With no arguments, the compiler passes a new empty array, so xs.length is 0 and a for-each loop over it runs zero times."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Temperature helpers
+
+Write `static double toFahrenheit(double c)` and `static double toCelsius(double f)`, then a `void` method `table(int from, int to, int step)` that prints a Celsius-to-Fahrenheit table using the first method. Check that converting 37 degrees there and back gives 37 again.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Temperature helpers">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        table(0, 100, 25);
+        double back = toCelsius(toFahrenheit(37));
+        System.out.println("37 there and back: " + back);
+    }
+
+    static double toFahrenheit(double c) {
+        return c * 9 / 5 + 32;
+    }
+
+    static double toCelsius(double f) {
+        return (f - 32) * 5 / 9;
+    }
+
+    static void table(int from, int to, int step) {
+        for (int c = from; c <= to; c += step) {
+            System.out.printf("%4d C = %5.1f F%n", c, toFahrenheit(c));
+        }
+    }
+}
+```
+
+```text
+   0 C =  32.0 F
+  25 C =  77.0 F
+  50 C = 122.0 F
+  75 C = 167.0 F
+ 100 C = 212.0 F
+37 there and back: 37.0
+```
+
+</Run>
+
+`table` passes an `int` to a `double` parameter, and widening makes that legal. Each method does one job, so `table` never repeats the formula.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Overloaded max
+
+Write three overloads of `biggest`: one for two `int`s, one for three `int`s (reusing the first), and a varargs version for any number of `double`s. Call each and print the results.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="biggest">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(biggest(4, 9));
+        System.out.println(biggest(4, 9, 7));
+        System.out.println(biggest(2.5, 8.25, 3.0, 8.0));
+    }
+
+    static int biggest(int a, int b) {
+        return a > b ? a : b;
+    }
+
+    static int biggest(int a, int b, int c) {
+        return biggest(biggest(a, b), c);
+    }
+
+    static double biggest(double... values) {
+        double best = Double.NEGATIVE_INFINITY;
+        for (double v : values) {
+            best = Math.max(best, v);
+        }
+        return best;
+    }
+}
+```
+
+```text
+9
+9
+8.25
+```
+
+</Run>
+
+The three-`int` version calls the two-`int` version twice instead of repeating the comparison. Starting the varargs version at negative infinity means any real value beats it, so it works for negative numbers too.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Recursive countdown and palindromes
+
+Write a recursive `void countdown(int n)` that prints `n` down to 1 and then `Go!`, and a recursive `boolean isPalindrome(String s)` that compares the first and last characters (`s.charAt(0)` and `s.charAt(s.length() - 1)`) and recurses on the middle with `s.substring(1, s.length() - 1)`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Countdown and palindromes">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        countdown(3);
+        System.out.println(isPalindrome("racecar"));
+        System.out.println(isPalindrome("level"));
+        System.out.println(isPalindrome("latte"));
+        System.out.println(isPalindrome(""));
+    }
+
+    static void countdown(int n) {
+        if (n == 0) {
+            System.out.println("Go!");
+            return;
+        }
+        System.out.println(n);
+        countdown(n - 1);
+    }
+
+    static boolean isPalindrome(String s) {
+        if (s.length() <= 1) {
+            return true;
+        }
+        if (s.charAt(0) != s.charAt(s.length() - 1)) {
+            return false;
+        }
+        return isPalindrome(s.substring(1, s.length() - 1));
+    }
+}
+```
+
+```text
+3
+2
+1
+Go!
+true
+true
+false
+true
+```
+
+</Run>
+
+Both base cases are the smallest inputs: 0 for the countdown, and a string of length 0 or 1, which is always a palindrome. Each call shrinks the problem by one or two characters, so the base case is always reached.
+
+</details>
+</div>

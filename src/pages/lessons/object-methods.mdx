@@ -1,0 +1,713 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "equals, hashCode, toString and compareTo"
+track: o
+module: o7
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Every Java object inherits equals, hashCode and toString from Object, and their defaults are almost never what a value-like class needs. You'll learn the contracts these methods must keep, watch a HashSet and a HashMap quietly break when equals and hashCode disagree, write them properly with Objects.equals and Objects.hash, make toString useful, and choose between Comparable for a type's natural order and Comparator for every other order. The project is a playing-card type that sorts, prints, and works as a key in sets and maps."
+next:
+  href: lessons/enums/
+  label: "Next: Enums"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Same card, different buckets
+
+<Fig name="o7-buckets" wide caption="A <code>HashSet</code> uses <code>hashCode</code> to choose a bucket and only then calls <code>equals</code>. If equal objects can have different hash codes (left), the set never compares them, so duplicates get in and lookups fail. When the two methods agree (right), equal cards always meet in the same bucket." />
+
+Three ideas carry this lesson:
+
+1. **`Object`'s defaults are about identity.** Unless you override them, `equals` means "the very same object" (`==`), `hashCode` is a number tied to the object's identity, and `toString` prints the class name and that number in hex. For a card, a coin or a date, you want equality by *value*.
+2. **`equals` and `hashCode` are a pair.** Hash-based collections look at `hashCode` first and `equals` second. Override one without the other and `HashSet`, `HashMap` and friends stop working, with no exception and no error message.
+3. **Equality and order are separate questions.** `equals` answers "same or not?". `compareTo` (from `Comparable`) gives a type one natural order; a `Comparator` describes any other order you need, as a separate object.
+
+## <span class="sec-tag">The theory</span>Four methods and their contracts
+
+### What Object gives you
+
+Every class extends `java.lang.Object`, directly or through its parents, and inherits these:
+
+| Method | Default behaviour | Override when |
+|---|---|---|
+| `boolean equals(Object o)` | `this == o`: the same object | two objects with the same data should count as equal |
+| `int hashCode()` | a number derived from the object's identity | you override `equals` (always together) |
+| `String toString()` | `getClass().getName() + "@" + Integer.toHexString(hashCode())`, like `Card@1b6d3586` | almost always: it's what printing, logging and the debugger show |
+
+`compareTo` isn't in `Object`. It comes from the `Comparable` interface you met in lesson o5.
+
+Not every class should override `equals`. A `BankAccount` or a `Hero` has an identity: two accounts with the same balance are still two accounts. Override `equals` for **value** types, where the data *is* the thing: a card, an amount of money, a colour, a date.
+
+### The equals contract
+
+`equals` must behave like real equality. The Javadoc for `Object.equals` lists five rules. For any non-null `x`, `y`, `z`:
+
+- **Reflexive:** `x.equals(x)` is `true`.
+- **Symmetric:** `x.equals(y)` and `y.equals(x)` give the same answer.
+- **Transitive:** if `x.equals(y)` and `y.equals(z)`, then `x.equals(z)`.
+- **Consistent:** asking again gives the same answer, as long as nothing used in the comparison changed.
+- **Not null:** `x.equals(null)` is `false`, never an exception.
+
+The modern recipe keeps all five:
+
+```java
+@Override
+public boolean equals(Object o) {
+    if (this == o) return true;                          // quick, and reflexive
+    if (!(o instanceof Card other)) return false;        // also handles null
+    return rank == other.rank && suit == other.suit;     // compare the fields that matter
+}
+```
+
+The parameter must be `Object`. `public boolean equals(Card c)` is an *overload*, not an override, so collections never call it (program 3). Writing `@Override` turns that mistake into a compile error.
+
+`instanceof` lets a subclass object equal a parent object. That's fine when the class is `final`, as value classes usually should be. If subclasses can add fields that matter to equality, symmetry breaks (`card.equals(fancyCard)` is true, `fancyCard.equals(card)` is false), and some people use `getClass() != o.getClass()` instead. The simplest rule: make value classes `final`.
+
+### The hashCode contract
+
+- **Equal objects must have equal hash codes.** This is the rule the picture is about.
+- **Consistent:** the same object gives the same hash code, as long as the fields used in `equals` don't change.
+- **Unequal objects *may* share a hash code.** That's a collision. It's allowed, it only makes lookups a little slower, and a good hash function keeps collisions rare by mixing all the fields `equals` uses.
+
+So: use **exactly the fields that `equals` uses**. A field that `equals` ignores must not affect the hash, or equal objects could hash differently.
+
+**Mutable keys get lost.** A `HashSet` remembers which bucket it put an object in. If you then change a field that feeds `hashCode`, the object's hash changes but it stays in the old bucket, and the set can no longer find it, even to remove it. Make keys immutable (lesson o3), or never change them while they're in a hash collection.
+
+### Objects.equals and Objects.hash
+
+The `java.util.Objects` class has helpers that save you from writing null checks:
+
+```java
+Objects.equals(a, b)      // true if both null, false if one is, else a.equals(b)
+Objects.hash(rank, suit)  // combines any number of fields into one good hash code
+Objects.hashCode(x)       // x.hashCode(), or 0 for null
+```
+
+`Objects.hash(f1, f2, ...)` works out `31 * (31 * 1 + h1) + h2` and so on, the same formula IDEs generate, and the same multiply-by-31 idea `String.hashCode()` uses. It boxes primitive fields and builds an array on each call, which is slightly slower; for a class used in huge, hot maps you can write the formula by hand: `return 31 * Integer.hashCode(rank) + Character.hashCode(suit);`.
+
+### A useful toString
+
+`toString` is called whenever an object is joined to a string (`"Card: " + card`), printed with `println`, logged, or shown in a debugger. A good one is short, shows the fields a human needs, and never throws. `Card@1b6d3586` tells you nothing; `QH` or `Queen of Hearts` tells you everything. Write it for people, and don't write code that parses another object's `toString`, because nothing promises its format will stay the same.
+
+### Comparable vs Comparator
+
+A type has at most one **natural order**, given by implementing `Comparable<T>` and its `compareTo`. `Arrays.sort`, `list.sort(null)`, `TreeSet` and `TreeMap` use it when you don't say otherwise.
+
+Every other order is a **`Comparator<T>`**: a separate object with a method `int compare(T a, T b)`. You can have as many as you like. The classic way is a small class:
+
+```java
+class BySuit implements Comparator<Card> {
+    public int compare(Card a, Card b) { return Character.compare(a.suit(), b.suit()); }
+}
+hand.sort(new BySuit());
+```
+
+Since Java 8, `Comparator` has static and default methods that build comparators for you:
+
+```java
+hand.sort(Comparator.comparing(Card::suit).thenComparing(Card::rank));
+hand.sort(Comparator.comparing(Card::rank).reversed());
+```
+
+`Card::suit` is a *method reference*: it means "call `suit()` on each card", and lesson l5 explains it with lambdas. `comparing` builds a comparator from it, `thenComparing` breaks ties, `reversed` flips the order. `Comparator.naturalOrder()` and `Collections.reverseOrder()` give the natural order and its reverse.
+
+**Keep `compareTo` consistent with `equals`.** `TreeSet` and `TreeMap` never call `equals`: they treat `compareTo(...) == 0` as "the same". If a card's `compareTo` looked only at rank, a `TreeSet` would keep only one of the four queens. The JDK has a famous example: `new BigDecimal("1.0")` and `new BigDecimal("1.00")` are not `equals` (different scale) but `compareTo` says they're equal, so a `HashSet` holds both and a `TreeSet` holds one (program 5).
+
+<Callout kind="core">
+<code>HashMap</code> (which <code>HashSet</code> is built on) keeps an array of buckets. It spreads the bits of <code>hashCode()</code>, uses the low bits to pick a bucket, and stores the full hash in each entry. A lookup checks the stored hash first, then <code>==</code>, and calls <code>equals</code> only when the hashes match. That's why equal objects with different hash codes never meet, even if they happen to share a bucket. Since Java 8, a bucket that grows past eight entries is turned into a small balanced tree, so even a poor hash function degrades gracefully.
+</Callout>
+
+## <span class="sec-tag">The code</span>Breaking things, then fixing them
+
+A `Card` with no overrides at all. Two cards with the same rank and suit are two different objects, and `Object`'s methods only care about that.
+
+<Run title="1. Object's defaults">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Card a = new Card(12, 'H');
+        Card b = new Card(12, 'H');
+        Card c = a;
+
+        System.out.println("a == b       " + (a == b));
+        System.out.println("a.equals(b)  " + a.equals(b));
+        System.out.println("a.equals(c)  " + a.equals(c));
+        System.out.println("same hash?   " + (a.hashCode() == b.hashCode()));
+        String text = a.toString();
+        System.out.println("toString is  " + text.substring(0, text.indexOf('@') + 1) + "<hex>");
+    }
+}
+
+class Card {
+    final int rank;
+    final char suit;
+    Card(int rank, char suit) { this.rank = rank; this.suit = suit; }
+}
+```
+
+```text
+a == b       false
+a.equals(b)  false
+a.equals(c)  true
+same hash?   false
+toString is  Card@<hex>
+```
+
+</Run>
+
+The hex part of `toString` changes from run to run, so the program hides it; you'll see something like `Card@4e50df2e` if you print it.
+
+Now override only `equals`. Direct comparisons work, so it *looks* fixed, but hash collections still use the identity hash code.
+
+<Run title="2. equals without hashCode" check="nowarn">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Card a = new Card(12, 'H');
+        Card b = new Card(12, 'H');
+        System.out.println("a.equals(b)        " + a.equals(b));
+
+        Set<Card> hand = new HashSet<>();
+        hand.add(a);
+        hand.add(b);
+        System.out.println("set size           " + hand.size() + "  (should be 1)");
+        System.out.println("contains a new QH? " + hand.contains(new Card(12, 'H')));
+
+        Map<Card, String> owner = new HashMap<>();
+        owner.put(a, "Mahin");
+        System.out.println("owner of QH        " + owner.get(new Card(12, 'H')));
+
+        List<Card> list = new ArrayList<>(List.of(a));
+        System.out.println("list contains QH?  " + list.contains(b));
+    }
+}
+
+class Card {
+    final int rank;
+    final char suit;
+    Card(int rank, char suit) { this.rank = rank; this.suit = suit; }
+
+    @Override
+    public boolean equals(Object o) {
+        return o instanceof Card other && rank == other.rank && suit == other.suit;
+    }
+}
+```
+
+```text
+a.equals(b)        true
+set size           2  (should be 1)
+contains a new QH? false
+owner of QH        null
+list contains QH?  true
+```
+
+</Run>
+
+The `ArrayList` gets it right, because `contains` on a list calls `equals` on every element. The set and the map don't, because they go to a bucket by hash first. Compiled with `javac -Xlint`, this class gets a warning: "Class Card overrides equals, but neither it nor any superclass overrides hashCode method". Treat that warning as an error.
+
+The other classic mistake: an `equals` that takes a `Card` instead of an `Object`. It compiles (without `@Override`), and calling it directly even works.
+
+<Run title="3. The equals(Card) overload trap">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Card a = new Card(12, 'H');
+        Card b = new Card(12, 'H');
+        Object asObject = b;
+
+        System.out.println("a.equals(b)          " + a.equals(b));         // calls equals(Card)
+        System.out.println("a.equals(asObject)   " + a.equals(asObject));  // calls Object.equals
+        System.out.println("List.of(a).contains  " + List.of(a).contains(b));
+    }
+}
+
+class Card {
+    final int rank;
+    final char suit;
+    Card(int rank, char suit) { this.rank = rank; this.suit = suit; }
+
+    public boolean equals(Card other) {           // an OVERLOAD, not an override
+        return other != null && rank == other.rank && suit == other.suit;
+    }
+
+    @Override public int hashCode() { return Objects.hash(rank, suit); }
+}
+```
+
+```text
+a.equals(b)          true
+a.equals(asObject)   false
+List.of(a).contains  false
+```
+
+</Run>
+
+This is lesson o6's overloading rule at work: the static type of the argument picks the method. Collections hold elements as `Object`, so they call `equals(Object)`, which this class never overrode. Put `@Override` on the method and javac refuses it: "method does not override or implement a method from a supertype".
+
+Done properly: `equals` with a pattern, `hashCode` from the same two fields, and a readable `toString`. The second half shows the mutable-key trap with a different class whose field can change.
+
+<Run title="4. Doing it right, and a key that gets lost">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Set<Card> hand = new HashSet<>();
+        hand.add(new Card(12, 'H'));
+        hand.add(new Card(12, 'H'));
+        boolean has = hand.contains(new Card(12, 'H'));
+        System.out.println("size " + hand.size() + ", contains QH " + has);
+        System.out.println("printed: " + new Card(12, 'H') + " and " + new Card(10, 'S'));
+        System.out.println("Objects.equals(null, null) " + Objects.equals(null, null));
+
+        Set<Table> booked = new HashSet<>();
+        Table t = new Table(4);
+        booked.add(t);
+        t.number = 7;                                   // changes the hash code!
+        System.out.println("contains t? " + booked.contains(t) + ", size " + booked.size());
+        System.out.println("removed?    " + booked.remove(t));
+    }
+}
+
+final class Card {
+    private final int rank;
+    private final char suit;
+    Card(int rank, char suit) { this.rank = rank; this.suit = suit; }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Card other)) return false;
+        return rank == other.rank && suit == other.suit;
+    }
+
+    @Override public int hashCode() { return Objects.hash(rank, suit); }
+
+    @Override
+    public String toString() {
+        String r = switch (rank) { case 11 -> "J"; case 12 -> "Q"; case 13 -> "K"; case 14 -> "A";
+                                   default -> String.valueOf(rank); };
+        return r + suit;
+    }
+}
+
+class Table {
+    int number;                                         // mutable: a bad key
+    Table(int number) { this.number = number; }
+    @Override public boolean equals(Object o) { return o instanceof Table t && t.number == number; }
+    @Override public int hashCode() { return Integer.hashCode(number); }
+}
+```
+
+```text
+size 1, contains QH true
+printed: QH and 10S
+Objects.equals(null, null) true
+contains t? false, size 1
+removed?    false
+```
+
+</Run>
+
+The table is still in the set (size 1), but it sits in the bucket chosen for number 4 while its hash code now points to the bucket for 7, so `contains` and even `remove` fail. Nothing threw an exception; the set is quietly corrupted.
+
+Ordering: a natural order from `compareTo`, a classic `Comparator` class, and comparators built with `Comparator.comparing`. The last two lines are the `BigDecimal` surprise.
+
+<Run title="5. Comparable vs Comparator">
+
+```java
+import java.math.BigDecimal;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Card> hand = new ArrayList<>(List.of(
+                new Card(14, 'S'), new Card(9, 'H'), new Card(12, 'C'),
+                new Card(9, 'D'), new Card(12, 'H')));
+        hand.sort(null);                                     // null means natural order
+        System.out.println("natural (rank, suit): " + hand);
+        hand.sort(new BySuit());
+        System.out.println("BySuit class:         " + hand);
+        hand.sort(Comparator.comparing(Card::suit).thenComparing(Comparator.naturalOrder()));
+        System.out.println("suit, then natural:   " + hand);
+        hand.sort(Collections.reverseOrder());
+        System.out.println("reverse natural:      " + hand);
+
+        List<BigDecimal> prices = List.of(new BigDecimal("1.0"), new BigDecimal("1.00"));
+        System.out.println("HashSet " + new HashSet<>(prices).size()
+                + ", TreeSet " + new TreeSet<>(prices).size());
+    }
+}
+
+final class Card implements Comparable<Card> {
+    private final int rank;
+    private final char suit;
+    Card(int rank, char suit) { this.rank = rank; this.suit = suit; }
+    int rank() { return rank; }
+    char suit() { return suit; }
+
+    @Override
+    public int compareTo(Card o) {
+        int c = Integer.compare(rank, o.rank);
+        return c != 0 ? c : Character.compare(suit, o.suit);
+    }
+
+    @Override public boolean equals(Object o) { return o instanceof Card c && compareTo(c) == 0; }
+    @Override public int hashCode() { return 31 * rank + suit; }
+    @Override public String toString() {
+        return (rank > 10 ? "JQKA".charAt(rank - 11) + "" : "" + rank) + suit;
+    }
+}
+
+class BySuit implements Comparator<Card> {
+    public int compare(Card a, Card b) { return Character.compare(a.suit(), b.suit()); }
+}
+```
+
+```text
+natural (rank, suit): [9D, 9H, QC, QH, AS]
+BySuit class:         [QC, 9D, 9H, QH, AS]
+suit, then natural:   [QC, 9D, 9H, QH, AS]
+reverse natural:      [AS, QH, QC, 9H, 9D]
+HashSet 2, TreeSet 1
+```
+
+</Run>
+
+`BySuit` compares suits only, so the two hearts, 9H and QH, stay in the order they already had: Java's list sort is **stable**, it never reorders elements that compare equal. Here that happens to match the `thenComparing` line, but only because the list was already in natural order. `thenComparing` makes the tie-break explicit instead of accidental. `Card`'s `equals` here is written in terms of `compareTo`, which guarantees the two agree.
+
+<Callout kind="tip">
+You rarely need to type these methods from scratch. IntelliJ's <b>Generate</b> menu (Alt+Insert, or Cmd+N on a Mac) writes <code>equals</code>, <code>hashCode</code> and <code>toString</code> from the fields you tick, and lesson o9's records write all three for you. What you must still decide is <i>which</i> fields define equality, and whether the class should be immutable.
+</Callout>
+
+## <span class="sec-tag">The project</span>A Card type that sorts, prints and works in sets and maps
+
+A complete, immutable `Card`: it validates its input, has a static factory that reads "QH", a natural order, consistent `equals` and `hashCode`, and a `toString` with a long and a short form. The program deals a hand from a shuffled deck (a fixed seed, so the deal is the same every run) and puts the cards through lists, sets and maps.
+
+<Run title="6. Cards in lists, sets and maps">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Card> deck = new ArrayList<>();
+        for (char suit : "CDHS".toCharArray())
+            for (int rank = 2; rank <= 14; rank++) deck.add(new Card(rank, suit));
+        Collections.shuffle(deck, new Random(42));
+
+        List<Card> hand = new ArrayList<>(deck.subList(0, 7));
+        System.out.println("Dealt:    " + hand);
+        hand.sort(null);
+        System.out.println("By rank:  " + hand);
+        hand.sort(Comparator.comparing(Card::suit).thenComparing(Comparator.naturalOrder()));
+        System.out.println("By suit:  " + hand);
+        System.out.println("Best:     " + Collections.max(hand).longName());
+
+        Set<Card> seen = new HashSet<>(hand);
+        Card copy = Card.parse(hand.get(0).toString());          // a new object, same card
+        System.out.println("Seen " + copy + " already? " + seen.contains(copy)
+                + "; adding it again changes the set? " + seen.add(copy));
+
+        Map<Card, String> playedBy = new HashMap<>();
+        playedBy.put(Card.parse("QH"), "Mahin");
+        playedBy.put(Card.parse("AS"), "Ana");
+        playedBy.put(Card.parse("QH"), "Rafi");                  // same key: replaces Mahin
+        System.out.println("QH was last played by " + playedBy.get(new Card(12, 'H'))
+                + "; " + playedBy.size() + " cards on the table");
+
+        TreeMap<Card, Integer> points = new TreeMap<>();
+        for (Card c : deck.subList(7, 15)) points.put(c, c.rank() > 10 ? 10 : c.rank());
+        System.out.println("Next 8 in order: " + points);
+        System.out.println("Lowest " + points.firstKey() + ", highest " + points.lastKey());
+
+        try {
+            Card.parse("1X");
+        } catch (IllegalArgumentException e) {
+            System.out.println("Rejected: " + e.getMessage());
+        }
+    }
+}
+
+final class Card implements Comparable<Card> {
+    private static final String RANKS = "23456789TJQKA", SUITS = "CDHS";
+    private static final String[] SUIT_NAMES = { "Clubs", "Diamonds", "Hearts", "Spades" };
+    private static final String[] FACE_NAMES = { "Jack", "Queen", "King", "Ace" };
+    private final int rank;      // 2..14, where 11 = Jack and 14 = Ace
+    private final char suit;     // C, D, H or S
+
+    Card(int rank, char suit) {
+        if (rank < 2 || rank > 14 || SUITS.indexOf(suit) < 0)
+            throw new IllegalArgumentException("no such card: rank " + rank + ", suit " + suit);
+        this.rank = rank;
+        this.suit = suit;
+    }
+
+    static Card parse(String code) {               // "QH", "10S" or "TS"
+        String r = code.substring(0, code.length() - 1).replace("10", "T");
+        int i = r.length() == 1 ? RANKS.indexOf(r.charAt(0)) : -1;
+        if (i < 0) throw new IllegalArgumentException("bad card code " + code);
+        return new Card(i + 2, code.charAt(code.length() - 1));
+    }
+
+    int rank() { return rank; }
+    char suit() { return suit; }
+
+    @Override public int compareTo(Card o) {
+        int c = Integer.compare(rank, o.rank);
+        return c != 0 ? c : Character.compare(suit, o.suit);
+    }
+
+    @Override public boolean equals(Object o) {
+        if (this == o) return true;
+        return o instanceof Card other && rank == other.rank && suit == other.suit;
+    }
+
+    @Override public int hashCode() { return Objects.hash(rank, suit); }
+
+    @Override public String toString() {
+        return (rank == 10 ? "10" : "" + RANKS.charAt(rank - 2)) + suit;
+    }
+
+    String longName() {
+        String r = rank > 10 ? FACE_NAMES[rank - 11] : String.valueOf(rank);
+        return r + " of " + SUIT_NAMES[SUITS.indexOf(suit)];
+    }
+}
+```
+
+```text
+Dealt:    [4D, 2S, 10H, JH, 8H, 3C, 10D]
+By rank:  [2S, 3C, 4D, 8H, 10D, 10H, JH]
+By suit:  [3C, 4D, 10D, 8H, 10H, JH, 2S]
+Best:     Jack of Hearts
+Seen 3C already? true; adding it again changes the set? false
+QH was last played by Rafi; 2 cards on the table
+Next 8 in order: {2D=2, 3H=3, 5C=5, 5D=5, 6C=6, 6D=6, 10S=10, AD=10}
+Lowest 2D, highest AD
+Rejected: bad card code 1X
+```
+
+</Run>
+
+The parts that matter:
+
+- **Immutable and `final`.** Both fields are `private final` and there are no setters, so a card can never change its hash code while it sits in a set or map, and nobody can subclass it and break symmetry.
+- **`equals`, `hashCode` and `compareTo` agree.** All three use exactly rank and suit, so a `HashSet`, a `HashMap` and a `TreeMap` all treat two `QH` objects as the same card. The `playedBy` map shows it: the second `put` with a brand-new `QH` object replaced Mahin with Rafi instead of adding a third entry.
+- **Two text forms.** `toString` gives the short code used in every printed list; `longName()` is a separate method for sentences, so `toString` stays compact.
+- **`parse` is the inverse of `toString`.** That makes round trips like `Card.parse(card.toString())` safe, and it's the one place where parsing text is fine: the class parses its *own* format, which it controls.
+- **The natural order is rank, then suit.** `Collections.max`, `TreeMap` and `list.sort(null)` all use it without being told. Sorting by suit is a different question, so it gets a `Comparator` instead of changing `compareTo`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A class overrides equals but not hashCode. Two equal objects are added to a HashSet. What is the set's size, most likely?", o:["1","2","0","It throws an exception"], a:1, w:"Each object keeps its identity hash code, so they almost certainly land in different buckets and the set never calls equals on them. Both get in."},
+{q:"Which statement is part of the hashCode contract?", o:["Unequal objects must have different hash codes","Equal objects must have equal hash codes","hashCode must return a positive number","hashCode must be unique per object"], a:1, w:"Equal objects must hash alike. Unequal objects may collide; collisions are allowed and only cost a little speed."},
+{q:"Why is public boolean equals(Card other) a bug in class Card?", o:["equals must be static","It overloads equals instead of overriding equals(Object), so collections never call it","Card can't be a parameter type","It must return int"], a:1, w:"Collections call equals(Object). A method taking Card is a separate overload. Writing @Override would have turned this into a compile error."},
+{q:"You put a mutable Table in a HashSet, then change the field its hashCode uses. What happens to contains(table)?", o:["It returns true, the set updates itself","It usually returns false: the object sits in the bucket for its old hash","It throws ConcurrentModificationException","The object is removed automatically"], a:1, w:"The set doesn't know the hash changed. It looks in the bucket for the new hash and finds nothing. Use immutable keys."},
+{q:"Which is true about Comparable and Comparator?", o:["A class can implement Comparable several times for different orders","Comparator replaces equals","Comparable gives one natural order; a Comparator is a separate object for any other order","TreeSet uses equals to find duplicates"], a:2, w:"A type has one compareTo. Other orders are Comparator objects passed to sort, TreeSet or TreeMap. TreeSet uses compareTo (or the comparator), not equals, to decide what counts as a duplicate."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Books equal by ISBN
+
+Write a `final class Book` with an ISBN, a title and a price. Two books are the same if their ISBNs match, even if the title was typed differently or the price changed. Override `equals`, `hashCode` and `toString` so that a `HashSet` of three books (two sharing an ISBN) has size 2, and a `HashMap<Book, Integer>` of stock counts finds a book by a new object with the same ISBN.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Books by ISBN">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Book a = new Book("978-0134685991", "Effective Java", 45.00);
+        Book b = new Book("978-0134685991", "Effective  Java (typo)", 39.99);
+        Book c = new Book("978-1617297571", "Modern Java in Action", 50.00);
+
+        Set<Book> shelf = new HashSet<>(List.of(a, b, c));
+        System.out.println("distinct books: " + shelf.size());
+
+        Map<Book, Integer> stock = new HashMap<>();
+        stock.put(a, 3);
+        stock.put(c, 1);
+        Book lookup = new Book("978-0134685991", "?", 0);
+        System.out.println("in stock: " + stock.get(lookup) + " of " + a);
+    }
+}
+
+final class Book {
+    private final String isbn, title;
+    private final double price;
+
+    Book(String isbn, String title, double price) {
+        this.isbn = isbn;
+        this.title = title;
+        this.price = price;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return this == o || (o instanceof Book other && isbn.equals(other.isbn));
+    }
+
+    @Override public int hashCode() { return isbn.hashCode(); }   // only the field equals uses
+
+    @Override public String toString() { return title + " (" + isbn + ", " + price + ")"; }
+}
+```
+
+```text
+distinct books: 2
+in stock: 3 of Effective Java (978-0134685991, 45.0)
+```
+
+</Run>
+
+Title and price are left out of both `equals` and `hashCode`. Including the price in `hashCode` alone would break the contract: equal books could hash differently.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Find the lost player
+
+This map loses players. Explain why, then fix `Position` so the lookup works. Keep the idea that a player moves: moving should give a new position instead of changing the old one.
+
+```java
+Map<Position, String> board = new HashMap<>();
+Position p = new Position(2, 3);
+board.put(p, "Rafi");
+p.x = 5;                                 // Rafi moves
+System.out.println(board.get(p));        // null
+```
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Immutable positions">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Map<Position, String> board = new HashMap<>();
+        Position p = new Position(2, 3);
+        board.put(p, "Rafi");
+
+        Position moved = p.moveTo(5, 3);          // a new object; p is untouched
+        board.remove(p);
+        board.put(moved, "Rafi");
+
+        System.out.println("at (5, 3): " + board.get(new Position(5, 3)));
+        System.out.println("at (2, 3): " + board.get(new Position(2, 3)));
+        System.out.println("board: " + board);
+    }
+}
+
+final class Position {
+    private final int x, y;
+    Position(int x, int y) { this.x = x; this.y = y; }
+
+    Position moveTo(int nx, int ny) { return new Position(nx, ny); }
+
+    @Override public boolean equals(Object o) {
+        return o instanceof Position q && q.x == x && q.y == y;
+    }
+    @Override public int hashCode() { return Objects.hash(x, y); }
+    @Override public String toString() { return "(" + x + ", " + y + ")"; }
+}
+```
+
+```text
+at (5, 3): Rafi
+at (2, 3): null
+board: {(5, 3)=Rafi}
+```
+
+</Run>
+
+The original changed `x` after the object was stored, so its hash no longer matched its bucket. With `final` fields that mistake can't compile, and a move is modelled as removing the old key and adding a new one.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A class ranking
+
+Make a `Student` with a name and a grade (0 to 100). Sort a list of five students three ways: by name (natural order, via `Comparable`), by grade highest first with ties broken by name (using `Comparator.comparing`, `reversed` and `thenComparing`), and by name length using a `Comparator` class you write yourself.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ranking students">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Student> s = new ArrayList<>(List.of(new Student("Tom", 72), new Student("Nadia", 91),
+                new Student("Ana", 85), new Student("Mahin", 91), new Student("Rafi", 64)));
+        s.sort(null);
+        System.out.println("by name:   " + s);
+        s.sort(Comparator.comparing(Student::grade).reversed().thenComparing(Student::name));
+        System.out.println("by grade:  " + s);
+        s.sort(new ByNameLength());
+        System.out.println("by length: " + s);
+    }
+}
+
+final class Student implements Comparable<Student> {
+    private final String name;
+    private final int grade;
+    Student(String name, int grade) { this.name = name; this.grade = grade; }
+    String name() { return name; }
+    int grade() { return grade; }
+
+    @Override public int compareTo(Student o) { return name.compareTo(o.name); }
+    @Override public boolean equals(Object o) {
+        return o instanceof Student t && name.equals(t.name) && grade == t.grade;
+    }
+    @Override public int hashCode() { return Objects.hash(name, grade); }
+    @Override public String toString() { return name + " " + grade; }
+}
+
+class ByNameLength implements Comparator<Student> {
+    public int compare(Student a, Student b) {
+        return Integer.compare(a.name().length(), b.name().length());
+    }
+}
+```
+
+```text
+by name:   [Ana 85, Mahin 91, Nadia 91, Rafi 64, Tom 72]
+by grade:  [Mahin 91, Nadia 91, Ana 85, Tom 72, Rafi 64]
+by length: [Ana 85, Tom 72, Rafi 64, Mahin 91, Nadia 91]
+```
+
+</Run>
+
+`reversed()` flips everything before it, so it goes after `comparing(Student::grade)` and before `thenComparing`; put it last and the names would be reversed too. In the last line, names of equal length keep their previous order because the sort is stable.
+
+</details>
+</div>

@@ -1,0 +1,720 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Sets and maps"
+track: l
+module: l3
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A set answers 'have I seen this before?' and a map answers 'what goes with this key?', both in a single step however much data you have. You'll learn how hash tables and trees make that possible, meet HashSet, LinkedHashSet, TreeSet, HashMap, LinkedHashMap and TreeMap, use getOrDefault, merge and computeIfAbsent to count and group without boilerplate, walk a map's entries, and learn to choose the right one. The project is a word-frequency counter and a phone book."
+next:
+  href: lessons/queues-and-iterators/
+  label: "Next: Queues, deques and the Collections class"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Hash tables and trees
+
+<Fig name="l3-maps" wide caption="A <b>HashMap</b> turns the key into a number with <code>hashCode()</code> and uses it to jump straight to a slot, then checks <code>equals</code>. A <b>TreeMap</b> keeps keys in a balanced tree, so lookups walk one short path and iteration comes out sorted. Every set in Java is a map underneath, with the elements as keys." />
+
+Three ideas carry this lesson:
+
+1. **A set is a collection with no duplicates, a map is a lookup table.** `Set<String>` holds each name once. `Map<String, String>` pairs each key (a name) with one value (a phone number). Putting a key that's already there replaces its value.
+2. **Hash for speed, tree for order.** `HashSet` and `HashMap` find things in O(1) on average but promise no order. `TreeSet` and `TreeMap` keep things sorted at O(log n). `LinkedHashSet` and `LinkedHashMap` are hash tables that also remember insertion order.
+3. **Hashing only works if `equals` and `hashCode` agree, and keys don't change.** That's the contract from Objects 7. A record gets it right for free. A key that changes after you insert it gets lost in the wrong slot.
+
+## <span class="sec-tag">The theory</span>Six classes, one idea
+
+### Sets
+
+`Set<E>` is a `Collection` that refuses duplicates: `add` returns `false` and changes nothing if an equal element is already there. The three implementations differ only in order and speed:
+
+| Class | Order when you loop | `add`, `contains`, `remove` | Allows `null`? |
+|---|---|---|---|
+| `HashSet` | none promised; can change as it grows | O(1) on average | yes, one |
+| `LinkedHashSet` | the order you added them | O(1) on average | yes, one |
+| `TreeSet` | sorted (natural order or a `Comparator`) | O(log n) | no |
+| `Set.of(...)` | none promised, and different from run to run | O(1) | no; immutable |
+
+Sets make some jobs one-liners: `new HashSet<>(list)` removes duplicates; `a.addAll(b)` is a union, `a.retainAll(b)` an intersection, `a.removeAll(b)` a difference. Each changes `a`, so copy it first if you still need it.
+
+### Maps
+
+`Map<K, V>` is not a `Collection`: it holds pairs. The core methods:
+
+| Method | Does |
+|---|---|
+| `put(k, v)` | store; returns the old value, or `null` if the key was new |
+| `get(k)` | the value, or `null` if the key is absent |
+| `getOrDefault(k, d)` | the value, or `d` if the key is absent |
+| `containsKey(k)`, `containsValue(v)` | is it there? (`containsValue` is O(n)) |
+| `remove(k)` | remove the pair; returns the old value |
+| `putIfAbsent(k, v)` | store only if the key is new |
+| `keySet()`, `values()`, `entrySet()` | views of the keys, the values, and the pairs |
+| `Map.of(k1, v1, k2, v2)`, `Map.entry(k, v)` | small immutable maps and single pairs |
+
+`get` returning `null` is ambiguous: is the key missing, or is it stored with a `null` value? `getOrDefault` and `containsKey` remove the doubt. The same three flavours exist as for sets: `HashMap`, `LinkedHashMap` and `TreeMap`. In fact `HashSet` *is* a `HashMap` inside, with your elements as keys and one shared dummy object as every value, and `TreeSet` is a `TreeMap` in the same way.
+
+### How a HashMap finds a key
+
+A `HashMap` owns an array of **buckets**, 16 to start with. To store `"tea"` it calls `"tea".hashCode()`, mixes the high bits into the low ones, and keeps the bottom four bits (`& 15`) as the bucket index: 1. To find `"tea"` later it does the same sum, jumps to bucket 1, and calls `equals` on the few keys there. Two different keys can land in the same bucket (in the figure, `"cortado"` does), so each bucket holds a short chain.
+
+When the map is three-quarters full (its **load factor**, 0.75), it doubles the array and moves every entry to its new bucket. That keeps the chains short, so `get` and `put` stay O(1) on average. If one chain ever grows past eight entries, say because of a poor `hashCode`, Java 8 and later turn that bucket into a small tree (once the array has at least 64 buckets; before that they resize instead), so even the worst case is O(log n) instead of O(n).
+
+This is why the Objects 7 contract matters:
+
+- **Equal objects must have equal hash codes**, or the map looks in the wrong bucket and never finds an equal key.
+- **Keys must not change while they're in the map.** If a field used by `hashCode` changes, the key now belongs in a different bucket, but it's still sitting in the old one. `contains` says `false` for an object that's plainly there. Records with immutable fields, `String` and `Integer` are perfect keys for this reason.
+
+### How a TreeMap keeps order
+
+`TreeMap` is a **red-black tree**: a binary search tree, smaller keys to the left, that rebalances itself on every insert so its height stays about log₂ n. A million keys means about 20 comparisons per lookup. It never calls `hashCode`; it uses `compareTo` (or your `Comparator`), so keys must be comparable and `null` keys are refused.
+
+The tree's order buys you questions a hash table can't answer. `TreeMap` and `TreeSet` implement `NavigableMap` and `NavigableSet`:
+
+| Method | Answers |
+|---|---|
+| `firstKey()`, `lastKey()` | smallest and largest key |
+| `floorKey(k)`, `ceilingKey(k)` | largest key ≤ `k`, smallest key ≥ `k` |
+| `lowerKey(k)`, `higherKey(k)` | strictly less, strictly greater |
+| `headMap(k)`, `tailMap(k)`, `subMap(a, b)` | live views of a range of keys |
+| `descendingMap()`, `pollFirstEntry()` | reversed view; remove and return the smallest |
+
+### LinkedHashMap: a hash table that remembers
+
+`LinkedHashMap` threads a doubly linked list through its entries, so iteration follows insertion order at a small memory cost. Create it with `new LinkedHashMap<>(16, 0.75f, true)` and the order becomes **access order** instead: every `get` moves the entry to the end. Override `removeEldestEntry` and you have a least-recently-used cache in a few lines, which the code section builds.
+
+Since Java 21, `LinkedHashMap`, `TreeMap`, `LinkedHashSet` and `TreeSet` are all **sequenced**: they have `firstEntry()`, `lastEntry()`, `pollFirstEntry()`, `reversed()` and friends. `HashMap` and `HashSet` aren't, because they have no order to speak of.
+
+### Counting and grouping without the boilerplate
+
+Counting things with only `get` and `put` takes four lines and a `null` check. Three methods added in Java 8 do it in one:
+
+```java
+counts.put(word, counts.getOrDefault(word, 0) + 1);  // works, reads clearly
+counts.merge(word, 1, Integer::sum);                  // "put 1, or add 1 to what's there"
+
+groups.computeIfAbsent(year, y -> new ArrayList<>()).add(name);  // make the list the first time
+```
+
+`merge(key, value, how)` stores `value` if the key is new; otherwise it combines the old and new values with `how`. `Integer::sum` is a **method reference** to the static method `Integer.sum(a, b)`, so the combined value is old + 1. `computeIfAbsent(key, make)` returns the value for `key`, first creating it with `make` if the key is absent. `y -> new ArrayList<>()` is a **lambda**: "given a key `y`, make a new empty list". Lesson 5 explains both forms properly; these two shapes are worth memorising now because you'll write them every week.
+
+### Walking a map
+
+Loop over `entrySet()`. Each element is a `Map.Entry<K, V>`, one key and its value, with `getKey()` and `getValue()`:
+
+```java
+for (Map.Entry<String, Integer> e : counts.entrySet()) {
+    System.out.println(e.getKey() + " " + e.getValue());
+}
+```
+
+Looping over `keySet()` and calling `get(key)` for each works too, but it does a second lookup per key for nothing. `values()` on its own is handy for totals. All three are **views**: removing a key from `keySet()` removes it from the map.
+
+### Choosing the right one
+
+| You need | Use |
+|---|---|
+| "have I seen it?", fast, order doesn't matter | `HashSet` |
+| no duplicates, but keep the order things arrived | `LinkedHashSet` |
+| sorted, or "the next one above 50" | `TreeSet` |
+| fast lookup by key | `HashMap` |
+| lookup by key, printed in the order you added | `LinkedHashMap` |
+| sorted keys, ranges, nearest key | `TreeMap` |
+| a fixed table you'll never change | `Map.of(...)`, `Set.of(...)` |
+| keys that are enum constants | `EnumSet`, `EnumMap` (Objects 8) |
+
+<Callout kind="warn">
+<code>Set.of</code> and <code>Map.of</code> deliberately iterate in a <b>different order on each run of the JVM</b>. The JDK mixes a random salt into their layout so that nobody can come to depend on an order that was never promised. Use them for lookups; if you print or loop over one, copy it into a <code>TreeMap</code> or <code>LinkedHashMap</code> first. A plain <code>HashMap</code> of small strings usually prints in the same scrambled order every time on one JDK, but that's an accident of the implementation, not a promise.
+</Callout>
+
+## <span class="sec-tag">The code</span>Sets and maps at work
+
+The same eight orders put into each kind of set. Duplicates vanish in all three; only the order differs. The last lines compute the bucket index of three keys exactly as `HashMap` does, to match the figure.
+
+<Run title="1. Three sets, one input">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> orders = List.of("tea", "latte", "chai", "tea", "mocha", "cortado", "latte", "americano");
+
+        Set<String> hash = new HashSet<>(orders);
+        Set<String> linked = new LinkedHashSet<>(orders);
+        Set<String> tree = new TreeSet<>(orders);
+        System.out.println(orders.size() + " orders, " + hash.size() + " different drinks");
+        System.out.println("HashSet       " + hash);
+        System.out.println("LinkedHashSet " + linked);
+        System.out.println("TreeSet       " + tree);
+
+        System.out.println("add tea again? " + hash.add("tea") + ", add water? " + hash.add("water"));
+
+        Set<String> hot = new TreeSet<>(List.of("tea", "latte", "chai", "mocha"));
+        Set<String> sweet = new TreeSet<>(List.of("mocha", "chai", "milkshake"));
+        Set<String> both = new TreeSet<>(hot);
+        both.retainAll(sweet);
+        Set<String> either = new TreeSet<>(hot);
+        either.addAll(sweet);
+        Set<String> onlyHot = new TreeSet<>(hot);
+        onlyHot.removeAll(sweet);
+        System.out.println("both " + both + ", either " + either + ", only hot " + onlyHot);
+
+        for (String key : List.of("tea", "cortado", "chai")) {
+            int h = key.hashCode();
+            System.out.printf("%-8s hashCode %11d  bucket %d of 16%n", key, h, (h ^ (h >>> 16)) & 15);
+        }
+    }
+}
+```
+
+```text
+8 orders, 6 different drinks
+HashSet       [tea, cortado, chai, mocha, americano, latte]
+LinkedHashSet [tea, latte, chai, mocha, cortado, americano]
+TreeSet       [americano, chai, cortado, latte, mocha, tea]
+add tea again? false, add water? true
+both [chai, mocha], either [chai, latte, milkshake, mocha, tea], only hot [latte, tea]
+tea      hashCode      114704  bucket 1 of 16
+cortado  hashCode   955220542  bucket 1 of 16
+chai     hashCode     3052365  bucket 3 of 16
+```
+
+</Run>
+
+Notice that "tea" and "cortado" share bucket 1 even though their hash codes are completely different: only the last four bits (after mixing) pick the bucket. The `HashSet` line shows that hash order has nothing to do with insertion or the alphabet.
+
+What happens when the contract is broken. `Seat` is a plain class whose `equals` and `hashCode` use its row, and the row can change. `Spot` is a record, immutable and correct.
+
+<Run title="2. Keys that change get lost">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Set<Seat> booked = new HashSet<>();
+        Seat seat = new Seat('C', 4);
+        booked.add(seat);
+        System.out.println("booked C4? " + booked.contains(new Seat('C', 4)));
+
+        seat.row = 'D';                                   // change a field used by hashCode
+        System.out.println("contains the same object? " + booked.contains(seat));
+        System.out.println("contains D4? " + booked.contains(new Seat('D', 4)));
+        System.out.println("but the set still holds " + booked);
+
+        Set<Spot> safe = new HashSet<>();
+        safe.add(new Spot('C', 4));
+        System.out.println("record key works: " + safe.contains(new Spot('C', 4)));
+    }
+}
+
+class Seat {
+    char row;
+    final int number;
+
+    Seat(char row, int number) { this.row = row; this.number = number; }
+
+    @Override
+    public boolean equals(Object o) {
+        return o instanceof Seat s && s.row == row && s.number == number;
+    }
+
+    @Override
+    public int hashCode() { return Objects.hash(row, number); }
+
+    @Override
+    public String toString() { return "" + row + number; }
+}
+
+record Spot(char row, int number) {}
+```
+
+```text
+booked C4? true
+contains the same object? false
+contains D4? false
+but the set still holds [D4]
+record key works: true
+```
+
+</Run>
+
+The set holds D4, yet asking for that very object says `false`. It was filed under C4's bucket, and the lookup for D4 goes to a different one. The fix is to never change a key: make the fields `final`, or use a record.
+
+The everyday map methods. Watch what `put` and `remove` return, and the difference between `get` and `getOrDefault` for a missing key.
+
+<Run title="3. A price list">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        LinkedHashMap<String, Integer> pence = new LinkedHashMap<>();
+        System.out.println("put latte: " + pence.put("latte", 320));
+        pence.put("tea", 180);
+        pence.put("mocha", 350);
+        System.out.println("put latte again: " + pence.put("latte", 330));    // old value back
+        System.out.println(pence);
+
+        System.out.println("get chai: " + pence.get("chai"));
+        System.out.println("getOrDefault chai: " + pence.getOrDefault("chai", 0));
+        System.out.println("has tea? " + pence.containsKey("tea") + ", anything at 350? "
+                + pence.containsValue(350));
+
+        pence.putIfAbsent("tea", 999);                     // ignored: tea is there
+        pence.putIfAbsent("chai", 260);
+        System.out.println("removed mocha at " + pence.remove("mocha"));
+
+        int total = 0;
+        for (Map.Entry<String, Integer> e : pence.entrySet()) {
+            System.out.printf("  %-6s £%d.%02d%n", e.getKey(), e.getValue() / 100, e.getValue() % 100);
+            total += e.getValue();
+        }
+        System.out.println("one of each: " + total + "p, keys " + pence.keySet());
+
+        pence.keySet().remove("tea");                      // views write through
+        pence.replaceAll((drink, price) -> price + 10);    // everything up 10p
+        System.out.println("after the price rise: " + pence);
+        System.out.println("first " + pence.firstEntry() + ", last " + pence.lastEntry());
+    }
+}
+```
+
+```text
+put latte: null
+put latte again: 320
+{latte=330, tea=180, mocha=350}
+get chai: null
+getOrDefault chai: 0
+has tea? true, anything at 350? true
+removed mocha at 350
+  latte  £3.30
+  tea    £1.80
+  chai   £2.60
+one of each: 770p, keys [latte, tea, chai]
+after the price rise: {latte=340, chai=270}
+first latte=340, last chai=270
+```
+
+</Run>
+
+`replaceAll` takes a lambda with two inputs, the key and the old value, and returns the new value. `firstEntry` and `lastEntry` come from Java 21's sequenced maps, which `LinkedHashMap` is because it remembers order.
+
+`merge` for counting, `computeIfAbsent` for grouping. The register lists who's in which year; the vote list counts favourite drinks.
+
+<Run title="4. merge and computeIfAbsent">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> votes = List.of("tea", "latte", "tea", "mocha", "tea", "latte");
+        Map<String, Integer> tally = new TreeMap<>();
+        for (String v : votes) {
+            tally.merge(v, 1, Integer::sum);        // 1 if new, else old + 1
+        }
+        System.out.println("votes " + tally);
+
+        Map<String, Integer> longhand = new TreeMap<>();
+        for (String v : votes) {
+            Integer old = longhand.get(v);
+            longhand.put(v, old == null ? 1 : old + 1);
+        }
+        System.out.println("same without merge? " + longhand.equals(tally));
+
+        String[][] register = {{"Ana", "2"}, {"Tom", "3"}, {"Mahin", "2"}, {"Rafi", "1"}, {"Nadia", "3"}};
+        Map<Integer, List<String>> byYear = new TreeMap<>();
+        for (String[] row : register) {
+            int year = Integer.parseInt(row[1]);
+            byYear.computeIfAbsent(year, y -> new ArrayList<>()).add(row[0]);
+        }
+        System.out.println("by year " + byYear);
+
+        Map<String, Integer> stock = new TreeMap<>(Map.of("beans", 3, "milk", 1));
+        stock.merge("milk", -1, Integer::sum);
+        stock.computeIfPresent("milk", (item, n) -> n == 0 ? null : n);   // null removes it
+        System.out.println("stock " + stock);
+    }
+}
+```
+
+```text
+votes {latte=2, mocha=1, tea=3}
+same without merge? true
+by year {1=[Rafi], 2=[Ana, Mahin], 3=[Tom, Nadia]}
+stock {beans=3}
+```
+
+</Run>
+
+A lambda given to `computeIfPresent`, `compute` or `merge` that returns `null` removes the key: that's how the empty milk vanished. And `new TreeMap<>(Map.of(...))` is the safe way to print a `Map.of`: the tree puts it in a fixed order.
+
+The tree's navigation methods. A delivery service charges by distance band, and a cinema keeps its free seats in a `TreeSet`.
+
+<Run title="5. TreeMap and TreeSet navigation">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        TreeMap<Integer, String> bands = new TreeMap<>();   // from this many km: this charge
+        bands.put(0, "free");
+        bands.put(3, "£1.50");
+        bands.put(8, "£3.00");
+        bands.put(15, "£5.00");
+
+        for (int km : new int[] {0, 2, 3, 7, 12, 40}) {
+            System.out.println(km + " km -> " + bands.floorEntry(km).getValue());
+        }
+        System.out.println("bands from 5 km: " + bands.tailMap(5));
+        System.out.println("bands below 8 km: " + bands.headMap(8));
+        System.out.println("largest band starts at " + bands.lastKey() + " km");
+
+        TreeSet<Integer> freeSeats = new TreeSet<>(List.of(3, 4, 9, 10, 11, 20));
+        System.out.println("first free at or after 5: " + freeSeats.ceiling(5));
+        System.out.println("last free before 9: " + freeSeats.lower(9));
+        System.out.println("free from 9 to 11: " + freeSeats.subSet(9, true, 11, true));
+        System.out.println("take the lowest: " + freeSeats.pollFirst() + ", left " + freeSeats);
+        System.out.println("backwards " + freeSeats.descendingSet());
+        System.out.println("nothing after 20: " + freeSeats.higher(20));
+    }
+}
+```
+
+```text
+0 km -> free
+2 km -> free
+3 km -> £1.50
+7 km -> £1.50
+12 km -> £3.00
+40 km -> £5.00
+bands from 5 km: {8=£3.00, 15=£5.00}
+bands below 8 km: {0=free, 3=£1.50}
+largest band starts at 15 km
+first free at or after 5: 9
+last free before 9: 4
+free from 9 to 11: [9, 10, 11]
+take the lowest: 3, left [4, 9, 10, 11, 20]
+backwards [20, 11, 10, 9, 4]
+nothing after 20: null
+```
+
+</Run>
+
+`floorEntry(km)` is the whole pricing rule in one call: "the band that starts at or below this distance". With a `HashMap` you'd have to loop over every band. Note `higher(20)` returns `null` rather than throwing when there's nothing above.
+
+Finally, `LinkedHashMap` in access order with `removeEldestEntry` overridden in an anonymous class: a cache that remembers only the three most recently used entries.
+
+<Run title="6. An LRU cache in ten lines">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Map<String, String> recent = new LinkedHashMap<>(16, 0.75f, true) {   // true: access order
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                return size() > 3;                       // keep at most three
+            }
+        };
+
+        recent.put("menu", "menu.html");
+        recent.put("about", "about.html");
+        recent.put("shop", "shop.html");
+        System.out.println(recent.keySet());
+
+        recent.get("menu");                              // touching menu makes it newest
+        System.out.println(recent.keySet());
+
+        recent.put("blog", "blog.html");                 // over three: the eldest goes
+        System.out.println(recent.keySet());
+        System.out.println("about still cached? " + recent.containsKey("about"));
+    }
+}
+```
+
+```text
+[menu, about, shop]
+[about, shop, menu]
+[shop, menu, blog]
+about still cached? false
+```
+
+</Run>
+
+After every `put`, `LinkedHashMap` asks `removeEldestEntry` whether to drop the oldest entry. Because the map is in access order, "oldest" means "least recently used", and `about` is the one that went. Browsers, databases and image loaders use exactly this policy.
+
+## <span class="sec-tag">The project</span>A word-frequency counter and a phone book
+
+Two small tools in one program. The counter splits a text into words, counts them with `merge`, and prints the top five, most frequent first, ties in alphabetical order. The phone book is a `TreeMap` from name to a list of numbers, so it lists people alphabetically and can find everyone whose name starts with a few letters.
+
+<Run title="7. Words and numbers">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        String review = """
+                The coffee was good, the cake was better, and the tea was the best
+                thing on the menu. Good coffee, good cake: we will be back for the tea.
+                """;
+        Map<String, Integer> counts = countWords(review);
+        System.out.println(counts.size() + " different words");
+        System.out.println("top five: " + topWords(counts, 5));
+        System.out.println("'cake' appears " + counts.getOrDefault("cake", 0)
+                + " times, 'scone' " + counts.getOrDefault("scone", 0));
+
+        PhoneBook book = new PhoneBook();
+        book.add("Nadia", "01632 960101");
+        book.add("Mahin", "01632 960555");
+        book.add("Rafi", "07700 900123");
+        book.add("Mahin", "07700 900456");
+        book.add("Maya", "01632 960777");
+        book.add("Nadia", "01632 960101");             // the same number twice
+        book.print();
+        System.out.println("names starting 'Ma': " + book.startingWith("Ma"));
+        System.out.println("Tom: " + book.numbersFor("Tom"));
+    }
+
+    static Map<String, Integer> countWords(String text) {
+        Map<String, Integer> counts = new HashMap<>();
+        for (String word : text.toLowerCase().split("[^a-z']+")) {
+            if (!word.isEmpty()) counts.merge(word, 1, Integer::sum);
+        }
+        return counts;
+    }
+
+    static List<String> topWords(Map<String, Integer> counts, int n) {
+        List<Map.Entry<String, Integer>> entries = new ArrayList<>(counts.entrySet());
+        entries.sort(Map.Entry.<String, Integer>comparingByValue().reversed()
+                .thenComparing(Map.Entry.comparingByKey()));
+        List<String> top = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : entries.subList(0, Math.min(n, entries.size()))) {
+            top.add(e.getKey() + "=" + e.getValue());
+        }
+        return top;
+    }
+}
+
+class PhoneBook {
+    private final TreeMap<String, Set<String>> entries = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+
+    void add(String name, String number) {
+        entries.computeIfAbsent(name, n -> new LinkedHashSet<>()).add(number);
+    }
+
+    Set<String> numbersFor(String name) {
+        return entries.getOrDefault(name, Set.of());
+    }
+
+    SortedMap<String, Set<String>> startingWith(String prefix) {
+        return entries.subMap(prefix, prefix + Character.MAX_VALUE);
+    }
+
+    void print() {
+        System.out.println("Phone book:");
+        for (Map.Entry<String, Set<String>> e : entries.entrySet()) {
+            System.out.println("  " + e.getKey() + ": " + String.join(", ", e.getValue()));
+        }
+    }
+}
+```
+
+```text
+17 different words
+top five: [the=6, good=3, was=3, cake=2, coffee=2]
+'cake' appears 2 times, 'scone' 0
+Phone book:
+  Mahin: 01632 960555, 07700 900456
+  Maya: 01632 960777
+  Nadia: 01632 960101
+  Rafi: 07700 900123
+names starting 'Ma': {Mahin=[01632 960555, 07700 900456], Maya=[01632 960777]}
+Tom: []
+```
+
+</Run>
+
+The interesting parts:
+
+- **Splitting into words.** `split("[^a-z']+")` cuts the lower-cased text at every run of characters that aren't letters or apostrophes. A text that starts with punctuation would produce one empty string at the front, which the `isEmpty` check skips. Lesson 10 covers regular expressions.
+- **Sorting the entries.** A map can't be sorted by value, so `topWords` copies the entries into a list and sorts that. `Map.Entry.comparingByValue()` compares by count; the type witness `<String, Integer>` is needed because `.reversed()` is called on the result before javac has anything to infer from. That's the explicit type argument from lesson 1, in the wild.
+- **The counter uses `HashMap`** because it only needs fast `merge`s; the order comes from the sort afterwards. Using a `TreeMap` would cost O(log n) per word for an order nobody uses.
+- **The phone book uses `TreeMap` with `CASE_INSENSITIVE_ORDER`,** so it prints alphabetically and "mahin" finds "Mahin". Each person maps to a `LinkedHashSet` of numbers: adding Nadia's number twice keeps one copy, and numbers stay in the order they were added.
+- **Prefix search is a range.** Every name starting "Ma" sorts between "Ma" and "Ma" followed by the largest possible `char`, so `subMap` returns exactly those, as a live view, in O(log n) to find the start. A `HashMap` would have to check every name.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You need to keep the names of everyone who's visited, with no duplicates, and print them in the order they first arrived. Which class?", o:["HashSet","TreeSet","LinkedHashSet","ArrayList"], a:2, w:"LinkedHashSet refuses duplicates like any set and iterates in insertion order. HashSet promises no order, TreeSet sorts, and ArrayList allows duplicates."},
+{q:"What does counts.merge(\"tea\", 1, Integer::sum) do when counts already maps tea to 4?", o:["Sets tea to 1","Sets tea to 5","Throws because tea is already there","Leaves tea at 4"], a:1, w:"merge combines the old value 4 and the given value 1 with Integer.sum, storing 5. If tea were missing, it would store 1."},
+{q:"A HashSet holds an object, then a field used by its hashCode changes. What does set.contains(thatSameObject) most likely return?", o:["true, because it's the same object","false, because the set looks in the bucket for the new hash code","It throws ConcurrentModificationException","true, because HashSet uses ==" ], a:1, w:"The object is still filed under its old hash code's bucket. The lookup computes the new hash code, goes to a different bucket, and doesn't find it."},
+{q:"Which map can answer 'what is the largest key less than or equal to 12?' without looking at every key?", o:["HashMap","LinkedHashMap","TreeMap","Map.of"], a:2, w:"TreeMap.floorKey(12) walks one path down its sorted tree, O(log n). Hash-based maps have no order to search in."},
+{q:"Why is get, put and contains on a HashMap O(1) on average but not guaranteed?", o:["Because the keys are sorted","Because several keys can share a bucket, and the map occasionally resizes","Because Java checks the whole map on every call","Because hashCode is slow"], a:1, w:"Usually a bucket holds zero or one entry. Collisions make short chains, and doubling the array costs O(n) now and then, which averages out over many puts."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The first repeated letter
+
+Write `static Character firstRepeat(String s)` that returns the first character that appears for a second time (scanning left to right), or `null` if none does, using a `HashSet`. Then write `static String uniqueInOrder(String s)` that returns the characters with duplicates removed, keeping the first occurrence of each, using a `LinkedHashSet`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Repeats">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        for (String word : List.of("espresso", "cappuccino", "tea", "bookkeeper")) {
+            System.out.println(word + ": first repeat " + firstRepeat(word)
+                    + ", unique " + uniqueInOrder(word));
+        }
+    }
+
+    static Character firstRepeat(String s) {
+        Set<Character> seen = new HashSet<>();
+        for (char c : s.toCharArray()) {
+            if (!seen.add(c)) return c;          // add says false: seen it before
+        }
+        return null;
+    }
+
+    static String uniqueInOrder(String s) {
+        Set<Character> kept = new LinkedHashSet<>();
+        for (char c : s.toCharArray()) kept.add(c);
+        StringBuilder sb = new StringBuilder();
+        for (char c : kept) sb.append(c);
+        return sb.toString();
+    }
+}
+```
+
+```text
+espresso: first repeat e, unique espro
+cappuccino: first repeat p, unique capuino
+tea: first repeat null, unique tea
+bookkeeper: first repeat o, unique bokepr
+```
+
+</Run>
+
+`seen.add(c)` does the lookup and the insert in one call, and its `false` answer is the "seen it before" test. Each call is O(1), so both methods are O(n).
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Anagram groups
+
+Group a list of words into anagrams: words made of the same letters, like "listen" and "silent". Use the word's letters, sorted, as the key (`char[] cs = w.toCharArray(); Arrays.sort(cs); new String(cs)`), a `TreeMap` so the groups print in a fixed order, and a `TreeSet` for each group. Print only groups with more than one word.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Anagrams">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> words = List.of("listen", "silent", "tea", "eat", "ate", "coffee",
+                "enlist", "tinsel", "cat", "act", "latte");
+
+        Map<String, Set<String>> groups = new TreeMap<>();
+        for (String w : words) {
+            char[] cs = w.toCharArray();
+            Arrays.sort(cs);
+            groups.computeIfAbsent(new String(cs), k -> new TreeSet<>()).add(w);
+        }
+
+        for (Map.Entry<String, Set<String>> e : groups.entrySet()) {
+            if (e.getValue().size() > 1) {
+                System.out.println(e.getKey() + " -> " + e.getValue());
+            }
+        }
+    }
+}
+```
+
+```text
+act -> [act, cat]
+aet -> [ate, eat, tea]
+eilnst -> [enlist, listen, silent, tinsel]
+```
+
+</Run>
+
+Every anagram sorts to the same letters, so they all land under one key. `computeIfAbsent` makes each group's set the first time its key appears.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Invert a timetable
+
+A `Map<String, List<String>>` maps each student to the clubs they attend. Build the reverse: a `TreeMap<String, TreeSet<String>>` from each club to its students. Then print the clubs that more than two students attend, and the students who attend no clubs.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Clubs">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Map<String, List<String>> clubsOf = new LinkedHashMap<>();
+        clubsOf.put("Ana", List.of("chess", "coding"));
+        clubsOf.put("Tom", List.of("football"));
+        clubsOf.put("Mahin", List.of("coding", "chess", "robotics"));
+        clubsOf.put("Nadia", List.of());
+        clubsOf.put("Rafi", List.of("coding", "football"));
+
+        TreeMap<String, TreeSet<String>> members = new TreeMap<>();
+        List<String> noClubs = new ArrayList<>();
+        for (Map.Entry<String, List<String>> e : clubsOf.entrySet()) {
+            if (e.getValue().isEmpty()) noClubs.add(e.getKey());
+            for (String club : e.getValue()) {
+                members.computeIfAbsent(club, c -> new TreeSet<>()).add(e.getKey());
+            }
+        }
+
+        System.out.println(members);
+        for (Map.Entry<String, TreeSet<String>> e : members.entrySet()) {
+            if (e.getValue().size() > 2) System.out.println("busy club: " + e.getKey());
+        }
+        System.out.println("no clubs: " + noClubs);
+    }
+}
+```
+
+```text
+{chess=[Ana, Mahin], coding=[Ana, Mahin, Rafi], football=[Rafi, Tom], robotics=[Mahin]}
+busy club: coding
+no clubs: [Nadia]
+```
+
+</Run>
+
+The outer loop visits each student once and the inner loop each of their clubs, so the work is proportional to the total number of memberships. Students with an empty list never reach `computeIfAbsent`, which is why they're collected separately.
+
+</details>
+</div>

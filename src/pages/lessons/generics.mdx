@@ -1,0 +1,791 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Generics"
+track: l
+module: l1
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Generics let you write one class or method that works with many types while javac still checks every use. Every collection in the next three lessons is generic, so this is where the standard library starts. You'll write generic classes and methods, let the compiler infer types, limit them with bounds, use the wildcards ? extends and ? super, and see what type erasure takes away at run time. The project is your own Stack<T> and a Result<T> type for errors."
+next:
+  href: lessons/lists/
+  label: "Next: Lists and the collections framework"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Checked at compile time, erased at run time
+
+<Fig name="l1-erasure" wide caption="You write <code>Stack&lt;String&gt;</code> and <code>Stack&lt;Integer&gt;</code>. <b>javac</b> checks every use against the type you chose, then <b>erases</b> the type arguments: the JVM runs one <code>Stack</code> class that holds <code>Object</code>s, and javac quietly adds the casts. Wildcards say whether a parameter <b>produces</b> values for you or <b>consumes</b> the values you give it." />
+
+Three ideas carry this lesson:
+
+1. **A type parameter is a placeholder for a type.** In `class Stack<T>`, `T` stands for whatever type the user picks. A `Stack<String>` only accepts strings and only hands back strings, and javac checks that at every line that touches it.
+2. **Generics are a compile-time feature.** javac uses the type arguments to catch mistakes and to insert casts, then throws them away. At run time a `Stack<String>` and a `Stack<Integer>` are the same class. This is called **type erasure**, and it explains every odd rule in this lesson.
+3. **Generic types don't follow their elements' subtyping.** A `List<Integer>` is *not* a `List<Number>`, even though every `Integer` is a `Number`. Wildcards (`? extends`, `? super`) are how you say "a list of some kind of number" safely.
+
+## <span class="sec-tag">The theory</span>Type parameters, bounds, wildcards and erasure
+
+### Life before generics
+
+Java 1.4 collections held `Object`. You could put anything in, and every read needed a cast that might fail at run time:
+
+```java
+List orders = new ArrayList();       // Java 1.4 style: a raw List
+orders.add("flat white");
+orders.add(42);                      // nothing stops this
+String first = (String) orders.get(0);
+String second = (String) orders.get(1);   // ClassCastException, at run time
+```
+
+Java 5 (2004) added generics. `List<String>` tells javac what the list holds, so the bad `add(42)` becomes a compile error and the casts disappear from your code. A bug moves from "crashes in front of a customer" to "red underline in the IDE", which is the whole point.
+
+### Generic classes
+
+A class declares its type parameters in angle brackets after its name. Inside the class, `T` is used like any other type:
+
+```java
+class Box<T> {
+    private T value;
+    Box(T value) { this.value = value; }
+    T get() { return value; }
+    void set(T value) { this.value = value; }
+}
+
+Box<String> name = new Box<>("Nadia");
+String n = name.get();               // no cast
+```
+
+By convention type parameters are single capital letters: `T` (type), `E` (element, used by collections), `K` and `V` (key and value), `R` (result). A class can have several: `Map<K, V>`. Records and interfaces can be generic too: `record Pair<A, B>(A first, B second) {}` and `interface Comparable<T>`.
+
+### Generic methods
+
+A method can have its own type parameters, declared in angle brackets **before the return type**. This works in any class, generic or not, and is very common for `static` helpers:
+
+```java
+static <T> T firstOr(List<T> list, T fallback) {
+    return list.isEmpty() ? fallback : list.get(0);
+}
+
+String s = firstOr(List.of("tea", "coffee"), "water");   // T is String
+Integer i = firstOr(List.of(), 0);                       // T is Integer
+```
+
+A static method can't use the class's `T`, because static members belong to the class itself and the class has no single `T`. Give the static method its own type parameter instead.
+
+### Type inference and the diamond
+
+You rarely write type arguments by hand. javac **infers** them from the arguments and from the type the result is assigned to.
+
+| You write | javac works out |
+|---|---|
+| `List<String> drinks = new ArrayList<>();` | the diamond `<>` means `ArrayList<String>` |
+| `firstOr(List.of("tea"), "water")` | `T` is `String` |
+| `Main.<String>firstOr(List.of(), "x")` | an explicit *type witness*, for the rare case inference can't decide |
+| `var cups = new ArrayList<Integer>();` | `var` takes the type from the right-hand side |
+
+The diamond arrived in Java 7 and, since Java 9, works with anonymous classes too. One combination to avoid: `var list = new ArrayList<>();` gives javac nothing to infer from, so it picks `ArrayList<Object>` and you've lost the checking you wanted.
+
+### Bounded type parameters
+
+Inside a generic method you may only call methods that *every* possible `T` has, which for a plain `T` means only `Object`'s methods. A **bound** narrows the possible types and unlocks their methods:
+
+```java
+static <T extends Comparable<T>> T larger(T a, T b) {
+    return a.compareTo(b) >= 0 ? a : b;          // allowed: T is Comparable
+}
+
+static <T extends Number> double total(List<T> nums) {
+    double sum = 0;
+    for (T n : nums) sum += n.doubleValue();       // allowed: T is a Number
+    return sum;
+}
+```
+
+`extends` is used for both classes and interfaces here. Several bounds are joined with `&`, class first: `<T extends Number & Comparable<T>>`. The standard library's own `Collections.max` uses the bound `<T extends Comparable<? super T>>`, which you'll be able to read by the end of this section.
+
+### Invariance: why `List<Integer>` is not a `List<Number>`
+
+Suppose it were. Then this would compile:
+
+```java
+List<Integer> scores = new ArrayList<>();
+List<Number> numbers = scores;       // not allowed, and here is why:
+numbers.add(2.5);                    // a Double in a list of Integers
+Integer first = scores.get(0);       // would crash
+```
+
+So generic types are **invariant**: `List<A>` and `List<B>` are unrelated types unless `A` and `B` are the same. Arrays made the other choice in 1996: `Integer[]` *is* an `Object[]`, and the JVM checks every store at run time, throwing `ArrayStoreException` when you get it wrong. Generics catch the same mistake at compile time instead.
+
+### Wildcards: `? extends`, `? super` and `?`
+
+Invariance is safe but strict. A method that adds up a list of numbers should accept a `List<Integer>` and a `List<Double>`. A **wildcard** `?` means "some type I don't name", and a wildcard can have a bound:
+
+| Parameter type | Accepts | You can read | You can add |
+|---|---|---|---|
+| `List<Number>` | only `List<Number>` | `Number` | any `Number` |
+| `List<? extends Number>` | `List<Integer>`, `List<Double>`, `List<Number>` | `Number` | nothing (except `null`) |
+| `List<? super Integer>` | `List<Integer>`, `List<Number>`, `List<Object>` | only `Object` | `Integer` |
+| `List<?>` | any list | only `Object` | nothing (except `null`) |
+
+Why can't you add to a `List<? extends Number>`? Because it might really be a `List<Double>`, and javac can't let you put an `Integer` there. Why can you only read `Object` from a `List<? super Integer>`? Because it might be a `List<Object>` holding anything.
+
+The rule of thumb, from Joshua Bloch's *Effective Java*, is **PECS: producer `extends`, consumer `super`**. If a parameter *produces* values that your method reads, use `? extends T`. If it *consumes* values that your method writes into it, use `? super T`. If it does both, use plain `T`. The standard library follows it everywhere:
+
+```java
+// in java.util.Collections
+public static <T> void copy(List<? super T> dest, List<? extends T> src)
+```
+
+`src` produces `T`s, `dest` consumes them, so you can copy a `List<Integer>` into a `List<Number>`. And `<T extends Comparable<? super T>>` says "`T` can be compared with itself or with some supertype of itself", so a subclass that inherits `compareTo` from its parent still qualifies.
+
+### Type erasure and its limits
+
+After checking, javac **erases** each type parameter to its bound (`Object` if it has none, `Number` for `T extends Number`), and inserts casts where your code reads a `T`. The class file contains one ordinary class. That kept Java 5 compatible with every library and JVM already in use, and it has costs you'll meet sooner or later:
+
+| You can't write | Because | What to do instead |
+|---|---|---|
+| `List<int>` | type arguments must be reference types | `List<Integer>`; autoboxing converts for you |
+| `new T()` | the JVM doesn't know what `T` is | pass a factory or a `Class<T>` |
+| `new T[10]` | an array must know its element type at run time | `(T[]) new Object[10]` inside the class, or `ArrayList<T>` |
+| `x instanceof List<String>` (from `Object`) | the type argument isn't there to test | `x instanceof List<?>` |
+| `static T latest;` | one static field is shared by every `Box<...>` | make it an instance field |
+| `void f(List<String>)` and `void f(List<Integer>)` | both erase to `f(List)`, a clash | give them different names |
+| `class Oops<T> extends Exception` | `catch` happens at run time | no generic exception classes |
+
+A generic type whose arguments survive at run time is called **reifiable**. `String`, `List<?>` and raw `List` are reifiable; `List<String>` and `T` are not.
+
+<Callout kind="core">
+Run <code>javap -c</code> on a class that calls <code>stack.pop()</code> on a <code>Stack&lt;String&gt;</code> and you'll see <code>invokevirtual Stack.pop:()Ljava/lang/Object;</code> followed by <code>checkcast java/lang/String</code>. The cast you didn't write is there. When a generic class is subclassed with a fixed type, for example <code>class Name implements Comparable&lt;Name&gt;</code>, javac also writes a hidden <b>bridge method</b> <code>compareTo(Object)</code> that casts and calls your <code>compareTo(Name)</code>, so that code which only knows the erased interface still reaches your method.
+</Callout>
+
+### Raw types
+
+A **raw type** is a generic type used without type arguments: `List` instead of `List<String>`. It exists only so that pre-2004 code still compiles. A raw type switches off generic checking for that variable, and javac answers with `rawtypes` and `unchecked` warnings. If you ignore them, a wrong value can slip into a collection (this is called **heap pollution**) and the `ClassCastException` appears later, at a line that looks innocent. Never write raw types in new code; if you mean "a list of anything", write `List<?>`.
+
+<Callout kind="cs">
+In C#, generics survive to run time: <code>List&lt;int&gt;</code> stores real <code>int</code>s, <code>typeof(T)</code> works, and <code>new T()</code> is allowed with a constraint. Java erases instead, so primitives are boxed and <code>T</code> is unknown at run time. Java's use-site wildcards (<code>? extends</code>, <code>? super</code>) play the part of C#'s <code>out</code> and <code>in</code> variance, but you write them on each parameter rather than once on the interface.
+</Callout>
+
+## <span class="sec-tag">The code</span>Generics at work
+
+A generic class and a generic record. Notice that no line reads a value with a cast, and that `Box<String>` and `Box<Integer>` share one class at run time.
+
+<Run title="1. Generic classes and records">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Box<String> drink = new Box<>("latte");
+        Box<Integer> shots = new Box<>(2);
+
+        System.out.println(drink.get().toUpperCase() + " with " + (shots.get() + 1) + " shots");
+        shots.set(3);
+        // shots.set("three");   // error: incompatible types: String cannot be converted to Integer
+        System.out.println(drink + " " + shots);
+
+        Pair<String, Integer> order = new Pair<>("Ana", 4);
+        Pair<Integer, String> flipped = order.swap();
+        System.out.println(order + " -> " + flipped);
+
+        System.out.println("same class at run time? " + (drink.getClass() == shots.getClass()));
+        System.out.println("class name: " + drink.getClass().getName());
+    }
+}
+
+class Box<T> {
+    private T value;
+
+    Box(T value) { this.value = value; }
+    T get() { return value; }
+    void set(T value) { this.value = value; }
+
+    @Override
+    public String toString() { return "Box(" + value + ")"; }
+}
+
+record Pair<A, B>(A first, B second) {
+    Pair<B, A> swap() { return new Pair<>(second, first); }
+}
+```
+
+```text
+LATTE with 3 shots
+Box(latte) Box(3)
+Pair[first=Ana, second=4] -> Pair[first=4, second=Ana]
+same class at run time? true
+class name: Box
+```
+
+</Run>
+
+Generic methods declare `<T>` before the return type. javac infers `T` from the arguments; a type witness (`Main.<String>firstOr`) is there for the rare case where it can't. The bound on `larger` is what allows the call to `compareTo`.
+
+<Run title="2. Generic methods, inference and bounds">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(firstOr(List.of("tea", "coffee"), "water"));
+        System.out.println(firstOr(new ArrayList<Integer>(), 0));
+        System.out.println(Main.<String>firstOr(List.of(), "nothing yet"));
+
+        System.out.println(larger(7, 3));
+        System.out.println(larger("mocha", "americano"));
+        System.out.println(larger(new Grade(72), new Grade(88)));
+
+        System.out.println(total(List.of(1, 2, 3)));
+        System.out.println(total(List.of(2.5, 0.25)));
+
+        String[] names = {"Mahin", "Rafi", "Tom"};
+        swap(names, 0, 2);
+        System.out.println(Arrays.toString(names));
+    }
+
+    static <T> T firstOr(List<T> list, T fallback) {
+        return list.isEmpty() ? fallback : list.get(0);
+    }
+
+    static <T extends Comparable<T>> T larger(T a, T b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
+    static <T extends Number> double total(List<T> nums) {
+        double sum = 0;
+        for (T n : nums) sum += n.doubleValue();
+        return sum;
+    }
+
+    static <T> void swap(T[] items, int i, int j) {
+        T tmp = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+    }
+}
+
+record Grade(int score) implements Comparable<Grade> {
+    public int compareTo(Grade other) { return Integer.compare(score, other.score); }
+}
+```
+
+```text
+tea
+0
+nothing yet
+7
+mocha
+Grade[score=88]
+6.0
+2.75
+[Tom, Rafi, Mahin]
+```
+
+</Run>
+
+The point of generics is that these mistakes never reach run time. Read javac's messages: each names the types it expected and found.
+
+<Run title="3. Mistakes javac catches" check="error">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> scores = new ArrayList<>();
+        scores.add("ninety");
+
+        List<Number> numbers = scores;
+
+        List<? extends Number> some = scores;
+        some.add(5);
+    }
+}
+```
+
+```text
+Main.java:6: error: incompatible types: String cannot be converted to Integer
+        scores.add("ninety");
+                   ^
+Main.java:8: error: incompatible types: List<Integer> cannot be converted to List<Number>
+        List<Number> numbers = scores;
+                               ^
+Main.java:11: error: incompatible types: int cannot be converted to CAP#1
+        some.add(5);
+                 ^
+  where CAP#1 is a fresh type-variable:
+    CAP#1 extends Number from capture of ? extends Number
+Note: Some messages have been simplified; recompile with -Xdiags:verbose to get full output
+3 errors
+```
+
+</Run>
+
+Three errors, three lessons: the wrong element type, invariance (`List<Integer>` is not a `List<Number>`), and the fact that you can't add to a `? extends` list. The odd name `CAP#1` is javac's label for "the unknown type behind this wildcard".
+
+Wildcards in action. `sum` reads from its list, so it takes `? extends Number`; `fillWithZeros` writes into its list, so it takes `? super Integer`; `copy` does both, exactly like `Collections.copy`.
+
+<Run title="4. Wildcards and PECS">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<Integer> cups = List.of(3, 5, 2);
+        List<Double> litres = List.of(1.5, 0.75);
+        System.out.println(sum(cups) + " " + sum(litres));
+
+        List<Number> mixed = new ArrayList<>();
+        List<Object> anything = new ArrayList<>();
+        fillWithZeros(mixed, 2);
+        fillWithZeros(anything, 3);
+        System.out.println(mixed + " " + anything);
+
+        copy(mixed, cups);            // Integers into a list of Numbers
+        copy(mixed, litres);          // and Doubles too
+        System.out.println(mixed);
+
+        System.out.println(countAll(List.of("a", "b")) + countAll(cups));
+    }
+
+    static double sum(List<? extends Number> producer) {
+        double total = 0;
+        for (Number n : producer) total += n.doubleValue();
+        return total;
+    }
+
+    static void fillWithZeros(List<? super Integer> consumer, int count) {
+        for (int i = 0; i < count; i++) consumer.add(0);
+    }
+
+    static <T> void copy(List<? super T> dest, List<? extends T> src) {
+        for (T item : src) dest.add(item);
+    }
+
+    static int countAll(List<?> anyList) {
+        return anyList.size();
+    }
+}
+```
+
+```text
+10.0 2.25
+[0, 0] [0, 0, 0]
+[0, 0, 3, 5, 2, 1.5, 0.75]
+5
+```
+
+</Run>
+
+Erasure is visible if you look for it. Both lists have the same class, `instanceof` can only test the erased type, and a generic class that needs to make arrays or objects of `T` has to be handed a `Class<T>` to do it.
+
+<Run title="5. Erasure you can see">
+
+```java
+import java.lang.reflect.Array;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> words = new ArrayList<>();
+        List<Integer> numbers = new ArrayList<>();
+        System.out.println(words.getClass() == numbers.getClass());
+
+        Object something = words;
+        if (something instanceof List<?> list) {      // List<String> would not compile here
+            System.out.println("a list of " + list.size() + " things, element type unknown");
+        }
+
+        Shelf<String> shelf = new Shelf<>(String.class, 3);
+        shelf.put(0, "beans");
+        String[] raw = shelf.contents();
+        System.out.println(raw.getClass().getSimpleName() + " " + Arrays.toString(raw));
+
+        Shelf<Integer> counts = new Shelf<>(Integer.class, 2);
+        System.out.println(counts.contents().getClass().getSimpleName());
+    }
+}
+
+class Shelf<T> {
+    private final T[] items;
+
+    Shelf(Class<T> type, int size) {
+        @SuppressWarnings("unchecked")              // safe: the array really is a T[]
+        T[] made = (T[]) Array.newInstance(type, size);
+        items = made;
+    }
+
+    void put(int i, T item) { items[i] = item; }
+    T[] contents() { return items.clone(); }
+}
+```
+
+```text
+true
+a list of 0 things, element type unknown
+String[] [beans, null, null]
+Integer[]
+```
+
+</Run>
+
+`Class<T>` is the one place where a type survives to run time: `String.class` is a `Class<String>`, and `Array.newInstance` uses it to make a real `String[]`. The `@SuppressWarnings("unchecked")` sits on the smallest possible declaration, with a comment saying why the cast is safe. That's the habit to copy.
+
+Finally, what raw types cost. This program compiles, but javac prints two warnings: `[rawtypes]` for the raw `List` parameter and `[unchecked] unchecked call to add(E) as a member of the raw type List` for the `add`. (The site allows warnings here because they're the point.) Then the crash lands far from the bad line.
+
+<Run title="6. Raw types and heap pollution" check="nowarn">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        List<String> names = new ArrayList<>();
+        names.add("Nadia");
+        legacyAdd(names);                          // no warning on this line
+        System.out.println("size is " + names.size());
+        for (String name : names) {
+            System.out.println(name.toUpperCase());
+        }
+    }
+
+    static void legacyAdd(List list) {             // [rawtypes] warning
+        list.add(42);                              // [unchecked] warning
+    }
+}
+```
+
+```text
+size is 2
+NADIA
+Exception in thread "main" java.lang.ClassCastException: class java.lang.Integer cannot be cast to class java.lang.String (java.lang.Integer and java.lang.String are in module java.base of loader 'bootstrap')
+	at Main.main(Main.java:9)
+```
+
+</Run>
+
+The `42` went into a `List<String>` without complaint. The exception comes from the cast javac inserted in the `for` loop, on line 9, not from `legacyAdd`, which is where the bug really is. That distance is why raw types are banned in new code.
+
+## <span class="sec-tag">The project</span>Your own Stack&lt;T&gt; and Result&lt;T&gt;
+
+Two generic types you'll recognise later in real libraries. `Stack<T>` is a growable last-in, first-out stack built on an array, with PECS methods for moving many items at once. `Result<T>` is a sealed interface with two records: `Ok<T>` holding a value and `Err<T>` holding an error message, so a method can say "this might fail" in its return type instead of throwing.
+
+<Run title="7. Stack and Result">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Stack<String> trays = new Stack<>();
+        trays.pushAll(List.of("red tray", "blue tray", "green tray"));
+        trays.push("gold tray");
+        System.out.println(trays + " size " + trays.size());
+        System.out.println("pop: " + trays.pop() + ", peek: " + trays.peek());
+
+        List<Object> washed = new ArrayList<>();
+        trays.popAllInto(washed);                   // a Stack<String> fills a List<Object>
+        System.out.println("washed " + washed + ", empty now? " + trays.isEmpty());
+
+        try {
+            trays.pop();
+        } catch (IllegalStateException e) {
+            System.out.println("caught: " + e.getMessage());
+        }
+
+        for (String input : List.of("3", "twelve", "-1")) {
+            Result<Integer> r = parseCups(input);
+            String report = switch (r) {
+                case Ok<Integer>(Integer cups) -> "ok, " + cups + " cups";
+                case Err<Integer>(String why) -> "error: " + why;
+            };
+            System.out.println(input + " -> " + report);
+            System.out.println("   in ml: " + r.map(n -> n * 250));
+        }
+    }
+
+    static Result<Integer> parseCups(String text) {
+        try {
+            int n = Integer.parseInt(text);
+            return n < 0 ? new Err<>("can't order " + n + " cups") : new Ok<>(n);
+        } catch (NumberFormatException e) {
+            return new Err<>("'" + text + "' is not a number");
+        }
+    }
+}
+
+class Stack<T> {
+    private T[] items;
+    private int size;
+
+    @SuppressWarnings("unchecked")              // safe: the array never leaves this class
+    Stack() { items = (T[]) new Object[2]; }
+
+    void push(T item) {
+        if (size == items.length) items = Arrays.copyOf(items, size * 2);
+        items[size++] = item;
+    }
+
+    T pop() {
+        if (size == 0) throw new IllegalStateException("stack is empty");
+        T top = items[--size];
+        items[size] = null;                     // let the garbage collector have it
+        return top;
+    }
+
+    T peek() {
+        if (size == 0) throw new IllegalStateException("stack is empty");
+        return items[size - 1];
+    }
+
+    boolean isEmpty() { return size == 0; }
+    int size() { return size; }
+
+    void pushAll(Iterable<? extends T> source) {   // producer: extends
+        for (T item : source) push(item);
+    }
+
+    void popAllInto(Collection<? super T> target) { // consumer: super
+        while (!isEmpty()) target.add(pop());
+    }
+
+    @Override
+    public String toString() { return Arrays.toString(Arrays.copyOf(items, size)); }
+}
+
+sealed interface Result<T> permits Ok, Err {
+    default <R> Result<R> map(java.util.function.Function<? super T, ? extends R> f) {
+        return switch (this) {
+            case Ok<T>(T value) -> new Ok<>(f.apply(value));
+            case Err<T>(String why) -> new Err<>(why);
+        };
+    }
+}
+
+record Ok<T>(T value) implements Result<T> {}
+record Err<T>(String error) implements Result<T> {}
+```
+
+```text
+[red tray, blue tray, green tray, gold tray] size 4
+pop: gold tray, peek: green tray
+washed [green tray, blue tray, red tray], empty now? true
+caught: stack is empty
+3 -> ok, 3 cups
+   in ml: Ok[value=750]
+twelve -> error: 'twelve' is not a number
+   in ml: Err[error='twelve' is not a number]
+-1 -> error: can't order -1 cups
+   in ml: Err[error=can't order -1 cups]
+```
+
+</Run>
+
+The interesting parts:
+
+- **The array inside `Stack`.** `new T[2]` is illegal, so the constructor makes an `Object[]` and casts it to `T[]`. After erasure `T[]` *is* `Object[]`, so the cast does nothing at run time; javac warns because it can't prove it's safe. It is safe here because the array never escapes the class: `toString` copies it, and `pop` returns single elements, each cast back by the caller's inserted `checkcast`. `ArrayList` in the JDK does exactly the same thing.
+- **`pop` clears the slot.** Without `items[size] = null` the array would keep a reference to the removed tray, and the garbage collector could never free it. This is called a *loitering* reference, a classic memory leak in hand-written collections.
+- **PECS in the signatures.** `pushAll(Iterable<? extends T>)` lets a `Stack<Number>` take a `List<Integer>`. `popAllInto(Collection<? super T>)` lets a `Stack<String>` empty itself into a `List<Object>`, which the program does.
+- **`Result<T>` is a sealed generic interface.** The `switch` over `Ok<Integer>(Integer cups)` and `Err<Integer>(String why)` is exhaustive, so there's no `default`, exactly as in Objects 10.
+- **`map` turns a `Result<T>` into a `Result<R>`.** It takes a `Function<? super T, ? extends R>`: an object with one method, `apply`, that turns a `T` into an `R`. The argument `n -> n * 250` is a *lambda*, a short way of writing such an object: "given `n`, return `n * 250`". Lesson 5 teaches lambdas properly; for now notice the wildcards. The function consumes `T`s (`super`) and produces `R`s (`extends`): PECS again, and it's exactly how `Optional.map` and `Stream.map` are declared.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why does List<Number> nums = new ArrayList<Integer>(); fail to compile?", o:["Integer is not a subclass of Number","Generic types are invariant: if it were allowed you could add a Double to a list of Integers","ArrayList can't be assigned to List","The diamond is missing"], a:1, w:"Integer is a Number, but List<Integer> is not a List<Number>. Allowing it would let numbers.add(2.5) put a Double into a list that the rest of the program believes holds only Integers."},
+{q:"A method reads Numbers from its list argument and never adds to it. Which parameter type accepts the most callers?", o:["List<Number>","List<? super Number>","List<? extends Number>","List<Object>"], a:2, w:"The list produces values, so by PECS it takes ? extends Number. That accepts List<Integer>, List<Double> and List<Number>."},
+{q:"What does new ArrayList<String>().getClass() == new ArrayList<Integer>().getClass() print?", o:["true","false","It doesn't compile","It throws ClassCastException"], a:0, w:"Type arguments are erased. At run time both are plain java.util.ArrayList, one class."},
+{q:"Inside class Box<T>, which line compiles?", o:["T item = new T();","T[] items = new T[4];","List<T> items = new ArrayList<>();","if (x instanceof T) ..."], a:2, w:"The JVM doesn't know what T is at run time, so new T(), new T[] and instanceof T are all illegal. A List<T> is fine: it holds Objects underneath, and javac checks every use."},
+{q:"What does var list = new ArrayList<>(); infer?", o:["ArrayList<String>","A compile error","ArrayList<Object>","A raw ArrayList"], a:2, w:"With var there's no target type, and with <> there's no type argument, so javac falls back to Object. Write the element type on one side: var list = new ArrayList<String>();"}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A generic Triple and a count method
+
+Write a record `Triple<A, B, C>` with a method `rotate()` that returns a `Triple<B, C, A>`. Then write a generic method `static <T> int count(T[] items, T target)` that counts how many elements `equals` the target. Try it on an array of strings and an array of integers.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Triple and count">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        Triple<String, Integer, Boolean> t = new Triple<>("espresso", 2, true);
+        System.out.println(t);
+        System.out.println(t.rotate());
+        System.out.println(t.rotate().rotate().rotate().equals(t));
+
+        String[] orders = {"tea", "latte", "tea", "mocha", "tea"};
+        Integer[] dice = {6, 1, 6, 3};
+        System.out.println(count(orders, "tea") + " teas, " + count(dice, 6) + " sixes");
+    }
+
+    static <T> int count(T[] items, T target) {
+        int n = 0;
+        for (T item : items) {
+            if (item.equals(target)) n++;
+        }
+        return n;
+    }
+}
+
+record Triple<A, B, C>(A first, B second, C third) {
+    Triple<B, C, A> rotate() { return new Triple<>(second, third, first); }
+}
+```
+
+```text
+Triple[first=espresso, second=2, third=true]
+Triple[first=2, second=true, third=espresso]
+true
+3 teas, 2 sixes
+```
+
+</Run>
+
+Rotating three times gets back a `Triple<String, Integer, Boolean>` equal to the original, because records compare their fields with `equals`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The largest item, the library way
+
+Write `static <T extends Comparable<? super T>> T maxOf(List<? extends T> items)` that returns the largest element and throws `IllegalArgumentException` for an empty list. Test it with strings, integers, and a list of `Espresso` objects where `Espresso extends Drink` and only `Drink implements Comparable<Drink>` (comparing by price in pence).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="maxOf">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(maxOf(List.of("pear", "apple", "quince")));
+        System.out.println(maxOf(List.of(4, 42, 7)));
+
+        List<Espresso> shots = List.of(new Espresso("single", 220), new Espresso("double", 290));
+        System.out.println(maxOf(shots).name);
+
+        try {
+            maxOf(new ArrayList<Integer>());
+        } catch (IllegalArgumentException e) {
+            System.out.println("caught: " + e.getMessage());
+        }
+    }
+
+    static <T extends Comparable<? super T>> T maxOf(List<? extends T> items) {
+        if (items.isEmpty()) throw new IllegalArgumentException("no items");
+        T best = items.get(0);
+        for (T item : items) {
+            if (item.compareTo(best) > 0) best = item;
+        }
+        return best;
+    }
+}
+
+class Drink implements Comparable<Drink> {
+    final String name;
+    final int pence;
+
+    Drink(String name, int pence) { this.name = name; this.pence = pence; }
+
+    public int compareTo(Drink other) { return Integer.compare(pence, other.pence); }
+}
+
+class Espresso extends Drink {
+    Espresso(String name, int pence) { super(name, pence); }
+}
+```
+
+```text
+quince
+42
+double
+caught: no items
+```
+
+</Run>
+
+`Espresso` is `Comparable<Drink>`, not `Comparable<Espresso>`. With the simpler bound `T extends Comparable<T>` the call on `shots` wouldn't compile; `? super T` is what lets it through. This is the same signature as `Collections.max`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A generic cache with a fallback
+
+Write a class `Lookup<K, V>` that wraps a `HashMap<K, V>` (you'll meet `HashMap` properly in lesson 3: `put(key, value)`, `get(key)` and `containsKey(key)` are all you need). Give it `put`, `get` that returns a `Result<V>` (the `Ok`/`Err` types from the project) and `putAll(Lookup<? extends K, ? extends V> other)`. Show that a `Lookup<String, Number>` can take everything from a `Lookup<String, Integer>`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Lookup">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Lookup<String, Integer> prices = new Lookup<>();
+        prices.put("latte", 320);
+        prices.put("tea", 180);
+
+        Lookup<String, Number> menu = new Lookup<>();
+        menu.put("water", 0.0);
+        menu.putAll(prices);
+
+        for (String item : List.of("latte", "water", "cake")) {
+            String line = switch (menu.get(item)) {
+                case Ok<Number>(Number p) -> item + " costs " + p;
+                case Err<Number>(String why) -> why;
+            };
+            System.out.println(line);
+        }
+    }
+}
+
+class Lookup<K, V> {
+    private final Map<K, V> map = new HashMap<>();
+
+    void put(K key, V value) { map.put(key, value); }
+
+    Result<V> get(K key) {
+        return map.containsKey(key) ? new Ok<>(map.get(key)) : new Err<>("no entry for " + key);
+    }
+
+    void putAll(Lookup<? extends K, ? extends V> other) {
+        for (K key : other.map.keySet()) {      // the other's keys are Ks, its values Vs
+            map.put(key, other.map.get(key));
+        }
+    }
+}
+
+sealed interface Result<T> permits Ok, Err {}
+record Ok<T>(T value) implements Result<T> {}
+record Err<T>(String error) implements Result<T> {}
+```
+
+```text
+latte costs 320
+water costs 0.0
+no entry for cake
+```
+
+</Run>
+
+`other` only produces keys and values for this map, so both its type arguments are `? extends`. A `Lookup<String, Integer>` fits a `Lookup<? extends String, ? extends Number>`.
+
+</details>
+</div>
