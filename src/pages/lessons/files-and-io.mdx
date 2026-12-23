@@ -1,0 +1,717 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Files and I/O"
+track: l
+module: l8
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Programs that remember anything between runs need files. You'll use java.nio.file's Path and Files to read and write whole files in one line, stream big files line by line, create, list and walk directories, and learn the older stream and reader classes underneath: bytes versus characters, buffering, charsets, and why try-with-resources matters for every file you open. The project is a notes app that saves to a file and searches it."
+next:
+  href: lessons/dates-and-times/
+  label: "Next: Dates and times"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Bytes underneath, text on top
+
+<Fig name="l8-io" wide caption="A file is only bytes. <b>Streams</b> (<code>InputStream</code>, <code>OutputStream</code>) move bytes; <b>readers and writers</b> turn bytes into characters with a <b>charset</b> such as UTF-8. The <code>Files</code> class wraps the common cases into single calls." />
+
+Three ideas carry this lesson:
+
+1. **A `Path` names a file; `Files` does things to it.** `Path.of("notes", "today.txt")` is only a name, which may or may not exist. `Files.readString`, `Files.writeString`, `Files.exists` and friends do the actual work.
+2. **Bytes and characters are different things.** "é" is one character but two bytes in UTF-8. Reading text means choosing a charset to decode with. Modern Java uses UTF-8 by default everywhere, but files written by other programs may not be UTF-8.
+3. **Every open file must be closed.** Open files hold operating-system resources. `try (var in = ...)` closes them for you, even when an exception is thrown.
+
+## <span class="sec-tag">The theory</span>Paths, Files, streams and readers
+
+### Path
+
+```java
+Path p = Path.of("data", "notes.txt");     // data/notes.txt (or data\notes.txt on Windows)
+Path abs = p.toAbsolutePath();             // relative to the current working directory
+p.getFileName();                           // notes.txt
+p.getParent();                             // data
+p.resolve("archive");                      // data/notes.txt/archive
+p.resolveSibling("old.txt");               // data/old.txt
+```
+
+A relative path is relative to the directory the program was started in, not where the `.class` file lives, which surprises everyone once. `Path.of` replaced the older `Paths.get` and the even older `java.io.File`; you'll still meet `File` in old code, and `file.toPath()` converts.
+
+### Reading and writing whole files
+
+| Call | Does |
+|---|---|
+| `Files.readString(p)` | the whole file as one `String` |
+| `Files.readAllLines(p)` | a `List<String>`, one per line |
+| `Files.lines(p)` | a lazy `Stream<String>`; close it (try-with-resources) |
+| `Files.readAllBytes(p)` | a `byte[]` |
+| `Files.writeString(p, text)` | creates or replaces the file |
+| `Files.writeString(p, text, StandardOpenOption.APPEND)` | adds to the end (the file must exist, or add `CREATE`) |
+| `Files.write(p, lines)` | writes each string as a line |
+
+These all use UTF-8 unless you pass a `Charset`. They read the whole file into memory, which is perfect for configuration and notes and wrong for a 4 GB log; for big files use `Files.lines` or a `BufferedReader`.
+
+### Directories
+
+| Call | Does |
+|---|---|
+| `Files.exists(p)`, `isDirectory(p)`, `size(p)` | questions about a path |
+| `Files.createDirectory(p)` / `createDirectories(p)` | make one level / make every missing level |
+| `Files.createTempDirectory("prefix")` | a fresh directory under the system temp folder |
+| `Files.list(dir)` | a stream of the entries directly inside `dir` |
+| `Files.walk(dir)` | a stream of everything under `dir`, depth first |
+| `Files.copy(a, b)`, `move(a, b)`, `delete(p)`, `deleteIfExists(p)` | file management |
+
+`Files.list` and `Files.walk` hold the directory open, so put them in try-with-resources. The order they return entries in depends on the file system; sort if you care.
+
+### The classic I/O classes
+
+Underneath `Files` sit the `java.io` classes, which you'll meet in older code and in network programming (Advanced 6):
+
+- **Byte streams**: `InputStream` and `OutputStream`, with `FileInputStream`, `ByteArrayInputStream` and many more. `read()` returns one byte, or `-1` at the end.
+- **Character streams**: `Reader` and `Writer`. `InputStreamReader` decodes an `InputStream` with a charset; `OutputStreamWriter` encodes.
+- **Buffering**: `BufferedReader` reads big chunks and hands you characters or whole lines with `readLine()`; `BufferedWriter` and `PrintWriter` collect writes and send them in chunks. Reading a file one byte at a time without a buffer means one system call per byte, which is hundreds of times slower.
+
+They're designed to wrap each other: `new BufferedReader(new InputStreamReader(new FileInputStream(file), UTF_8))` is bytes from a file, decoded as UTF-8, buffered, read by line. `Files.newBufferedReader(path)` builds exactly that stack in one call.
+
+### Charsets
+
+`StandardCharsets.UTF_8` is the default for everything since Java 18 (JEP 400). Before that, Java used the operating system's default, which was often Windows-1252 on Windows, and files written on one machine came out garbled on another. If you read a file written in another encoding, say so: `Files.readString(p, StandardCharsets.ISO_8859_1)`. Decoding with the wrong charset doesn't throw; it silently gives you the wrong characters.
+
+### try-with-resources
+
+Anything that implements `AutoCloseable` can go in the parentheses of a `try`, and Java calls `close()` at the end of the block, in reverse order, whether the block finishes normally or with an exception (Objects 12 covered the details). For files, always use it.
+
+<Callout kind="warn">
+<code>Files.lines(path)</code> and <code>Files.walk(dir)</code> return streams that hold the file or directory open. Unlike a stream over a list, they must be closed, so write <code>try (Stream&lt;String&gt; lines = Files.lines(p)) &#123; ... &#125;</code>. Forget it in a loop over a thousand files and you run out of file handles.
+</Callout>
+
+## <span class="sec-tag">The code</span>Reading, writing and walking
+
+Programs that touch the disk can't run on the shared runner behind the Run button, so they're marked to run on your own computer. Each one works in a fresh temporary directory and deletes it at the end. The ones that only read from text in memory run on the site.
+
+Paths are just names. Nothing in this program touches the disk:
+
+<Run title="1. Working with Path">
+
+```java
+import java.nio.file.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Path p = Path.of("cafe", "menus", "winter.txt");
+        System.out.println("path:      " + p);
+        System.out.println("file name: " + p.getFileName());
+        System.out.println("parent:    " + p.getParent());
+        System.out.println("root:      " + p.getRoot());
+        System.out.println("parts:     " + p.getNameCount());
+        System.out.println("absolute?  " + p.isAbsolute());
+        System.out.println("sibling:   " + p.resolveSibling("summer.txt"));
+        System.out.println("child:     " + p.getParent().resolve("drinks").resolve("tea.txt"));
+        System.out.println("tidy:      " + Path.of("cafe/./menus/../menus/winter.txt").normalize());
+        Path from = Path.of("cafe", "menus");
+        Path to = Path.of("cafe", "photos", "latte.jpg");
+        System.out.println("relative:  " + from.relativize(to));
+        System.out.println("ends .txt? " + p.toString().endsWith(".txt"));
+    }
+}
+```
+
+```text
+path:      cafe/menus/winter.txt
+file name: winter.txt
+parent:    cafe/menus
+root:      null
+parts:     3
+absolute?  false
+sibling:   cafe/menus/summer.txt
+child:     cafe/menus/drinks/tea.txt
+tidy:      cafe/menus/winter.txt
+relative:  ../photos/latte.jpg
+ends .txt? true
+```
+
+</Run>
+
+Reading text line by line works the same way whether it comes from a file, the network or a string. Here a `BufferedReader` reads from a `StringReader`, so the program runs anywhere:
+
+<Run title="2. BufferedReader, line by line">
+
+```java
+import java.io.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        String csv = """
+                drink,cups,price
+                latte,42,3.20
+                tea,17,2.20
+                mocha,9,3.50
+                """;
+        int totalCups = 0;
+        double takings = 0;
+        try (BufferedReader in = new BufferedReader(new StringReader(csv))) {
+            String header = in.readLine();
+            System.out.println("columns: " + header.replace(",", " | "));
+            String line;
+            while ((line = in.readLine()) != null) {
+                String[] f = line.split(",");
+                int cups = Integer.parseInt(f[1]);
+                double price = Double.parseDouble(f[2]);
+                totalCups += cups;
+                takings += cups * price;
+                System.out.printf("%-6s %3d cups%n", f[0], cups);
+            }
+        }
+        System.out.printf("total %d cups, takings %.2f%n", totalCups, takings);
+    }
+}
+```
+
+```text
+columns: drink | cups | price
+latte   42 cups
+tea     17 cups
+mocha    9 cups
+total 68 cups, takings 203.30
+```
+
+</Run>
+
+`readLine()` returns `null` at the end, which is why the loop reads `while ((line = in.readLine()) != null)`. The assignment inside the condition is an old idiom you'll see everywhere.
+
+The whole-file calls on `Files`, writing and reading back:
+
+<Run title="3. Files: write, append, read" check="local">
+
+```java
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        Path dir = Files.createTempDirectory("cafe");
+        Path menu = dir.resolve("menu.txt");
+
+        Files.writeString(menu, "espresso\nlatte\n");
+        Files.writeString(menu, "mocha\n", StandardOpenOption.APPEND);
+        Files.write(menu, List.of("tea", "chai"), StandardOpenOption.APPEND);
+
+        System.out.println("exists: " + Files.exists(menu) + ", size: " + Files.size(menu) + " bytes");
+        System.out.println("as one string:\n" + Files.readString(menu).strip());
+        List<String> lines = Files.readAllLines(menu);
+        System.out.println("as lines: " + lines);
+
+        Files.writeString(menu, "just tea\n");
+        System.out.println("after overwrite: " + Files.readAllLines(menu));
+
+        try {
+            Files.readString(dir.resolve("missing.txt"));
+        } catch (NoSuchFileException e) {
+            System.out.println("NoSuchFileException: " + Path.of(e.getFile()).getFileName());
+        }
+
+        Files.delete(menu);
+        Files.delete(dir);
+        System.out.println("cleaned up: " + !Files.exists(dir));
+    }
+}
+```
+
+```text
+exists: true, size: 30 bytes
+as one string:
+espresso
+latte
+mocha
+tea
+chai
+as lines: [espresso, latte, mocha, tea, chai]
+after overwrite: [just tea]
+NoSuchFileException: missing.txt
+cleaned up: true
+```
+
+</Run>
+
+Files and characters: what happens when the charset is wrong.
+
+<Run title="4. Bytes, characters and charsets">
+
+```java
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        String word = "café";
+        byte[] utf8 = word.getBytes(StandardCharsets.UTF_8);
+        byte[] latin1 = word.getBytes(StandardCharsets.ISO_8859_1);
+        System.out.println(word.length() + " characters");
+        System.out.println("UTF-8:      " + utf8.length + " bytes " + hex(utf8));
+        System.out.println("ISO-8859-1: " + latin1.length + " bytes " + hex(latin1));
+
+        System.out.println("UTF-8 bytes read as UTF-8:      " + new String(utf8, StandardCharsets.UTF_8));
+        System.out.println("UTF-8 bytes read as ISO-8859-1: " + new String(utf8, StandardCharsets.ISO_8859_1));
+        System.out.println("Latin-1 bytes read as UTF-8:    " + new String(latin1, StandardCharsets.UTF_8));
+
+        String bangla = "চা";
+        System.out.println(bangla + " (tea) is " + bangla.length() + " chars and "
+                + bangla.getBytes(StandardCharsets.UTF_8).length + " bytes in UTF-8");
+        System.out.println("default charset: " + java.nio.charset.Charset.defaultCharset());
+    }
+
+    static String hex(byte[] bytes) {
+        StringJoiner j = new StringJoiner(" ", "[", "]");
+        for (byte b : bytes) j.add(String.format("%02X", b));
+        return j.toString();
+    }
+}
+```
+
+```text
+4 characters
+UTF-8:      5 bytes [63 61 66 C3 A9]
+ISO-8859-1: 4 bytes [63 61 66 E9]
+UTF-8 bytes read as UTF-8:      café
+UTF-8 bytes read as ISO-8859-1: cafÃ©
+Latin-1 bytes read as UTF-8:    caf�
+চা (tea) is 2 chars and 6 bytes in UTF-8
+default charset: UTF-8
+```
+
+</Run>
+
+Decoding with the wrong charset gives "cafÃ©", the classic mojibake, and no exception at all. The other direction, a Latin-1 byte that isn't valid UTF-8, becomes the replacement character `�`.
+
+Directories: create a little tree, then list and walk it.
+
+<Run title="5. Directories: create, list, walk, delete" check="local">
+
+```java
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        Path root = Files.createTempDirectory("shop");
+        Files.createDirectories(root.resolve("menus/winter"));
+        Files.createDirectories(root.resolve("photos"));
+        Files.writeString(root.resolve("menus/drinks.txt"), "latte\ntea\n");
+        Files.writeString(root.resolve("menus/winter/specials.txt"), "mulled cider\n");
+        Files.writeString(root.resolve("photos/latte.jpg"), "not really a photo");
+        Files.writeString(root.resolve("README.txt"), "Bean Bar files");
+
+        System.out.println("directly inside the root:");
+        try (Stream<Path> top = Files.list(root)) {
+            top.map(p -> "  " + root.relativize(p) + (Files.isDirectory(p) ? "/" : ""))
+                    .sorted().forEach(System.out::println);
+        }
+
+        System.out.println("every .txt file anywhere under it:");
+        try (Stream<Path> all = Files.walk(root)) {
+            all.filter(p -> p.toString().endsWith(".txt"))
+                    .map(root::relativize).map(Path::toString).sorted()
+                    .forEach(p -> System.out.println("  " + p));
+        }
+
+        long bytes;
+        try (Stream<Path> all = Files.walk(root)) {
+            bytes = all.filter(Files::isRegularFile).mapToLong(p -> {
+                try {
+                    return Files.size(p);
+                } catch (IOException e) {
+                    throw new java.io.UncheckedIOException(e);
+                }
+            }).sum();
+        }
+        System.out.println("total size: " + bytes + " bytes");
+
+        try (Stream<Path> all = Files.walk(root)) {
+            List<Path> deepestFirst = all.sorted(Comparator.reverseOrder()).toList();
+            for (Path p : deepestFirst) Files.delete(p);
+        }
+        System.out.println("deleted the whole tree: " + !Files.exists(root));
+    }
+}
+```
+
+```text
+directly inside the root:
+  README.txt
+  menus/
+  photos/
+every .txt file anywhere under it:
+  README.txt
+  menus/drinks.txt
+  menus/winter/specials.txt
+total size: 55 bytes
+deleted the whole tree: true
+```
+
+</Run>
+
+Deleting a tree has to go deepest first, because a directory must be empty before it can be deleted. Sorting the walked paths in reverse order puts every file before the directory that contains it.
+
+Copying a file the old way, byte stream into byte stream, with and without a buffer. The numbers depend on your machine and disk, so run it yourself:
+
+<Run title="6. Why buffering matters" check="skip">
+
+```java
+import java.io.*;
+import java.nio.file.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        Path dir = Files.createTempDirectory("copy");
+        Path src = dir.resolve("big.bin");
+        Files.write(src, new byte[2_000_000]);
+
+        long t0 = System.nanoTime();
+        try (InputStream in = new FileInputStream(src.toFile());
+             OutputStream out = new FileOutputStream(dir.resolve("a.bin").toFile())) {
+            int b;
+            while ((b = in.read()) != -1) out.write(b);           // one system call per byte
+        }
+        long t1 = System.nanoTime();
+        try (InputStream in = new BufferedInputStream(new FileInputStream(src.toFile()));
+             OutputStream out = new BufferedOutputStream(new FileOutputStream(dir.resolve("b.bin").toFile()))) {
+            int b;
+            while ((b = in.read()) != -1) out.write(b);           // same loop, buffered
+        }
+        long t2 = System.nanoTime();
+        Files.copy(src, dir.resolve("c.bin"));
+        long t3 = System.nanoTime();
+
+        System.out.printf("unbuffered: %7.1f ms%n", (t1 - t0) / 1e6);
+        System.out.printf("buffered:   %7.1f ms%n", (t2 - t1) / 1e6);
+        System.out.printf("Files.copy: %7.1f ms%n", (t3 - t2) / 1e6);
+
+        try (var files = Files.list(dir)) {
+            for (Path p : files.toList()) Files.delete(p);
+        }
+        Files.delete(dir);
+    }
+}
+```
+
+```text
+unbuffered:  1022.8 ms
+buffered:      59.8 ms
+Files.copy:     2.1 ms
+```
+
+</Run>
+
+On our machine the buffer made the same byte-by-byte loop about 17 times faster, and `Files.copy` was faster again.
+
+<Callout kind="core">
+<code>FileInputStream.read()</code> with no buffer asks the operating system for one byte each time: two million trips into the kernel for a 2 MB file. <code>BufferedInputStream</code> asks for 8,192 bytes at once and hands them out from memory, so the same loop makes about 250 system calls. <code>Files.copy</code> goes further and lets the operating system copy the data itself.
+</Callout>
+
+## <span class="sec-tag">The project</span>A notes app that saves and searches
+
+A small notes app: each note is a record with a date, tags and text. Notes are saved to `notes.txt`, one per line in a simple tab-separated format, and loaded back on the next run. Search finds notes by word or by tag. The program runs a little script of commands so you can see each step.
+
+<Run title="7. Notes" check="local">
+
+```java
+import java.io.*;
+import java.nio.file.*;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    record Note(LocalDate date, Set<String> tags, String text) {
+        String toLine() {
+            return date + "\t" + String.join(",", tags) + "\t" + text.replace("\t", " ").replace("\n", " ");
+        }
+
+        static Note fromLine(String line) {
+            String[] f = line.split("\t", 3);
+            if (f.length != 3) throw new IllegalArgumentException("bad line: " + line);
+            Set<String> tags = f[1].isEmpty() ? Set.of() : new TreeSet<>(Arrays.asList(f[1].split(",")));
+            return new Note(LocalDate.parse(f[0]), tags, f[2]);
+        }
+    }
+
+    static final class NoteBook {
+        private final Path file;
+        private final List<Note> notes = new ArrayList<>();
+
+        NoteBook(Path file) throws IOException {
+            this.file = file;
+            if (Files.exists(file)) {
+                try (Stream<String> lines = Files.lines(file)) {
+                    lines.filter(l -> !l.isBlank()).map(Note::fromLine).forEach(notes::add);
+                }
+            }
+        }
+
+        void add(LocalDate date, String text, String... tags) throws IOException {
+            Note n = new Note(date, new TreeSet<>(Arrays.asList(tags)), text);
+            notes.add(n);
+            Files.writeString(file, n.toLine() + "\n", StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        }
+
+        List<Note> search(String word) {
+            String w = word.toLowerCase();
+            return notes.stream().filter(n -> n.text().toLowerCase().contains(w)).toList();
+        }
+
+        List<Note> tagged(String tag) {
+            return notes.stream().filter(n -> n.tags().contains(tag)).toList();
+        }
+
+        int size() {
+            return notes.size();
+        }
+    }
+
+    static void show(String title, List<Note> found) {
+        System.out.println(title + " (" + found.size() + ")");
+        for (Note n : found) System.out.println("  " + n.date() + " " + n.tags() + " " + n.text());
+    }
+
+    public static void main(String[] args) throws IOException {
+        Path dir = Files.createTempDirectory("notes");
+        Path file = dir.resolve("notes.txt");
+
+        NoteBook book = new NoteBook(file);
+        book.add(LocalDate.of(2026, 12, 1), "Order more oat milk", "shop", "todo");
+        book.add(LocalDate.of(2026, 12, 3), "Rafi suggests a cardamom latte", "ideas");
+        book.add(LocalDate.of(2026, 12, 5), "Fix the grinder before Friday", "shop", "todo");
+        System.out.println("saved " + book.size() + " notes to " + file.getFileName()
+                + " (" + Files.size(file) + " bytes)");
+
+        NoteBook reopened = new NoteBook(file);
+        System.out.println("a fresh NoteBook loaded " + reopened.size() + " notes from disk");
+        reopened.add(LocalDate.of(2026, 12, 6), "Latte art class on Sunday", "ideas", "staff");
+
+        show("search 'latte'", reopened.search("latte"));
+        show("tag 'todo'", reopened.tagged("todo"));
+        System.out.println("the file now holds:");
+        Files.readAllLines(file).forEach(l -> System.out.println("  " + l.replace("\t", " | ")));
+
+        Files.delete(file);
+        Files.delete(dir);
+    }
+}
+```
+
+```text
+saved 3 notes to notes.txt (140 bytes)
+a fresh NoteBook loaded 3 notes from disk
+search 'latte' (2)
+  2026-12-03 [ideas] Rafi suggests a cardamom latte
+  2026-12-06 [ideas, staff] Latte art class on Sunday
+tag 'todo' (2)
+  2026-12-01 [shop, todo] Order more oat milk
+  2026-12-05 [shop, todo] Fix the grinder before Friday
+the file now holds:
+  2026-12-01 | shop,todo | Order more oat milk
+  2026-12-03 | ideas | Rafi suggests a cardamom latte
+  2026-12-05 | shop,todo | Fix the grinder before Friday
+  2026-12-06 | ideas,staff | Latte art class on Sunday
+```
+
+</Run>
+
+What makes it work:
+
+- **The format is chosen to be easy to read back.** Tabs separate the three fields, and `split("\t", 3)` splits into at most three parts, so a note's text can't break the format. Tabs and new lines inside the text are replaced before saving.
+- **Adding a note appends one line** with `CREATE` and `APPEND`, instead of rewriting the whole file. If the program crashes, every note added so far is already on disk.
+- **Loading uses `Files.lines` inside try-with-resources**, so even a huge notes file is read one line at a time and the file is closed afterwards.
+- **`LocalDate` turns into text and back** with `toString()` and `LocalDate.parse`, both in the ISO format `2026-12-01`. Dates get their own lesson next.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Path p = Path.of(\"data\", \"scores.txt\"); does this create the file?", o:["Yes, an empty one","No: a Path is only a name; Files.writeString or Files.createFile would create it","Only if data/ exists","Yes, but only on Windows"], a:1, w:"Making a Path never touches the disk. Files does the work."},
+{q:"Which is right for counting the lines of a 10 GB log file?", o:["Files.readString(p).lines().count()","Files.readAllLines(p).size()","try (var lines = Files.lines(p)) { n = lines.count(); }","new String(Files.readAllBytes(p)).split(\"\\n\").length"], a:2, w:"Files.lines reads lazily, one line at a time, so memory stays small. The others load the whole file into memory first."},
+{q:"Bytes written as UTF-8 are decoded as ISO-8859-1. What happens?", o:["An exception","The text comes out garbled, with no error","Java detects the charset and fixes it","The bytes are deleted"], a:1, w:"Decoding never checks that you chose the right charset. You get mojibake like cafÃ© and no exception."},
+{q:"Why delete the paths from Files.walk in reverse sorted order?", o:["It's faster","A directory can only be deleted once it's empty, so files must go before their folders","Reverse order skips hidden files","Files.delete needs paths sorted"], a:1, w:"Reverse order puts every child before its parent, so each directory is empty by the time it's deleted."},
+{q:"What's the main job of BufferedReader?", o:["To decode bytes into characters","To read big chunks at a time and hand out characters and lines from memory","To make files read-only","To encrypt the file"], a:1, w:"InputStreamReader decodes; BufferedReader buffers and adds readLine(). Files.newBufferedReader builds both for you."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Word count, like wc
+
+Write a method that takes a `BufferedReader` and prints the number of lines, words and characters, like the Unix `wc` command. Test it on a text block through a `StringReader`, so it runs anywhere.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="wc">
+
+```java
+import java.io.*;
+
+public class Main {
+    static void wc(BufferedReader in) throws IOException {
+        int lines = 0, words = 0, chars = 0;
+        String line;
+        while ((line = in.readLine()) != null) {
+            lines++;
+            chars += line.length() + 1;              // + 1 for the line break readLine removed
+            String trimmed = line.strip();
+            if (!trimmed.isEmpty()) words += trimmed.split("\\s+").length;
+        }
+        System.out.printf("%d lines, %d words, %d characters%n", lines, words, chars);
+    }
+
+    public static void main(String[] args) throws IOException {
+        String poem = """
+                Coffee in the morning,
+                tea at three,
+                cocoa when it's snowing:
+                a cup for you and me.
+                """;
+        try (BufferedReader in = new BufferedReader(new StringReader(poem))) {
+            wc(in);
+        }
+    }
+}
+```
+
+```text
+4 lines, 17 words, 84 characters
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Backup with a date
+
+Write a program that creates a temporary directory with three files, then copies every `.txt` file into a `backup-2026-12-24` subdirectory, keeping file names, and prints what it copied and the total size. Clean up at the end. Run it on your own computer.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Backup" check="local">
+
+```java
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        Path dir = Files.createTempDirectory("work");
+        Files.writeString(dir.resolve("menu.txt"), "latte\ntea\n");
+        Files.writeString(dir.resolve("prices.txt"), "latte 3.20\ntea 2.20\n");
+        Files.writeString(dir.resolve("logo.png"), "pretend image");
+
+        Path backup = Files.createDirectories(dir.resolve("backup-2026-12-24"));
+        long total = 0;
+        List<Path> txt;
+        try (Stream<Path> files = Files.list(dir)) {
+            txt = files.filter(p -> p.toString().endsWith(".txt")).sorted().toList();
+        }
+        for (Path p : txt) {
+            Path copy = Files.copy(p, backup.resolve(p.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            total += Files.size(copy);
+            System.out.println("copied " + dir.relativize(copy));
+        }
+        System.out.println(txt.size() + " files, " + total + " bytes");
+
+        try (Stream<Path> all = Files.walk(dir)) {
+            for (Path p : all.sorted(Comparator.reverseOrder()).toList()) Files.delete(p);
+        }
+    }
+}
+```
+
+```text
+copied backup-2026-12-24/menu.txt
+copied backup-2026-12-24/prices.txt
+2 files, 30 bytes
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Parse and report bad lines
+
+Read the CSV below (from a `StringReader`) of `name,cups` lines. Skip blank lines, collect the valid rows, and for every invalid one print its line number and why it's invalid (missing field, not a number, negative). Print the total cups of the valid rows.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Careful CSV">
+
+```java
+import java.io.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        String csv = """
+                Mahin,3
+                Rafi,two
+
+                Ana,4
+                Tom
+                Nadia,-1
+                Sam,2
+                """;
+        Map<String, Integer> ok = new LinkedHashMap<>();
+        try (BufferedReader in = new BufferedReader(new StringReader(csv))) {
+            String line;
+            int number = 0;
+            while ((line = in.readLine()) != null) {
+                number++;
+                if (line.isBlank()) continue;
+                String[] f = line.split(",");
+                if (f.length != 2) {
+                    System.out.println("line " + number + ": expected name,cups but got \"" + line + "\"");
+                    continue;
+                }
+                try {
+                    int cups = Integer.parseInt(f[1].strip());
+                    if (cups < 0) {
+                        System.out.println("line " + number + ": negative cups " + cups);
+                        continue;
+                    }
+                    ok.put(f[0].strip(), cups);
+                } catch (NumberFormatException e) {
+                    System.out.println("line " + number + ": \"" + f[1] + "\" is not a number");
+                }
+            }
+        }
+        System.out.println("valid: " + ok);
+        System.out.println("total cups: " + ok.values().stream().mapToInt(Integer::intValue).sum());
+    }
+}
+```
+
+```text
+line 2: "two" is not a number
+line 5: expected name,cups but got "Tom"
+line 6: negative cups -1
+valid: {Mahin=3, Ana=4, Sam=2}
+total cups: 9
+```
+
+</Run>
+
+</details>
+</div>
