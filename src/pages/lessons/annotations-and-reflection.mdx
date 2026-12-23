@@ -1,0 +1,769 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Annotations and reflection"
+track: l
+module: l11
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Frameworks like JUnit and Spring seem to know your code without being told: they find your test methods and your web endpoints by themselves. They do it with annotations, labels you attach to code, and reflection, Java's ability to look at classes, fields and methods while the program runs. You'll use the built-in annotations, write your own with retention and targets, read and call members through Class, Method and Field, see what reflection costs and how it treats records, and build a mini test runner that finds @Test methods."
+next:
+  href: lessons/threads/
+  label: "Next: Threads"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Labels that a program can read about itself
+
+<Fig name="l11-reflect" wide caption="An annotation like <code>@Test</code> does nothing by itself. It's a label stored in the class file. A test runner uses <b>reflection</b> to list the class's methods, check each for the label, and call the ones that have it." />
+
+Three ideas carry this lesson:
+
+1. **Annotations are data about code.** `@Override`, `@Deprecated` and `@Test` attach information to a class, method, field or parameter. They don't change what the code does; some other program (the compiler, a framework, your own code) reads them and acts.
+2. **Reflection is code looking at code.** Every class has a `Class` object at run time, and from it you can list its fields, methods and constructors, read and set fields, call methods, and read annotations, even of classes you've never seen before.
+3. **Reflection trades safety for flexibility.** Names become strings, errors move from compile time to run time, and calls are slower. It's the right tool for frameworks and tools, and the wrong one for ordinary application code.
+
+## <span class="sec-tag">The theory</span>Annotations, Class objects and members
+
+### The built-in annotations
+
+| Annotation | Means |
+|---|---|
+| `@Override` | "this overrides a method from a supertype": a compile error if it doesn't |
+| `@Deprecated(since = "2.0", forRemoval = true)` | callers get a warning |
+| `@SuppressWarnings("unchecked")` | hides a specific compiler warning here |
+| `@FunctionalInterface` | a compile error if the interface has more than one abstract method |
+| `@SafeVarargs` | promises a generic varargs method doesn't misuse its array |
+
+### Writing your own
+
+```java
+@Retention(RetentionPolicy.RUNTIME)       // keep it for reflection
+@Target(ElementType.METHOD)               // only allowed on methods
+@interface Test {
+    String name() default "";             // an element with a default
+    int timesToRun() default 1;
+}
+
+@Test(name = "brews a latte", timesToRun = 3)
+void brews() { ... }
+```
+
+An annotation type is declared with `@interface`. Its *elements* look like methods with no parameters, and can have defaults. Element types are limited to primitives, `String`, `Class`, enums, other annotations and arrays of those. An element called `value` can be written without its name: `@Tag("slow")`.
+
+**Retention** says how long the annotation lives:
+
+| Retention | Kept |
+|---|---|
+| `SOURCE` | only in the source; javac drops it (`@Override`, `@SuppressWarnings`) |
+| `CLASS` | in the class file, but not visible to reflection (the default) |
+| `RUNTIME` | in the class file and visible to reflection at run time |
+
+**Target** says where it may appear: `TYPE`, `METHOD`, `FIELD`, `PARAMETER`, `CONSTRUCTOR`, `RECORD_COMPONENT`, `TYPE_USE` and more.
+
+### The Class object
+
+Every loaded class has exactly one `Class` object. Three ways to get it:
+
+```java
+Class<?> a = String.class;                  // from the type name
+Class<?> b = "latte".getClass();            // from an object
+Class<?> c = Class.forName("java.util.ArrayList");   // from a string, at run time
+```
+
+From a `Class` you can ask almost anything: `getName()`, `getSimpleName()`, `getSuperclass()`, `getInterfaces()`, `isRecord()`, `isInterface()`, `getModifiers()`, and the members.
+
+### Fields, methods and constructors
+
+| Call | Returns |
+|---|---|
+| `getDeclaredFields()`, `getDeclaredMethods()` | everything declared in this class, any access, not inherited |
+| `getFields()`, `getMethods()` | public members, including inherited ones |
+| `getDeclaredMethod("name", paramTypes...)` | one specific method |
+| `getDeclaredConstructor(paramTypes...)` | one constructor |
+| `method.invoke(target, args...)` | calls it (target is `null` for static methods) |
+| `field.get(target)`, `field.set(target, value)` | reads / writes a field |
+| `constructor.newInstance(args...)` | creates an object |
+| `x.isAnnotationPresent(Test.class)`, `x.getAnnotation(Test.class)` | annotations |
+| `x.setAccessible(true)` | allows access to private members (where the module system permits) |
+
+The order `getDeclaredMethods()` returns methods in is **not specified**. Sort by name if order matters, as every example here does.
+
+Exceptions from a reflective call arrive wrapped: if the method you invoke throws, `invoke` throws `InvocationTargetException`, and `getCause()` is the real exception.
+
+### What reflection costs
+
+- **No compile-time checking.** Misspell a method name and you find out at run time with `NoSuchMethodException`.
+- **Speed.** A reflective call does access checks and boxes its arguments into an `Object[]`. Since JDK 18 core reflection is built on method handles and is much faster than it was, but still slower than a direct call.
+- **Encapsulation.** `setAccessible(true)` lets you read private fields of your own classes, but the module system (lesson 12) refuses it for JDK internals: you can't open up `java.lang.String`'s private fields any more.
+- **Tooling.** Static tools, native-image compilers and minifiers can't see reflective uses, so they need extra configuration.
+
+### Records and reflection
+
+`Class.isRecord()` tells you a class is a record, and `getRecordComponents()` lists its components in declaration order, each with its name, type and accessor method. That's how JSON libraries turn records into JSON without annotations.
+
+<Callout kind="cs">
+C#'s attributes are Java's annotations, and <code>System.Reflection</code> is <code>java.lang.reflect</code>. Two differences matter: Java annotations need <code>@Retention(RUNTIME)</code> to be visible to reflection (C# attributes always are), and Java's type erasure means reflection can't tell you that a <code>List&lt;String&gt;</code> variable holds strings, except where the generic type is written in a declaration.
+</Callout>
+
+## <span class="sec-tag">The code</span>Annotating and reflecting
+
+The built-in annotations at work. `@Override` and `@FunctionalInterface` catch mistakes at compile time:
+
+<Run title="1. @Override catches a typo" check="error">
+
+```java
+public class Main {
+    static class Drink {
+        String describe() {
+            return "a drink";
+        }
+    }
+
+    static class Latte extends Drink {
+        @Override
+        String descirbe() {                  // typo: no such method to override
+            return "a latte";
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(new Latte().describe());
+    }
+}
+```
+
+```text
+Main.java:9: error: method does not override or implement a method from a supertype
+        @Override
+        ^
+1 error
+```
+
+</Run>
+
+Without `@Override` this compiles, and `describe()` quietly returns "a drink", because the typo created a second method instead of overriding. The annotation turns a silent bug into a compile error.
+
+Looking at a class from the outside with its `Class` object:
+
+<Run title="2. Asking a class about itself">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    interface Priced { int cents(); }
+
+    static class Drink implements Priced, Comparable<Drink> {
+        public static final String SHOP = "Bean Bar";
+        private final String name;
+        protected int cents;
+
+        public Drink(String name, int cents) { this.name = name; this.cents = cents; }
+        Drink(String name) { this(name, 300); }
+
+        public String name() { return name; }
+        @Override public int cents() { return cents; }
+        @Override public int compareTo(Drink o) { return Integer.compare(cents, o.cents); }
+        private String secret() { return "extra shot"; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Class<?> c = Drink.class;
+        System.out.println("name:        " + c.getName());
+        System.out.println("simple name: " + c.getSimpleName());
+        System.out.println("superclass:  " + c.getSuperclass().getSimpleName());
+        System.out.println("interfaces:  " + Arrays.stream(c.getInterfaces()).map(Class::getSimpleName).toList());
+        System.out.println("same object? " + (c == new Drink("tea").getClass()) + ", "
+                + (c == Class.forName("Main$Drink")));
+
+        System.out.println("fields:");
+        Arrays.stream(c.getDeclaredFields()).sorted(Comparator.comparing(Field::getName))
+                .forEach(f -> System.out.println("  " + Modifier.toString(f.getModifiers()) + " "
+                        + f.getType().getSimpleName() + " " + f.getName()));
+        System.out.println("methods:");
+        Arrays.stream(c.getDeclaredMethods()).filter(m -> !m.isSynthetic())
+                .sorted(Comparator.comparing(Method::getName))
+                .forEach(m -> System.out.println("  " + Modifier.toString(m.getModifiers()) + " "
+                        + m.getReturnType().getSimpleName() + " " + m.getName() + "()"));
+        System.out.println("constructors: " + c.getDeclaredConstructors().length);
+        System.out.println("String is final? " + Modifier.isFinal(String.class.getModifiers()));
+    }
+}
+```
+
+```text
+name:        Main$Drink
+simple name: Drink
+superclass:  Object
+interfaces:  [Priced, Comparable]
+same object? true, true
+fields:
+  public static final String SHOP
+  protected int cents
+  private final String name
+methods:
+  public int cents()
+  public int compareTo()
+  public String name()
+  private String secret()
+constructors: 2
+String is final? true
+```
+
+</Run>
+
+`Class.forName("Main$Drink")` finds the nested class by its binary name: nested classes are compiled to `Outer$Inner`. The `isSynthetic` filter hides the bridge method javac adds for `compareTo` (Core 7 explains bridge methods).
+
+Calling methods, reading private fields and creating objects by name:
+
+<Run title="3. invoke, get, set and newInstance">
+
+```java
+import java.lang.reflect.*;
+
+public class Main {
+    static class Barista {
+        private String name;
+        private int cupsMade;
+
+        Barista(String name) { this.name = name; }
+
+        void brew(String drink) {
+            cupsMade++;
+            System.out.println(name + " brews a " + drink);
+        }
+
+        static String motto() { return "Grind fresh, pour slow"; }
+
+        void fail() { throw new IllegalStateException("out of milk"); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Constructor<Barista> make = Barista.class.getDeclaredConstructor(String.class);
+        Barista b = make.newInstance("Rafi");
+
+        Method brew = Barista.class.getDeclaredMethod("brew", String.class);
+        brew.invoke(b, "cortado");
+        brew.invoke(b, "flat white");
+
+        Method motto = Barista.class.getDeclaredMethod("motto");
+        System.out.println("static call: " + motto.invoke(null));
+
+        Field cups = Barista.class.getDeclaredField("cupsMade");
+        cups.setAccessible(true);
+        System.out.println("cups made, read reflectively: " + cups.getInt(b));
+        cups.setInt(b, 100);
+        System.out.println("after setting it to 100: " + cups.getInt(b));
+
+        try {
+            Barista.class.getDeclaredMethod("brew");
+        } catch (NoSuchMethodException e) {
+            System.out.println("NoSuchMethodException: " + e.getMessage());
+        }
+        try {
+            Barista.class.getDeclaredMethod("fail").invoke(b);
+        } catch (InvocationTargetException e) {
+            System.out.println("wrapped: " + e.getClass().getSimpleName() + ", real cause: " + e.getCause());
+        }
+        try {
+            Field value = String.class.getDeclaredField("value");
+            value.setAccessible(true);
+        } catch (InaccessibleObjectException e) {
+            System.out.println("the module system says no to String's private fields");
+        }
+    }
+}
+```
+
+```text
+Rafi brews a cortado
+Rafi brews a flat white
+static call: Grind fresh, pour slow
+cups made, read reflectively: 2
+after setting it to 100: 100
+NoSuchMethodException: Main$Barista.brew()
+wrapped: InvocationTargetException, real cause: java.lang.IllegalStateException: out of milk
+the module system says no to String's private fields
+```
+
+</Run>
+
+Your own annotations, with elements, defaults, retention and targets:
+
+<Run title="4. Writing and reading an annotation">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target({ElementType.TYPE, ElementType.METHOD})
+    @interface Menu {
+        String value();
+        int priority() default 5;
+        String[] tags() default {};
+    }
+
+    @Retention(RetentionPolicy.CLASS)
+    @Target(ElementType.METHOD)
+    @interface Internal {}
+
+    @Menu("Hot drinks")
+    static class HotDrinks {
+        @Menu(value = "Latte", priority = 1, tags = {"milk", "popular"})
+        void latte() {}
+
+        @Menu(value = "Chai", tags = "spiced")
+        void chai() {}
+
+        @Internal
+        void cleanMachine() {}
+
+        void notOnTheMenu() {}
+    }
+
+    public static void main(String[] args) {
+        Menu section = HotDrinks.class.getAnnotation(Menu.class);
+        System.out.println("section: " + section.value());
+
+        Arrays.stream(HotDrinks.class.getDeclaredMethods())
+                .sorted(Comparator.comparing(Method::getName))
+                .forEach(m -> {
+                    Menu menu = m.getAnnotation(Menu.class);
+                    String internal = m.isAnnotationPresent(Internal.class) ? "visible" : "not visible";
+                    if (menu == null) {
+                        System.out.println(m.getName() + ": no @Menu (an @Internal on it would be " + internal + ")");
+                    } else {
+                        System.out.println(m.getName() + ": '" + menu.value() + "', priority " + menu.priority()
+                                + ", tags " + Arrays.toString(menu.tags()));
+                    }
+                });
+        System.out.println("an annotation is an object too: " + section);
+    }
+}
+```
+
+```text
+section: Hot drinks
+chai: 'Chai', priority 5, tags [spiced]
+cleanMachine: no @Menu (an @Internal on it would be not visible)
+latte: 'Latte', priority 1, tags [milk, popular]
+notOnTheMenu: no @Menu (an @Internal on it would be not visible)
+an annotation is an object too: @Main.Menu(priority=5, tags={}, value="Hot drinks")
+```
+
+</Run>
+
+`@Internal` has `CLASS` retention, so it's written into the class file but reflection never sees it. `cleanMachine` therefore looks exactly like `notOnTheMenu` at run time. Change it to `RUNTIME` and `isAnnotationPresent` starts returning true.
+
+Records are made for reflection: their components are listed in order, with accessors. This is enough to write a tiny JSON printer:
+
+<Run title="5. A record-to-JSON printer">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    record Address(String city, String area) {}
+    record Customer(String name, int visits, boolean member, Address address, List<String> favourites) {}
+
+    static String toJson(Object o) throws ReflectiveOperationException {
+        if (o == null) return "null";
+        if (o instanceof String s) return "\"" + s.replace("\"", "\\\"") + "\"";
+        if (o instanceof Number || o instanceof Boolean) return o.toString();
+        if (o instanceof List<?> list) {
+            StringJoiner j = new StringJoiner(", ", "[", "]");
+            for (Object item : list) j.add(toJson(item));
+            return j.toString();
+        }
+        if (o.getClass().isRecord()) {
+            StringJoiner j = new StringJoiner(", ", "{", "}");
+            for (RecordComponent rc : o.getClass().getRecordComponents()) {
+                Object value = rc.getAccessor().invoke(o);
+                j.add("\"" + rc.getName() + "\": " + toJson(value));
+            }
+            return j.toString();
+        }
+        throw new IllegalArgumentException("can't turn a " + o.getClass().getSimpleName() + " into JSON");
+    }
+
+    public static void main(String[] args) throws Exception {
+        Customer c = new Customer("Mahin", 12, true, new Address("Dhaka", "Dhanmondi"),
+                List.of("flat white", "chai"));
+        System.out.println(toJson(c));
+        System.out.println(toJson(new Address("Chittagong", null)));
+        for (RecordComponent rc : Customer.class.getRecordComponents()) {
+            System.out.println(rc.getName() + " : " + rc.getGenericType().getTypeName());
+        }
+    }
+}
+```
+
+```text
+{"name": "Mahin", "visits": 12, "member": true, "address": {"city": "Dhaka", "area": "Dhanmondi"}, "favourites": ["flat white", "chai"]}
+{"city": "Chittagong", "area": null}
+name : java.lang.String
+visits : int
+member : boolean
+address : Main$Address
+favourites : java.util.List<java.lang.String>
+```
+
+</Run>
+
+The last loop shows something erasure normally hides: `getGenericType` on a declaration still knows that `favourites` is a `List<String>`, because the declaration's generic signature is stored in the class file.
+
+How much slower is a reflective call? Timings depend on the machine and on the JIT, so this runs on your computer; expect different numbers but the same picture:
+
+<Run title="6. Direct call vs reflection" check="skip">
+
+```java
+import java.lang.reflect.Method;
+
+public class Main {
+    static int add(int a, int b) { return a + b; }
+
+    public static void main(String[] args) throws Exception {
+        Method m = Main.class.getDeclaredMethod("add", int.class, int.class);
+        for (int round = 1; round <= 3; round++) {
+            long t0 = System.nanoTime();
+            long direct = 0;
+            for (int i = 0; i < 10_000_000; i++) direct += add(i, 1);
+            long t1 = System.nanoTime();
+            long reflective = 0;
+            for (int i = 0; i < 10_000_000; i++) reflective += (Integer) m.invoke(null, i, 1);
+            long t2 = System.nanoTime();
+            System.out.printf("round %d: direct %6.1f ms, reflective %6.1f ms (same sum: %b)%n",
+                    round, (t1 - t0) / 1e6, (t2 - t1) / 1e6, direct == reflective);
+        }
+    }
+}
+```
+
+```text
+round 1: direct    7.8 ms, reflective   91.4 ms (same sum: true)
+round 2: direct   16.6 ms, reflective   84.3 ms (same sum: true)
+round 3: direct    2.6 ms, reflective   55.2 ms (same sum: true)
+```
+
+</Run>
+
+On our machine the reflective loop was 10 to 20 times slower once warmed up. Ten million reflective calls in a twentieth of a second is fast enough for a framework that calls each test or endpoint method a few times, and far too slow to do for every pixel of a game.
+
+<Callout kind="core">
+Annotations live in the class file as <code>RuntimeVisibleAnnotations</code> attributes. When you call <code>getAnnotation</code>, the JVM parses them and hands you a <b>dynamic proxy</b>: an object generated at run time that implements your <code>@interface</code> and answers each element method from the parsed values. That's why printing an annotation shows something like <code>@Main.Menu(priority=5, ...)</code>: it's the proxy's <code>toString</code>.
+</Callout>
+
+## <span class="sec-tag">The project</span>A mini test runner
+
+JUnit in sixty lines: a `@Test` annotation with an optional display name and an `expected` exception, `@BeforeEach` for setup, and a runner that finds the methods by reflection, creates a fresh test object for each test (as JUnit does), runs them in name order, and reports passes, failures and errors.
+
+<Run title="7. Test runner">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+    @interface Test {
+        String value() default "";
+        Class<? extends Throwable> expected() default None.class;
+        final class None extends Throwable {}
+    }
+
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+    @interface BeforeEach {}
+
+    static class AssertionFailed extends RuntimeException {
+        AssertionFailed(String m) { super(m); }
+    }
+
+    static void assertEquals(Object want, Object got) {
+        if (!Objects.equals(want, got)) throw new AssertionFailed("expected " + want + " but got " + got);
+    }
+
+    // ---- the code under test ----
+    static class Till {
+        private int cents;
+        void add(int c) {
+            if (c <= 0) throw new IllegalArgumentException("price must be positive");
+            cents += c;
+        }
+        int total() { return cents; }
+        int totalWithDiscount() { return cents - cents / 10; }   // 10% off, rounding in the shop's favour
+    }
+
+    // ---- the tests ----
+    static class TillTests {
+        Till till;
+
+        @BeforeEach void setUp() { till = new Till(); }
+
+        @Test("starts empty") void empty() { assertEquals(0, till.total()); }
+
+        @Test void addsUp() { till.add(320); till.add(250); assertEquals(570, till.total()); }
+
+        @Test(value = "refuses free items", expected = IllegalArgumentException.class)
+        void refusesZero() { till.add(0); }
+
+        @Test("discount") void discount() { till.add(999); assertEquals(899, till.totalWithDiscount()); }
+
+        @Test void crashes() { Object o = null; o.toString(); }
+
+        void notATest() { throw new AssertionError("should never run"); }
+    }
+
+    static void run(Class<?> testClass) throws ReflectiveOperationException {
+        Method setup = Arrays.stream(testClass.getDeclaredMethods())
+                .filter(m -> m.isAnnotationPresent(BeforeEach.class)).findFirst().orElse(null);
+        List<Method> tests = Arrays.stream(testClass.getDeclaredMethods())
+                .filter(m -> m.isAnnotationPresent(Test.class))
+                .sorted(Comparator.comparing(Method::getName)).toList();
+        int passed = 0, failed = 0, errors = 0;
+        for (Method m : tests) {
+            Test t = m.getAnnotation(Test.class);
+            String name = t.value().isEmpty() ? m.getName() : t.value();
+            Object instance = testClass.getDeclaredConstructor().newInstance();
+            if (setup != null) setup.invoke(instance);
+            Throwable thrown = null;
+            try {
+                m.invoke(instance);
+            } catch (InvocationTargetException e) {
+                thrown = e.getCause();
+            }
+            boolean wantsException = t.expected() != Test.None.class;
+            if (wantsException && t.expected().isInstance(thrown) || !wantsException && thrown == null) {
+                passed++;
+                System.out.println("  PASS  " + name);
+            } else if (thrown instanceof AssertionFailed af) {
+                failed++;
+                System.out.println("  FAIL  " + name + ": " + af.getMessage());
+            } else if (wantsException) {
+                failed++;
+                System.out.println("  FAIL  " + name + ": expected " + t.expected().getSimpleName());
+            } else {
+                errors++;
+                System.out.println("  ERROR " + name + ": " + thrown);
+            }
+        }
+        System.out.printf("%s: %d passed, %d failed, %d errors%n", testClass.getSimpleName(), passed, failed, errors);
+    }
+
+    public static void main(String[] args) throws Exception {
+        run(TillTests.class);
+    }
+}
+```
+
+```text
+  PASS  addsUp
+  ERROR crashes: java.lang.NullPointerException: Cannot invoke "Object.toString()" because "<local1>" is null
+  FAIL  discount: expected 899 but got 900
+  PASS  starts empty
+  PASS  refuses free items
+TillTests: 3 passed, 1 failed, 1 errors
+```
+
+</Run>
+
+The pieces of a real test framework are all here:
+
+- **Discovery by annotation.** Only methods carrying `@Test` run; `notATest` is ignored even though it's in the class. Sorting by name makes the order predictable, since `getDeclaredMethods` promises none.
+- **A fresh object per test.** Each test gets its own `TillTests` instance and its own `setUp`, so one test's leftover state can't break the next. JUnit does exactly this.
+- **Three outcomes.** A failed assertion is a *failure* (the code gave the wrong answer); any other exception is an *error* (the test itself broke). The `discount` test fails on purpose: 10% off 9.99 is 8.991, and the test expects 8.99, but the code takes off 99 cents (integer division) and charges 9.00. Either the test or the code is wrong, and a failing test is how that conversation starts.
+- **`expected` holds a `Class`.** Annotation elements can be classes, which is how `expected = IllegalArgumentException.class` works. The nested `None` class is a common trick for "no value", since annotation elements can't be `null`.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"An annotation has @Retention(RetentionPolicy.CLASS). Can reflection see it at run time?", o:["Yes","No: it's in the class file but not loaded for reflection; use RUNTIME","Only on public methods","Only with setAccessible(true)"], a:1, w:"CLASS is the default retention. Only RUNTIME annotations are visible through getAnnotation and isAnnotationPresent."},
+{q:"A method called through Method.invoke throws IllegalStateException. What does the caller catch?", o:["IllegalStateException","InvocationTargetException, whose getCause() is the IllegalStateException","NoSuchMethodException","Nothing: invoke swallows exceptions"], a:1, w:"invoke wraps whatever the target throws in InvocationTargetException."},
+{q:"Why sort getDeclaredMethods() by name before running tests?", o:["It's faster","The order it returns methods in is unspecified, so sorting makes runs repeatable","Methods must be sorted to be invoked","Reflection needs alphabetical order"], a:1, w:"The JVM may return methods in any order. Sorting gives a stable, predictable order."},
+{q:"What does @Override do at run time?", o:["Makes the call faster","Nothing: it has SOURCE retention and only makes javac check that the method really overrides","Calls the superclass method first","Makes the method final"], a:1, w:"@Override is checked by the compiler and then discarded."},
+{q:"Which is a good use of reflection?", o:["Calling your own methods by name to avoid writing a switch","A framework that finds classes or methods marked with an annotation","Reading a private field of a JDK class","Speeding up a hot loop"], a:1, w:"Reflection shines in tools and frameworks that work with code they don't know in advance. In ordinary code, direct calls are safer and faster."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>@NotBlank validation
+
+Write a `@NotBlank` annotation for record components and fields, and a `validate(Object o)` method that uses reflection to return a list of messages for every `@NotBlank` component that's `null` or blank. Test it on a valid and an invalid `Order` record.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Validation">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME)
+    @Target({ElementType.RECORD_COMPONENT, ElementType.FIELD})
+    @interface NotBlank {}
+
+    record Order(@NotBlank String customer, @NotBlank String drink, String note) {}
+
+    static List<String> validate(Object o) throws ReflectiveOperationException {
+        List<String> problems = new ArrayList<>();
+        for (RecordComponent rc : o.getClass().getRecordComponents()) {
+            if (!rc.isAnnotationPresent(NotBlank.class)) continue;
+            Object value = rc.getAccessor().invoke(o);
+            if (value == null || value.toString().isBlank()) problems.add(rc.getName() + " must not be blank");
+        }
+        return problems;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(validate(new Order("Ana", "latte", null)));
+        System.out.println(validate(new Order("  ", null, "no sugar")));
+    }
+}
+```
+
+```text
+[]
+[customer must not be blank, drink must not be blank]
+```
+
+</Run>
+
+On a record, an annotation written on a component lands on the component, the field and the accessor, depending on its targets. With `RECORD_COMPONENT` in the target list, `RecordComponent.isAnnotationPresent` finds it. This is the idea behind Bean Validation, which Spring uses (Applied 3).
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Commands by name
+
+A text adventure has a `Commands` class with methods like `look()`, `take(String item)` and `go(String direction)`. Read commands from the `stdin` lines, find the method by name with reflection (with zero or one `String` argument), and call it. Unknown commands get a polite message.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Commands" stdin="look\ntake key\ngo north\ndance\ntake">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    public static class Commands {
+        public void look() { System.out.println("You are in a small cafe. A key glints on the counter."); }
+        public void take(String item) { System.out.println("You take the " + item + "."); }
+        public void go(String direction) { System.out.println("You walk " + direction + " into the rain."); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Commands target = new Commands();
+        Scanner in = new Scanner(System.in);
+        while (in.hasNextLine()) {
+            String[] parts = in.nextLine().strip().split(" ", 2);
+            System.out.print("> " + String.join(" ", parts) + ": ");
+            try {
+                if (parts.length == 1) {
+                    Commands.class.getMethod(parts[0]).invoke(target);
+                } else {
+                    Commands.class.getMethod(parts[0], String.class).invoke(target, parts[1]);
+                }
+            } catch (NoSuchMethodException e) {
+                System.out.println("I don't know how to '" + String.join(" ", parts) + "'.");
+            }
+        }
+    }
+}
+```
+
+```text
+> look: You are in a small cafe. A key glints on the counter.
+> take key: You take the key.
+> go north: You walk north into the rain.
+> dance: I don't know how to 'dance'.
+> take: I don't know how to 'take'.
+```
+
+</Run>
+
+`getMethod` only finds public methods, which neatly stops players from calling anything you didn't mean to expose. "take" with no item fails too, because no `take()` without a parameter exists.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Describe any object
+
+Write `describe(Object o)` that prints an object's class name and every declared field with its value, including private ones, by reflection. Try it on two different classes.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Describe">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    static class Cup {
+        private String drink = "mocha";
+        private int sizeMl = 350;
+        private boolean takeaway = true;
+    }
+
+    static class Shop {
+        private final String name = "Bean Bar";
+        private final List<String> staff = List.of("Rafi", "Ana");
+        private static int branches = 3;
+    }
+
+    static void describe(Object o) throws IllegalAccessException {
+        System.out.println(o.getClass().getSimpleName() + " {");
+        Field[] fields = o.getClass().getDeclaredFields();
+        Arrays.sort(fields, Comparator.comparing(Field::getName));
+        for (Field f : fields) {
+            f.setAccessible(true);
+            Object value = Modifier.isStatic(f.getModifiers()) ? f.get(null) : f.get(o);
+            System.out.println("  " + f.getName() + " = " + value
+                    + (Modifier.isStatic(f.getModifiers()) ? "  (static)" : ""));
+        }
+        System.out.println("}");
+    }
+
+    public static void main(String[] args) throws Exception {
+        describe(new Cup());
+        describe(new Shop());
+    }
+}
+```
+
+```text
+Cup {
+  drink = mocha
+  sizeMl = 350
+  takeaway = true
+}
+Shop {
+  branches = 3  (static)
+  name = Bean Bar
+  staff = [Rafi, Ana]
+}
+```
+
+</Run>
+
+</details>
+</div>
