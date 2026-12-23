@@ -1,0 +1,26 @@
+from svg import Fig
+f = Fig(900, 350)
+f.text(20, 28, 'An executor is a pool of worker threads and a queue of tasks; you get a Future back for each task', size=14, weight=700, mono=False)
+f.text(20, 64, 'submit(task)', size=12.5, weight=700)
+for i, t in enumerate(['fetch menu', 'fetch prices', 'fetch photos', 'fetch reviews', 'fetch hours']):
+    f.rect(20, 76 + i * 30, 150, 24, fill='o', stroke='o', op=.12, r=5); f.text(30, 93 + i * 30, t, size=11.5)
+f.arrow(172, 140, 218, 140)
+f.rect(220, 60, 210, 160, fill='line', stroke='line', op=.15, r=10)
+f.text(232, 82, 'task queue', size=12.5, weight=700)
+for i in range(3):
+    f.rect(240, 96 + i * 34, 170, 26, fill='o', stroke='o', op=.1, r=5, dash='4 3')
+f.text(325, 210, 'waiting tasks', size=11, fill='mute', anchor='middle')
+f.arrow(432, 140, 478, 140)
+f.rect(480, 60, 200, 160, fill='a', stroke='a', op=.08, r=10)
+f.text(492, 82, 'pool: 3 threads', size=12.5, weight=700)
+for i, t in enumerate(['worker-1: menu', 'worker-2: prices', 'worker-3: photos']):
+    f.rect(496, 96 + i * 36, 168, 28, fill='a', stroke='a', op=.2, r=5); f.text(506, 115 + i * 36, t, size=11.5)
+f.arrow(682, 140, 728, 140)
+f.rect(730, 60, 150, 160, fill='l', stroke='l', op=.08, r=10)
+f.text(742, 82, 'Futures', size=12.5, weight=700)
+f.lines(742, 108, ['f1.get() -> menu', 'f2.get() -> prices', 'f3 ... not yet', 'get() waits', 'until done'], size=11.5, fill='ink2', gap=20)
+f.rect(20, 240, 860, 96, fill='panel', stroke='line', r=10)
+f.text(36, 264, 'CompletableFuture: describe what happens next instead of waiting', size=12.5, weight=700)
+f.text(36, 290, 'supplyAsync(fetchMenu) .thenApply(parse) .thenCombine(pricesFuture, join) .exceptionally(fallback) .thenAccept(show)', size=11.5, fill='ink2')
+f.text(36, 314, 'Each step runs when the one before it finishes, on a pool thread; nobody blocks while waiting.', size=11.5, fill='ink2')
+f.save('a3-executor')

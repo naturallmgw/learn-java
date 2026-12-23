@@ -1,0 +1,680 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Executors and CompletableFuture"
+track: a
+module: a3
+meta: about 70 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Creating a thread for every job is slow and dangerous: a thousand jobs would mean a thousand threads. Real programs hand jobs to an executor, a managed pool of threads, and get back Futures for the results. You'll use ExecutorService and thread pools, Callable and Future, invokeAll, shutting a pool down cleanly, and then CompletableFuture, which lets you chain asynchronous steps with thenApply, thenCompose, allOf and exceptionally. The project is a downloader that fetches pages at once and combines the results."
+next:
+  href: lessons/concurrent-collections/
+  label: "Next: Concurrent collections and atomics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Tasks in, results out
+
+<Fig name="a3-executor" wide caption="You <b>submit</b> tasks to an executor. It keeps them in a queue and runs them on a fixed set of worker threads, reusing each thread for many tasks. Each submit returns a <b>Future</b>, a promise of the result. <b>CompletableFuture</b> goes further: you chain the next steps instead of waiting." />
+
+Three ideas carry this lesson:
+
+1. **Separate the task from the thread.** A task is a piece of work (`Runnable` or `Callable`). A thread is a costly operating-system resource. An executor matches many tasks to a few threads, so you think about work, not threads.
+2. **A Future is a result that isn't ready yet.** `submit` returns at once. Later, `future.get()` gives you the result, waiting if necessary, and rethrows any exception the task threw.
+3. **Compose instead of blocking.** With `CompletableFuture` you say "when this finishes, do that", and combine several results without a thread sitting idle in `get()`.
+
+## <span class="sec-tag">The theory</span>Executors, Callables, Futures and composition
+
+### ExecutorService
+
+```java
+try (ExecutorService pool = Executors.newFixedThreadPool(4)) {   // Java 19+: AutoCloseable
+    Future<Integer> f = pool.submit(() -> countBeans());           // a Callable<Integer>
+    pool.execute(() -> System.out.println("fire and forget"));     // a Runnable
+    System.out.println(f.get());                                   // waits for the result
+}   // close(): no new tasks, waits for running ones to finish
+```
+
+| Factory | Gives |
+|---|---|
+| `newFixedThreadPool(n)` | n threads, an unbounded queue: the everyday choice for CPU work |
+| `newCachedThreadPool()` | creates threads as needed and reuses idle ones; unbounded, so risky under load |
+| `newSingleThreadExecutor()` | one thread: tasks run one at a time, in order |
+| `newScheduledThreadPool(n)` | runs tasks after a delay or periodically |
+| `newVirtualThreadPerTaskExecutor()` | a new virtual thread per task (lesson 4) |
+| `newWorkStealingPool()` | a `ForkJoinPool`, threads steal work from each other |
+
+For CPU-bound work, a pool about the size of `Runtime.getRuntime().availableProcessors()` is right: more threads only fight over the same cores. For work that mostly waits (network, disk), more threads help, which is exactly what virtual threads make cheap.
+
+### Callable and Future
+
+`Runnable.run()` returns nothing and can't throw checked exceptions. `Callable<V>.call()` returns a `V` and may throw `Exception`. Submitting either gives a `Future`:
+
+| Method | Does |
+|---|---|
+| `get()` | waits for the result; throws `ExecutionException` wrapping the task's exception |
+| `get(timeout, unit)` | waits at most that long, then `TimeoutException` |
+| `isDone()` | finished, normally or not |
+| `cancel(true)` | tries to stop it, interrupting the thread if it's running |
+| `state()`, `resultNow()`, `exceptionNow()` | Java 19+: look without waiting |
+
+`invokeAll(tasks)` submits a list and returns the futures once **all** are done, in the same order as the tasks. `invokeAny(tasks)` returns the result of the first one to succeed and cancels the rest.
+
+### Shutting down
+
+A pool's threads aren't daemons, so a pool you forget to shut down keeps the JVM alive after `main` ends. The options:
+
+| Call | Does |
+|---|---|
+| `shutdown()` | accepts no new tasks; queued and running tasks finish |
+| `awaitTermination(t, unit)` | waits for that to happen, at most `t` |
+| `shutdownNow()` | interrupts running tasks and returns the ones that never started |
+| `close()` (Java 19+) | `shutdown()` then wait until done, so try-with-resources works |
+
+### CompletableFuture
+
+`CompletableFuture<T>` is a `Future` you can attach steps to:
+
+| Step | Use when the next step... |
+|---|---|
+| `supplyAsync(supplier, executor)` | starts the chain on a pool thread |
+| `thenApply(fn)` | transforms the result (like `map` on a stream) |
+| `thenCompose(fn)` | starts another async operation that returns a `CompletableFuture` (like `flatMap`) |
+| `thenCombine(other, fn)` | needs this result and another future's |
+| `thenAccept(consumer)` | consumes the result, returns nothing |
+| `exceptionally(fn)` | recovers from an exception with a fallback value |
+| `handle((value, error) -> ...)` | sees either outcome |
+| `allOf(f1, f2, ...)` / `anyOf(...)` | waits for all / the first |
+| `orTimeout(t, unit)`, `completeOnTimeout(v, t, unit)` | fails, or uses a default, if it's too slow |
+| `join()` | like `get()`, but throws an unchecked `CompletionException` |
+
+Without an executor argument, the async steps run on `ForkJoinPool.commonPool()`, which is shared by the whole JVM (parallel streams use it too). For blocking work like network calls, pass your own executor.
+
+<Callout kind="warn">
+An exception in a task submitted with <code>submit</code> doesn't print anything. It's stored in the Future and only appears when someone calls <code>get()</code>. If nobody does, the failure vanishes silently. Always <code>get()</code> or <code>join()</code> your futures, or attach <code>exceptionally</code>/<code>handle</code> to a CompletableFuture.
+</Callout>
+
+## <span class="sec-tag">The code</span>Pools, futures and chains
+
+The work in these programs is simulated with `Thread.sleep`, standing in for a network call or a slow calculation. Results are printed in a fixed order, so the output is the same every run; where timing matters, the program prints a yes or no instead of milliseconds.
+
+A fixed pool of three threads running six tasks. Thread names show the reuse:
+
+<Run title="1. A thread pool reuses its threads">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        Set<String> threadsUsed = ConcurrentHashMap.newKeySet();
+        List<Future<String>> futures = new ArrayList<>();
+        try (ExecutorService pool = Executors.newFixedThreadPool(3)) {
+            for (String drink : List.of("latte", "tea", "mocha", "chai", "espresso", "cocoa")) {
+                futures.add(pool.submit(() -> {
+                    threadsUsed.add(Thread.currentThread().getName());
+                    Thread.sleep(50);                          // brewing
+                    return drink.toUpperCase();
+                }));
+            }
+            System.out.println("submitted 6 tasks; first done yet? " + futures.getFirst().isDone());
+            for (Future<String> f : futures) System.out.println("  " + f.get());
+        }
+        System.out.println("threads used: " + threadsUsed.size() + ", named like " + threadsUsed.iterator().next().replaceAll("\\d", "N"));
+    }
+}
+```
+
+```text
+submitted 6 tasks; first done yet? false
+  LATTE
+  TEA
+  MOCHA
+  CHAI
+  ESPRESSO
+  COCOA
+threads used: 3, named like pool-N-thread-N
+```
+
+</Run>
+
+`submit` returns immediately, before any brewing is done. The `get()` calls then collect the results in the order the tasks were submitted, whatever order they finished in. Six tasks shared three threads.
+
+Exceptions in tasks, timeouts and cancelling:
+
+<Run title="2. ExecutionException, timeouts and cancel">
+
+```java
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        try (ExecutorService pool = Executors.newFixedThreadPool(2)) {
+            Future<Integer> broken = pool.submit(() -> {
+                if (true) throw new IllegalStateException("grinder jammed");
+                return 1;
+            });
+            try {
+                broken.get();
+            } catch (ExecutionException e) {
+                System.out.println("ExecutionException, cause: " + e.getCause());
+            }
+            System.out.println("state: " + broken.state() + ", exceptionNow: " + broken.exceptionNow().getMessage());
+
+            Future<String> slow = pool.submit(() -> {
+                Thread.sleep(5_000);
+                return "finally";
+            });
+            try {
+                slow.get(100, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                System.out.println("gave up waiting after 100 ms");
+            }
+            System.out.println("cancelled: " + slow.cancel(true) + ", state: " + slow.state());
+            try {
+                slow.get();
+            } catch (CancellationException e) {
+                System.out.println("get() on a cancelled future: CancellationException");
+            }
+
+            Future<String> quick = pool.submit(() -> "ready");
+            System.out.println("resultNow after get: " + quick.get() + " / " + quick.resultNow());
+        }
+    }
+}
+```
+
+```text
+ExecutionException, cause: java.lang.IllegalStateException: grinder jammed
+state: FAILED, exceptionNow: grinder jammed
+gave up waiting after 100 ms
+cancelled: true, state: CANCELLED
+get() on a cancelled future: CancellationException
+resultNow after get: ready / ready
+```
+
+</Run>
+
+`invokeAll` and `invokeAny` work on whole lists of `Callable`s:
+
+<Run title="3. invokeAll and invokeAny">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    record Quote(String supplier, int centsPerKg) {}
+
+    static Callable<Quote> ask(String supplier, int cents, int delayMs) {
+        return () -> {
+            Thread.sleep(delayMs);
+            return new Quote(supplier, cents);
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        List<Callable<Quote>> requests = List.of(
+                ask("Hill Farm", 1450, 120), ask("Coastal Beans", 1390, 60), ask("Old Mill", 1520, 30));
+        try (ExecutorService pool = Executors.newFixedThreadPool(3)) {
+            long t0 = System.nanoTime();
+            List<Future<Quote>> all = pool.invokeAll(requests);
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            for (Future<Quote> f : all) System.out.println("  " + f.get());
+            System.out.println("all three in parallel, faster than one after another (210 ms)? " + (ms < 200));
+            Quote cheapest = all.stream().map(Future::resultNow)
+                    .min(Comparator.comparingInt(Quote::centsPerKg)).orElseThrow();
+            System.out.println("cheapest: " + cheapest.supplier());
+
+            Quote first = pool.invokeAny(requests);
+            System.out.println("first to answer: " + first.supplier());
+        }
+    }
+}
+```
+
+```text
+  Quote[supplier=Hill Farm, centsPerKg=1450]
+  Quote[supplier=Coastal Beans, centsPerKg=1390]
+  Quote[supplier=Old Mill, centsPerKg=1520]
+all three in parallel, faster than one after another (210 ms)? true
+cheapest: Coastal Beans
+first to answer: Old Mill
+```
+
+</Run>
+
+`invokeAll` returns the futures in the order of the list, so "Hill Farm" comes first even though it answered last. `invokeAny` returns whichever succeeded first (Old Mill, the fastest) and cancels the others.
+
+A single-thread executor runs tasks one at a time in order, which makes it a simple way to protect something that isn't thread-safe. A scheduled executor runs tasks later:
+
+<Run title="4. Single-thread and scheduled executors">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        List<String> log = new ArrayList<>();                  // not thread-safe on its own
+        try (ExecutorService writer = Executors.newSingleThreadExecutor();
+             ExecutorService many = Executors.newFixedThreadPool(4)) {
+            List<Future<?>> done = new ArrayList<>();
+            for (int i = 1; i <= 100; i++) {
+                int n = i;
+                done.add(many.submit(() -> writer.submit(() -> log.add("order " + n))));
+            }
+            for (Future<?> f : done) f.get();
+        }
+        System.out.println("log entries: " + log.size() + " (every add ran on the one writer thread)");
+
+        try (ScheduledExecutorService timer = Executors.newScheduledThreadPool(1)) {
+            CountDownLatch ticks = new CountDownLatch(3);
+            List<String> heard = Collections.synchronizedList(new ArrayList<>());
+            ScheduledFuture<?> ding = timer.scheduleAtFixedRate(() -> {
+                heard.add("ding");
+                ticks.countDown();
+            }, 0, 20, TimeUnit.MILLISECONDS);
+            ScheduledFuture<String> reminder = timer.schedule(() -> "milk delivery", 30, TimeUnit.MILLISECONDS);
+            ticks.await();
+            System.out.println("reminder: " + reminder.get());
+            ding.cancel(false);
+            System.out.println("heard at least 3 dings: " + (heard.size() >= 3));
+        }
+    }
+}
+```
+
+```text
+log entries: 100 (every add ran on the one writer thread)
+reminder: milk delivery
+heard at least 3 dings: true
+```
+
+</Run>
+
+Now `CompletableFuture`. Each step names what happens next, and nothing waits until the final `join()`:
+
+<Run title="5. CompletableFuture: apply, compose, combine, recover">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static String slow(String value, int ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { throw new RuntimeException(e); }
+        return value;
+    }
+
+    static CompletableFuture<Integer> priceOf(String drink, ExecutorService pool) {
+        return CompletableFuture.supplyAsync(() -> switch (slow(drink, 40)) {
+            case "latte" -> 320;
+            case "tea" -> 220;
+            default -> throw new IllegalArgumentException("no price for " + drink);
+        }, pool);
+    }
+
+    public static void main(String[] args) {
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            CompletableFuture<String> order = CompletableFuture.supplyAsync(() -> slow("latte", 50), pool);
+
+            CompletableFuture<String> shouted = order.thenApply(String::toUpperCase);
+            CompletableFuture<Integer> price = order.thenCompose(d -> priceOf(d, pool));
+            CompletableFuture<String> receipt = shouted.thenCombine(price,
+                    (d, cents) -> d + " " + cents / 100 + "." + String.format("%02d", cents % 100));
+            System.out.println("chain built, nothing has finished? " + !receipt.isDone());
+            System.out.println("receipt: " + receipt.join());
+
+            CompletableFuture<Integer> mystery = priceOf("bubble tea", pool);
+            System.out.println("with exceptionally: " + mystery.exceptionally(e -> -1).join());
+            System.out.println("with handle: " + mystery.handle((v, e) -> e == null ? "price " + v
+                    : "failed because " + e.getCause().getMessage()).join());
+            try {
+                mystery.join();
+            } catch (CompletionException e) {
+                System.out.println("join() throws CompletionException wrapping " + e.getCause().getClass().getSimpleName());
+            }
+
+            CompletableFuture<String> tooSlow = CompletableFuture.supplyAsync(() -> slow("cold brew", 2_000), pool)
+                    .completeOnTimeout("tea instead", 100, TimeUnit.MILLISECONDS);
+            System.out.println("completeOnTimeout: " + tooSlow.join());
+        }
+    }
+}
+```
+
+```text
+chain built, nothing has finished? true
+receipt: LATTE 3.20
+with exceptionally: -1
+with handle: failed because no price for bubble tea
+join() throws CompletionException wrapping IllegalArgumentException
+completeOnTimeout: tea instead
+```
+
+</Run>
+
+`thenApply` takes a plain function; `thenCompose` takes a function that itself returns a `CompletableFuture`, and flattens the result, just as `flatMap` does for streams and Optionals. Using `thenApply` there would give a `CompletableFuture<CompletableFuture<Integer>>`.
+
+`allOf` waits for any number of futures, and the stream of results comes out in the order you list them:
+
+<Run title="6. allOf: many at once">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static int countCups(String branch) {
+        try { Thread.sleep(80); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        return branch.length() * 17;
+    }
+
+    public static void main(String[] args) {
+        List<String> branches = List.of("Dhanmondi", "Gulshan", "Banani", "Uttara", "Mirpur", "Motijheel");
+        try (ExecutorService pool = Executors.newFixedThreadPool(branches.size())) {
+            long t0 = System.nanoTime();
+            List<CompletableFuture<Integer>> counts = branches.stream()
+                    .map(b -> CompletableFuture.supplyAsync(() -> countCups(b), pool))
+                    .toList();
+            CompletableFuture.allOf(counts.toArray(CompletableFuture[]::new)).join();
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+
+            for (int i = 0; i < branches.size(); i++) {
+                System.out.printf("%-10s %4d cups%n", branches.get(i), counts.get(i).join());
+            }
+            int total = counts.stream().mapToInt(CompletableFuture::join).sum();
+            System.out.println("total " + total + "; six 80 ms calls took under 300 ms together? " + (ms < 300));
+        }
+    }
+}
+```
+
+```text
+Dhanmondi   153 cups
+Gulshan     119 cups
+Banani      102 cups
+Uttara      102 cups
+Mirpur      102 cups
+Motijheel   153 cups
+total 731; six 80 ms calls took under 300 ms together? true
+```
+
+</Run>
+
+<Callout kind="core">
+A <code>ThreadPoolExecutor</code> is a <code>BlockingQueue</code> of tasks and a set of worker threads, each running a loop: take a task from the queue, run it, repeat. A <code>FutureTask</code> wraps your <code>Callable</code>, stores the result or exception in a field, and wakes any thread parked in <code>get()</code>. <code>CompletableFuture</code> keeps a stack of dependent steps; when it completes, the thread that completed it runs or schedules each waiting step. No thread is ever blocked just to wait for the chain.
+</Callout>
+
+## <span class="sec-tag">The project</span>A downloader that fetches pages at once
+
+There's no internet behind the Run button, so the "web" here is a small simulated server: each page has a size and a latency, and one page is broken. The downloader fetches all of them through a bounded pool, retries a failure once, gives up on pages that take too long, reports progress, and combines the results into one summary. Change `fetch` to use `HttpClient` (lesson 6) and the rest stays the same.
+
+<Run title="7. Downloader">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    record Page(String url, int bytes, int latencyMs, boolean flaky) {}
+    record Result(String url, String status, int bytes) {}
+
+    static final Map<String, Page> WEB = new LinkedHashMap<>();
+    static {
+        for (Page p : List.of(
+                new Page("/menu", 12_400, 90, false), new Page("/prices", 3_100, 60, false),
+                new Page("/photos", 480_000, 150, false), new Page("/reviews", 22_000, 120, true),
+                new Page("/hours", 900, 40, false), new Page("/careers", 7_700, 3_000, false),
+                new Page("/blog", 64_000, 110, false), new Page("/missing", 0, 30, false))) {
+            WEB.put(p.url(), p);
+        }
+    }
+    static final Map<String, AtomicInteger> attempts = new ConcurrentHashMap<>();
+
+    static int fetch(String url) throws Exception {
+        Page p = WEB.get(url);
+        int attempt = attempts.computeIfAbsent(url, k -> new AtomicInteger()).incrementAndGet();
+        Thread.sleep(p.latencyMs());
+        if (p.bytes() == 0) throw new IllegalStateException("404 not found");
+        if (p.flaky() && attempt == 1) throw new IllegalStateException("connection reset");
+        return p.bytes();
+    }
+
+    static CompletableFuture<Result> download(String url, ExecutorService pool, AtomicInteger finished, int total) {
+        CompletableFuture<Integer> first = CompletableFuture.supplyAsync(() -> call(url), pool);
+        return first
+                .exceptionallyCompose(e -> CompletableFuture.supplyAsync(() -> call(url), pool))   // one retry
+                .thenApply(bytes -> new Result(url, attempts.get(url).get() > 1 ? "ok after retry" : "ok", bytes))
+                .completeOnTimeout(new Result(url, "timed out", 0), 1, TimeUnit.SECONDS)
+                .exceptionally(e -> new Result(url, "failed: " + e.getCause().getMessage(), 0))
+                .whenComplete((r, e) -> finished.incrementAndGet());
+    }
+
+    static int call(String url) {
+        try {
+            return fetch(url);
+        } catch (Exception e) {
+            throw new CompletionException(e);
+        }
+    }
+
+    public static void main(String[] args) {
+        AtomicInteger finished = new AtomicInteger();
+        long t0 = System.nanoTime();
+        List<Result> results;
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            List<CompletableFuture<Result>> all = WEB.keySet().stream()
+                    .map(url -> download(url, pool, finished, WEB.size())).toList();
+            results = CompletableFuture.allOf(all.toArray(CompletableFuture[]::new))
+                    .thenApply(v -> all.stream().map(CompletableFuture::join).toList())
+                    .join();
+            pool.shutdownNow();                       // stop the page that is still sleeping
+        }
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+
+        for (Result r : results) System.out.printf("%-9s %-28s %,8d bytes%n", r.url(), r.status(), r.bytes());
+        long ok = results.stream().filter(r -> r.status().startsWith("ok")).count();
+        int bytes = results.stream().mapToInt(Result::bytes).sum();
+        System.out.printf("%d of %d pages, %,d bytes, %d finished callbacks%n", ok, results.size(), bytes, finished.get());
+        System.out.println("well under the 3.7 s it would take one at a time? " + (ms < 2_000));
+    }
+}
+```
+
+```text
+/menu     ok                             12,400 bytes
+/prices   ok                              3,100 bytes
+/photos   ok                            480,000 bytes
+/reviews  ok after retry                 22,000 bytes
+/hours    ok                                900 bytes
+/careers  timed out                           0 bytes
+/blog     ok                             64,000 bytes
+/missing  failed: 404 not found               0 bytes
+6 of 8 pages, 582,400 bytes, 8 finished callbacks
+well under the 3.7 s it would take one at a time? true
+```
+
+</Run>
+
+What each piece does:
+
+- **A bounded pool of 4** means at most four "connections" at once, however many pages there are. A real crawler limits this to be polite to the server (Capstone 2 builds one).
+- **`exceptionallyCompose` retries.** If the first attempt fails, it starts a second attempt, another `CompletableFuture`. `/reviews` fails once with "connection reset" and succeeds on the retry; `/missing` fails twice and is reported.
+- **`completeOnTimeout`** replaces a page that takes longer than a second with a "timed out" result, so one slow page can't hold up the report. `shutdownNow()` then interrupts the thread still sleeping on `/careers`; without it, closing the pool would wait three seconds for it.
+- **Results stay in URL order** because they're collected from the list of futures, not in the order they finished.
+- **Progress uses an `AtomicInteger`** bumped in `whenComplete`, which runs for every page whether it succeeded or not.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A task submitted with pool.submit(...) throws an exception, and nobody calls get(). What happens?", o:["The program crashes with a stack trace","Nothing visible: the exception is stored in the Future and lost","The pool restarts the task","The exception is printed by the pool thread"], a:1, w:"submit captures the exception in the Future. Only get() (or join, or a handler on a CompletableFuture) reveals it."},
+{q:"You have CPU-heavy work and an 8-core machine. Which pool size makes most sense?", o:["1","About 8","800","Unbounded (newCachedThreadPool)"], a:1, w:"For CPU-bound tasks, more threads than cores just compete for the same cores. Waiting-heavy tasks are different."},
+{q:"invokeAll(tasks) returns futures in which order?", o:["The order they finished","Random","The same order as the tasks list","Fastest first"], a:2, w:"invokeAll keeps the order of the input list and only returns once all tasks are done."},
+{q:"getUser() returns CompletableFuture<User>, and loadOrders(user) returns CompletableFuture<List<Order>>. Which gives CompletableFuture<List<Order>>?", o:["getUser().thenApply(u -> loadOrders(u))","getUser().thenCompose(u -> loadOrders(u))","getUser().thenAccept(u -> loadOrders(u))","getUser().join().loadOrders()"], a:1, w:"thenCompose flattens a function that returns a CompletableFuture. thenApply would nest it."},
+{q:"Why might a program never exit after main returns?", o:["main didn't call System.exit","An ExecutorService was never shut down, and its worker threads aren't daemons","Futures were never cancelled","Too many CompletableFutures"], a:1, w:"Pool threads keep the JVM alive. Use try-with-resources (close) or shutdown()."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Parallel word count
+
+Split a list of eight short texts between a pool of four threads, count the words in each with a `Callable<Integer>`, and add up the results from the futures. Check the total against a single-threaded count.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Parallel word count">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static int words(String s) {
+        String t = s.strip();
+        return t.isEmpty() ? 0 : t.split("\\s+").length;
+    }
+
+    public static void main(String[] args) throws Exception {
+        List<String> texts = List.of("one shot espresso", "a large flat white please", "tea", "",
+                "two lattes and a muffin", "cold brew over ice", "cocoa with extra cream on top", "chai");
+        List<Callable<Integer>> jobs = texts.stream().<Callable<Integer>>map(t -> () -> words(t)).toList();
+        int total = 0;
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            for (Future<Integer> f : pool.invokeAll(jobs)) total += f.get();
+        }
+        int single = texts.stream().mapToInt(Main::words).sum();
+        System.out.println("parallel " + total + ", single " + single + ", same: " + (total == single));
+    }
+}
+```
+
+```text
+parallel 25, single 25, same: true
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fastest weather service
+
+Three simulated weather services answer after 300, 80 and 150 ms with slightly different temperatures for Dhaka. Using `CompletableFuture.anyOf`, print the first answer. Then use `allOf` to print the average of all three.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Weather">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static CompletableFuture<Double> service(double temp, int ms, ExecutorService pool) {
+        return CompletableFuture.supplyAsync(() -> {
+            try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            return temp;
+        }, pool);
+    }
+
+    public static void main(String[] args) {
+        try (ExecutorService pool = Executors.newFixedThreadPool(3)) {
+            List<CompletableFuture<Double>> all = List.of(service(19.5, 300, pool), service(18.9, 80, pool),
+                    service(19.2, 150, pool));
+            Object first = CompletableFuture.anyOf(all.toArray(CompletableFuture[]::new)).join();
+            System.out.println("first answer: " + first + " °C");
+            CompletableFuture.allOf(all.toArray(CompletableFuture[]::new)).join();
+            double avg = all.stream().mapToDouble(CompletableFuture::join).average().orElseThrow();
+            System.out.printf("average of all three: %.2f °C%n", avg);
+        }
+    }
+}
+```
+
+```text
+first answer: 18.9 °C
+average of all three: 19.20 °C
+```
+
+</Run>
+
+`anyOf` returns `CompletableFuture<Object>`, because the futures could hold different types, so the result needs a cast if you want a `Double`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Order pipeline
+
+Model an order as three async steps: `takeOrder(name)` returns the drink, `brew(drink)` returns a cup description, and `serve(cup)` returns the final message. Chain them with `thenCompose` for five customers at once, where brewing "matcha" fails; recover with `exceptionally` to offer a different drink. Print the five messages in customer order.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Order pipeline">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static final Map<String, String> USUAL = Map.of("Mahin", "flat white", "Rafi", "matcha", "Ana", "tea",
+            "Nadia", "mocha", "Tom", "latte");
+
+    static CompletableFuture<String> later(String value, ExecutorService pool) {
+        return CompletableFuture.supplyAsync(() -> value, pool);
+    }
+
+    static CompletableFuture<String> takeOrder(String name, ExecutorService pool) {
+        return later(USUAL.get(name), pool);
+    }
+
+    static CompletableFuture<String> brew(String drink, ExecutorService pool) {
+        return CompletableFuture.supplyAsync(() -> {
+            if (drink.equals("matcha")) throw new IllegalStateException("out of matcha");
+            return "a hot " + drink;
+        }, pool);
+    }
+
+    static CompletableFuture<String> serve(String name, String cup, ExecutorService pool) {
+        return later(name + " gets " + cup, pool);
+    }
+
+    public static void main(String[] args) {
+        try (ExecutorService pool = Executors.newFixedThreadPool(4)) {
+            List<CompletableFuture<String>> orders = USUAL.keySet().stream().sorted()
+                    .map(name -> takeOrder(name, pool)
+                            .thenCompose(d -> brew(d, pool))
+                            .exceptionally(e -> "a green tea (" + e.getCause().getMessage() + ")")
+                            .thenCompose(cup -> serve(name, cup, pool)))
+                    .toList();
+            orders.forEach(o -> System.out.println(o.join()));
+        }
+    }
+}
+```
+
+```text
+Ana gets a hot tea
+Mahin gets a hot flat white
+Nadia gets a hot mocha
+Rafi gets a green tea (out of matcha)
+Tom gets a hot latte
+```
+
+</Run>
+
+</details>
+</div>
