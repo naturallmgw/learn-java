@@ -575,6 +575,8 @@ Java threads already running:
 options: []
 ```
 
+</Run>
+
 Read it with care: the management API this program uses is itself big, so asking the question loaded about 350 extra classes and took 30 ms. The logs above are the honest numbers for Hello. The rest is real, though. Without being asked, the JVM chose **G1** as the collector and a maximum heap of about a quarter of the machine's 16 GB. This process of picking settings from the hardware is called **ergonomics**, and `-XX:+PrintFlagsFinal` shows its choices marked `{ergonomic}`:
 
 ```shell
