@@ -1,0 +1,561 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Modules"
+track: l
+module: l12
+meta: about 60 minutes · 4 programs · a two-module project · 5-question quiz · 3 exercises
+lede: "Packages organise classes, but they can't stop another package from using your internals. The Java Platform Module System can: a module states which modules it needs and which of its packages others may use, and the JVM enforces it. You'll write module-info.java files, see strong encapsulation stop an import, learn the difference between the module path and the classpath, inspect the JDK's own 69 modules, and use jlink to build a small runtime that contains only what your app needs."
+next:
+  href: lessons/threads/
+  label: "Next: Threads"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Walls around packages
+
+<Fig name="l12-modules" wide caption="A <b>module</b> is a set of packages with a <code>module-info.java</code> that lists what it <b>requires</b> and what it <b>exports</b>. Packages it doesn't export are invisible to other modules, even if their classes are <code>public</code>." />
+
+Three ideas carry this lesson:
+
+1. **`public` isn't public enough to mean "anyone".** Before modules, any public class in any JAR could be used by anyone, so "internal" packages were internal only by politeness. In a module, a public class in an unexported package can't be used from outside. That's called **strong encapsulation**.
+2. **Dependencies are declared and checked.** A module says `requires cafe.menu;`. If that module is missing at start-up, the JVM refuses to run, instead of failing an hour later with `NoClassDefFoundError`.
+3. **The JDK itself is modules.** Java 9 split the old monolithic runtime into 69 modules, with `java.base` at the bottom. `jlink` can assemble just the ones your app uses into a runtime of its own.
+
+## <span class="sec-tag">The theory</span>module-info.java, the module path and jlink
+
+### Declaring a module
+
+A module is a directory (or JAR) whose root contains `module-info.java`:
+
+```java
+module cafe.menu {
+    exports cafe.menu;                  // other modules may use this package
+    // cafe.menu.internal is not exported: invisible outside
+}
+```
+
+```java
+module cafe.app {
+    requires cafe.menu;                 // I need this module
+    requires java.logging;              // and this JDK module
+}
+```
+
+Module names follow the reverse-domain style of packages (`com.example.billing`), and by convention match the main package. Every module implicitly `requires java.base`, which holds `java.lang`, `java.util`, `java.io` and the rest of the core.
+
+### The directives
+
+| Directive | Means |
+|---|---|
+| `requires M;` | this module reads module M and can use its exported packages |
+| `requires transitive M;` | ...and anyone who requires me gets M too (use when M's types appear in your API) |
+| `requires static M;` | needed at compile time, optional at run time |
+| `exports p;` | package p is usable by every module that reads this one |
+| `exports p to M1, M2;` | only those modules may use p (a "qualified export") |
+| `opens p;` | p is open to **deep reflection** at run time (private members too) |
+| `open module M { }` | every package is open for reflection |
+| `uses S;` / `provides S with Impl;` | service loading: plug-in implementations found at run time |
+
+`exports` is about compiling against and calling public members. `opens` is about reflection: a framework like Jackson or Hibernate that reads your private fields needs your package opened to it, which is why you'll see `opens com.example.model to com.fasterxml.jackson.databind;` in real projects.
+
+### Module path vs classpath
+
+| | Classpath (`-cp`) | Module path (`-p`) |
+|---|---|---|
+| Unit | loose classes and JARs | modules (JARs with `module-info.class`) |
+| Dependencies | none declared; missing class found at first use | `requires`, checked at start-up |
+| Encapsulation | every public class is visible | only exported packages |
+| Two JARs with the same package | silently merged, first one wins | error: split package |
+
+Code on the classpath all lives in one **unnamed module**, which reads every module and exports everything. That's how pre-module programs, and the Run button's one-file programs, still work. A plain JAR (no `module-info`) placed on the module path becomes an **automatic module**, named after the JAR, which exports everything: a bridge for libraries that haven't been modularised yet.
+
+### The JDK's own modules
+
+`java --list-modules` shows them: `java.base`, `java.sql`, `java.net.http`, `java.desktop` (Swing and AWT), `java.logging`, `jdk.httpserver`, `jdk.jshell` and so on. The JDK's own internals such as `sun.misc` and `jdk.internal.*` are not exported, which is why since Java 16-17 libraries can no longer reach into JDK private fields without being granted `--add-opens` on the command line.
+
+### Commands
+
+```shell
+javac -d out --module-source-path src -m cafe.app,cafe.menu   # compile several modules
+java --module-path out -m cafe.app/cafe.app.Main             # run: -m module/mainclass
+jar --create --file mods/app.jar --main-class cafe.app.Main -C out/cafe.app .
+java -p mods -m cafe.app                                      # main class from the JAR
+jdeps --module-path mods -s mods/app.jar                      # who needs whom
+jlink --module-path mods --add-modules cafe.app --output rt   # a custom runtime
+```
+
+### jlink
+
+`jlink` builds a directory with a `bin/java`, the JVM, and only the modules your app requires (directly and transitively). Ship that directory and the user needs no Java installed. With `--launcher name=module` it adds a start script, and `--strip-debug --compress zip-9 --no-header-files --no-man-pages` make it smaller. It only works when every module in the app is a real module; Tools 6 shows `jpackage`, which turns such an image into an installer.
+
+<Callout kind="note">
+Most applications today still run on the classpath, and Maven and Gradle handle both. You'll meet modules in three places even so: when a library you use is modular, when you build a small runtime with jlink, and in error messages about encapsulation like <code>module java.base does not "opens java.lang" to unnamed module</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Asking the module system about itself
+
+A one-file program runs in the unnamed module. From there you can still look at the named modules of the JDK:
+
+<Run title="1. Which module am I in?">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Module mine = Main.class.getModule();
+        System.out.println("Main's module is named? " + mine.isNamed() + " (" + mine.getName() + ")");
+
+        for (Class<?> c : List.of(String.class, java.util.logging.Logger.class, java.sql.Connection.class,
+                java.net.http.HttpClient.class)) {
+            System.out.printf("%-22s lives in %s%n", c.getSimpleName(), c.getModule().getName());
+        }
+
+        Set<String> names = new TreeSet<>();
+        for (Module m : ModuleLayer.boot().modules()) names.add(m.getName());
+        System.out.println("modules in the boot layer: " + names.size());
+        System.out.println("java.* modules: " + names.stream().filter(n -> n.startsWith("java.")).count()
+                + ", jdk.* modules: " + names.stream().filter(n -> n.startsWith("jdk.")).count());
+    }
+}
+```
+
+```text
+Main's module is named? false (null)
+String                 lives in java.base
+Logger                 lives in java.logging
+Connection             lives in java.sql
+HttpClient             lives in java.net.http
+modules in the boot layer: 61
+java.* modules: 21, jdk.* modules: 40
+```
+
+</Run>
+
+A program on the classpath gets a boot layer with every JDK module that exports an API, 61 of them here (the exact count depends on the JDK build, so the Run button may show a different number). A jlink-built runtime has only the ones it needs, which you'll see in the project.
+
+Every module carries a descriptor, the compiled `module-info.class`, that you can read at run time:
+
+<Run title="2. Reading a module descriptor">
+
+```java
+import java.lang.module.ModuleDescriptor;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        for (String name : List.of("java.sql", "java.net.http", "java.logging")) {
+            ModuleDescriptor d = ModuleLayer.boot().findModule(name).orElseThrow().getDescriptor();
+            System.out.println("module " + d.name());
+            d.requires().stream()
+                    .map(r -> "  requires " + (r.modifiers().isEmpty() ? "" : r.modifiers() + " ") + r.name())
+                    .sorted().forEach(System.out::println);
+            d.exports().stream()
+                    .map(e -> "  exports " + e.source() + (e.isQualified() ? " to " + e.targets() : ""))
+                    .sorted().forEach(System.out::println);
+        }
+        ModuleDescriptor base = String.class.getModule().getDescriptor();
+        System.out.println("java.base exports " + base.exports().stream().filter(e -> !e.isQualified()).count()
+                + " packages to everyone and " + base.exports().stream().filter(e -> e.isQualified()).count()
+                + " only to chosen modules");
+        System.out.println("java.base's packages in total: " + base.packages().size());
+    }
+}
+```
+
+```text
+module java.sql
+  requires [MANDATED] java.base
+  requires [TRANSITIVE] java.logging
+  requires [TRANSITIVE] java.transaction.xa
+  requires [TRANSITIVE] java.xml
+  exports java.sql
+  exports javax.sql
+module java.net.http
+  requires [MANDATED] java.base
+  exports java.net.http
+module java.logging
+  requires [MANDATED] java.base
+  exports java.util.logging
+java.base exports 58 packages to everyone and 57 only to chosen modules
+java.base's packages in total: 197
+```
+
+</Run>
+
+`java.sql` *requires transitive* `java.logging` and `java.xml`, because classes in its API mention them; anyone who requires `java.sql` can use those too without asking. And `java.base` has nearly two hundred packages but exports only 58 of them to everyone; many of the rest are exported only to specific JDK modules, and the remainder are fully internal.
+
+Strong encapsulation at run time: reflection into a package that isn't open fails, even for a `public` class.
+
+<Run title="3. Exported isn't the same as open">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        Module base = Object.class.getModule();
+        Module me = Main.class.getModule();
+        System.out.println("java.lang exported to me?   " + base.isExported("java.lang", me));
+        System.out.println("java.lang open to me?       " + base.isOpen("java.lang", me));
+        System.out.println("jdk.internal.misc exported? " + base.isExported("jdk.internal.misc", me));
+
+        Method m = String.class.getMethod("toUpperCase");
+        System.out.println("public method works: " + m.invoke("latte"));
+
+        try {
+            Field f = ArrayList.class.getDeclaredField("elementData");
+            f.setAccessible(true);
+            System.out.println("opened ArrayList's private field");
+        } catch (InaccessibleObjectException e) {
+            System.out.println("private field refused: java.base does not open java.util to the unnamed module");
+        }
+
+        try {
+            Class.forName("jdk.internal.misc.Unsafe").getMethod("getUnsafe").invoke(null);
+        } catch (IllegalAccessException e) {
+            System.out.println("internal class refused: " + e.getClass().getSimpleName());
+        }
+    }
+}
+```
+
+```text
+java.lang exported to me?   true
+java.lang open to me?       false
+jdk.internal.misc exported? false
+public method works: LATTE
+private field refused: java.base does not open java.util to the unnamed module
+internal class refused: IllegalAccessException
+```
+
+</Run>
+
+`java.lang` is exported (you can call its public methods) but not *open* (you can't reflect into private fields). `jdk.internal.misc` isn't exported at all, so even its public methods are off limits. Running with `--add-opens java.base/java.util=ALL-UNNAMED` would let the field access through; old libraries ask for such flags, and each one is a crack in the wall you're choosing to open.
+
+Services are the module system's plug-in mechanism. On the classpath the JDK uses the same `ServiceLoader` to find implementations, such as the charsets it supports:
+
+<Run title="4. ServiceLoader finds implementations">
+
+```java
+import java.nio.charset.spi.CharsetProvider;
+import java.util.*;
+
+public class Main {
+    interface Greeting {
+        String hello(String name);
+    }
+
+    public static void main(String[] args) {
+        // A one-file program has no module-info or META-INF/services, so this finds nothing:
+        long found = ServiceLoader.load(Greeting.class).stream().count();
+        System.out.println("Greeting implementations found: " + found);
+
+        // JDK modules declare their own providers with 'provides ... with ...':
+        Optional<Module> charsets = ModuleLayer.boot().findModule("jdk.charsets");
+        charsets.ifPresent(m -> System.out.println("jdk.charsets provides "
+                + m.getDescriptor().provides().stream().map(p -> p.service().replaceAll(".*\\.", "")).toList()));
+        System.out.println("charsets available: " + java.nio.charset.Charset.availableCharsets().size());
+        System.out.println("interface used: " + CharsetProvider.class.getSimpleName());
+    }
+}
+```
+
+```text
+Greeting implementations found: 0
+jdk.charsets provides [CharsetProvider]
+charsets available: 173
+interface used: CharsetProvider
+```
+
+</Run>
+
+In a modular app, a module that offers an implementation says `provides com.cafe.Greeting with com.cafe.FriendlyGreeting;`, the module that uses it says `uses com.cafe.Greeting;`, and `ServiceLoader.load(Greeting.class)` finds every provider on the module path, with neither side knowing the other's classes.
+
+## <span class="sec-tag">The project</span>Two modules and a custom runtime
+
+The app from the figure: a `cafe.menu` module with a public `Menu` API and a hidden `internal` package, and a `cafe.app` module that uses it. All of this was run with JDK 25; the output is real, trimmed only of timestamps where marked.
+
+```text
+src/
+├── cafe.menu/
+│   ├── module-info.java
+│   └── cafe/menu/
+│       ├── Menu.java
+│       └── internal/PriceTable.java
+└── cafe.app/
+    ├── module-info.java
+    └── cafe/app/Main.java
+```
+
+```java
+// src/cafe.menu/module-info.java
+module cafe.menu {
+    exports cafe.menu;
+}
+
+// src/cafe.menu/cafe/menu/Menu.java
+package cafe.menu;
+
+import cafe.menu.internal.PriceTable;
+import java.util.List;
+
+public final class Menu {
+    public static List<String> drinks() { return PriceTable.names(); }
+    public static int priceOf(String drink) { return PriceTable.cents(drink); }
+}
+
+// src/cafe.menu/cafe/menu/internal/PriceTable.java
+package cafe.menu.internal;
+
+import java.util.List;
+import java.util.Map;
+
+public final class PriceTable {
+    private static final Map<String, Integer> PRICES = Map.of("espresso", 250, "latte", 320, "tea", 220);
+
+    public static List<String> names() { return PRICES.keySet().stream().sorted().toList(); }
+
+    public static int cents(String drink) {
+        Integer c = PRICES.get(drink);
+        if (c == null) throw new IllegalArgumentException("not on the menu: " + drink);
+        return c;
+    }
+}
+```
+
+```java
+// src/cafe.app/module-info.java
+module cafe.app {
+    requires cafe.menu;
+    requires java.logging;
+}
+
+// src/cafe.app/cafe/app/Main.java
+package cafe.app;
+
+import cafe.menu.Menu;
+import java.util.logging.Logger;
+
+public class Main {
+    private static final Logger LOG = Logger.getLogger("cafe");
+
+    public static void main(String[] args) {
+        LOG.info("till starting");
+        for (String d : Menu.drinks()) {
+            System.out.printf("%-10s %d.%02d%n", d, Menu.priceOf(d) / 100, Menu.priceOf(d) % 100);
+        }
+        System.out.println("running in module " + Main.class.getModule().getName());
+        System.out.println("Menu lives in " + Menu.class.getModule().getName());
+    }
+}
+```
+
+**Compile and run** both modules in one go:
+
+```shell
+$ javac -d out --module-source-path src -m cafe.app,cafe.menu
+$ java --module-path out -m cafe.app/cafe.app.Main
+Dec 23, 2026 9:19:34 PM cafe.app.Main main
+INFO: till starting
+espresso   2.50
+latte      3.20
+tea        2.20
+running in module cafe.app
+Menu lives in cafe.menu
+```
+
+**Strong encapsulation.** Add `import cafe.menu.internal.PriceTable;` to `Main.java`, and `PriceTable` is public, but:
+
+```shell
+$ javac -d out --module-source-path src -m cafe.app,cafe.menu
+src/cafe.app/cafe/app/Main.java:4: error: package cafe.menu.internal is not visible
+import cafe.menu.internal.PriceTable;
+                ^
+  (package cafe.menu.internal is declared in module cafe.menu, which does not export it)
+1 error
+```
+
+**Package them as modular JARs.** The app JAR records its main class, so `-m cafe.app` is enough to run it:
+
+```shell
+$ jar --create --file mods/cafe.menu.jar -C out/cafe.menu .
+$ jar --create --file mods/cafe.app.jar --main-class cafe.app.Main -C out/cafe.app .
+$ java -p mods -m cafe.app
+...
+running in module cafe.app
+Menu lives in cafe.menu
+$ jar --describe-module --file mods/cafe.app.jar
+cafe.app jar:file:///tmp/me/cafe/mods/cafe.app.jar!/module-info.class
+requires cafe.menu
+requires java.base mandated
+requires java.logging
+contains cafe.app
+main-class cafe.app.Main
+$ jdeps --module-path mods -s mods/cafe.app.jar mods/cafe.menu.jar
+cafe.app -> cafe.menu
+cafe.app -> java.base
+cafe.app -> java.logging
+cafe.menu -> java.base
+```
+
+**Build a custom runtime with jlink.** It follows the `requires` graph from `cafe.app` and includes exactly four modules:
+
+```shell
+$ jlink --module-path mods --add-modules cafe.app --launcher cafe=cafe.app \
+        --output cafe-runtime --strip-debug --no-header-files --no-man-pages --compress zip-9
+$ cafe-runtime/bin/java --list-modules
+cafe.app
+cafe.menu
+java.base@25.0.5.1
+java.logging@25.0.5.1
+$ cafe-runtime/bin/cafe
+...
+running in module cafe.app
+Menu lives in cafe.menu
+$ du -sh cafe-runtime /usr/lib/jvm/java-25-openjdk-amd64
+42M     cafe-runtime
+330M    /usr/lib/jvm/java-25-openjdk-amd64
+```
+
+The whole JDK is 330 MB with 69 modules, compilers and tools. The custom runtime is 42 MB, and most of that is the JVM itself (`libjvm.so`); the four modules' class data is 12 MB compressed. A user can unzip it and run `bin/cafe` with no Java installed.
+
+**The classpath still works.** Put both output folders on the classpath and the `module-info` files are ignored: everything joins the unnamed module, and nothing stops `Main` from importing `PriceTable`.
+
+```shell
+$ java -cp out/cafe.app:out/cafe.menu cafe.app.Main
+...
+running in module null
+Menu lives in null
+```
+
+That's the trade the module system offers: declare your boundaries, and the compiler, the JVM and jlink all hold you to them.
+
+<Callout kind="core">
+At start-up the JVM performs <b>resolution</b>: starting from the root module, it follows every <code>requires</code> and builds a graph of modules (a <i>configuration</i>), checking that each one is found exactly once and that no two modules contain the same package. Only then does it create the boot layer and run <code>main</code>. That's why a missing module is reported before your program prints anything, and why split packages are an error.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Module cafe.menu exports cafe.menu but not cafe.menu.internal. Can a class in module cafe.app import public class cafe.menu.internal.PriceTable?", o:["Yes, it's public","No: an unexported package is invisible to other modules, public or not","Only with requires transitive","Only at run time"], a:1, w:"Strong encapsulation: only exported packages are accessible, and javac reports the package as not visible."},
+{q:"What does opens p allow that exports p doesn't?", o:["Compiling against p","Deep reflection on p, including private members, at run time","Using p from the classpath","Nothing"], a:1, w:"exports gives access to public types and members. opens allows reflection on everything, which frameworks that read private fields need."},
+{q:"Where does code on the classpath live in the module system?", o:["In java.base","In the unnamed module, which reads every module","Nowhere: it can't run","In an automatic module named after the class"], a:1, w:"The unnamed module is how pre-module code keeps working."},
+{q:"java.sql has requires transitive java.logging. What does that mean for a module that requires java.sql?", o:["Nothing","It can also use java.logging's exported packages without requiring it","It must also require java.logging","java.logging is loaded lazily"], a:1, w:"transitive passes the dependency on, because java.sql's API mentions java.logging types."},
+{q:"What does jlink produce?", o:["A JAR file","A native executable","A runtime image containing the JVM and only the modules the app needs","An installer"], a:2, w:"jlink assembles a self-contained runtime directory. jpackage can turn such an image into an installer."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Who needs whom?
+
+Using `ModuleLayer.boot()`, print how many boot-layer modules require `java.sql`, and list (sorted) the modules that require `java.desktop`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reverse dependencies">
+
+```java
+import java.util.*;
+
+public class Main {
+    static List<String> requiring(String target) {
+        return ModuleLayer.boot().modules().stream()
+                .filter(m -> m.getDescriptor().requires().stream().anyMatch(r -> r.name().equals(target)))
+                .map(Module::getName).sorted().toList();
+    }
+
+    public static void main(String[] args) {
+        System.out.println("modules requiring java.sql: " + requiring("java.sql").size());
+        System.out.println("modules requiring java.desktop: " + requiring("java.desktop"));
+    }
+}
+```
+
+```text
+modules requiring java.sql: 1
+modules requiring java.desktop: [jdk.accessibility, jdk.editpad, jdk.jconsole, jdk.jpackage, jdk.unsupported.desktop]
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Write the module-info
+
+A project has three modules: `shop.model` (packages `shop.model` and `shop.model.util`, only the first for others), `shop.data` (package `shop.data`, uses `java.sql`, and its public methods return `java.sql.Connection`), and `shop.app` (uses both). Jackson must read the private fields of `shop.model`. Write the three `module-info.java` files.
+
+<details>
+<summary>Show a solution</summary>
+
+```java
+module shop.model {
+    exports shop.model;
+    opens shop.model to com.fasterxml.jackson.databind;   // reflection for JSON
+}
+
+module shop.data {
+    requires transitive java.sql;      // Connection appears in shop.data's API
+    requires shop.model;
+    exports shop.data;
+}
+
+module shop.app {
+    requires shop.data;                // brings java.sql along, transitively
+    requires shop.model;
+}
+```
+
+`shop.model.util` is neither exported nor opened, so it stays internal. `requires transitive java.sql` in `shop.data` means `shop.app` can use `Connection` without requiring `java.sql` itself. In a real build Jackson's own module would also need to be on the module path.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Exported or open?
+
+For each of `java.util`, `java.lang.invoke`, `sun.nio.ch` and `jdk.internal.vm` in `java.base`, print whether it's exported to the unnamed module and whether it's open to it, in a small table.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Exported or open">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Module base = Object.class.getModule();
+        Module me = Main.class.getModule();
+        System.out.printf("%-20s %-9s %s%n", "package", "exported", "open");
+        for (String p : List.of("java.util", "java.lang.invoke", "sun.nio.ch", "jdk.internal.vm")) {
+            System.out.printf("%-20s %-9s %s%n", p, base.isExported(p, me), base.isOpen(p, me));
+        }
+    }
+}
+```
+
+```text
+package              exported  open
+java.util            true      false
+java.lang.invoke     true      false
+sun.nio.ch           false     false
+jdk.internal.vm      false     false
+```
+
+</Run>
+
+</details>
+</div>
