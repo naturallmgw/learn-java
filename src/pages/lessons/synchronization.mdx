@@ -1,0 +1,777 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Synchronization and the memory model"
+track: a
+module: a2
+meta: about 70 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "The last lesson ended with two threads losing updates to a shared counter. This one fixes it, and explains why the fix works. You'll use synchronized methods and blocks, learn what an intrinsic lock is, see why volatile is about visibility and not atomicity, meet the happens-before rules of the Java memory model, use ReentrantLock and Condition, watch a deadlock happen and learn the rule that prevents it, and see the old wait and notify. The project is a bank transfer that never deadlocks."
+next:
+  href: lessons/concurrent-collections/
+  label: "Next: Concurrent collections and atomics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One at a time, and everyone sees the result
+
+<Fig name="a2-locks" wide caption="A lock does two jobs. It makes threads take turns in a <b>critical section</b>, and its release <b>happens-before</b> the next acquire, so whatever thread A wrote inside the lock is visible to thread B inside the same lock. Two threads that each hold one lock and wait for the other's are <b>deadlocked</b>." />
+
+Three ideas carry this lesson:
+
+1. **Mutual exclusion stops lost updates.** `count++` is a read, an add and a write. If only one thread at a time can run it, no update is lost. `synchronized` gives you that with one keyword.
+2. **Visibility is a separate problem.** Without synchronization, a thread may never see another thread's write: the value can sit in a CPU cache or a register, or the JIT may move the read out of a loop. Locks and `volatile` create **happens-before** edges that guarantee the write is seen.
+3. **Locks can deadlock.** Two threads, two locks, opposite order: each waits forever for the other. The cure is a rule, not luck: always acquire locks in one global order.
+
+## <span class="sec-tag">The theory</span>Locks, visibility and the Java memory model
+
+### synchronized
+
+Every Java object has an **intrinsic lock** (also called a monitor). `synchronized` takes it:
+
+```java
+synchronized (account) {          // wait until no other thread holds account's lock
+    account.balance -= 30;        // only one thread at a time runs this block
+}                                 // released here, even if an exception is thrown
+
+synchronized void deposit(int c) { ... }          // the lock of 'this'
+static synchronized void audit() { ... }          // the lock of the Class object
+```
+
+Locks are **reentrant**: a thread that holds a lock can enter another block on the same lock (a synchronized method calling another synchronized method on the same object) without blocking itself.
+
+Every piece of code that reads or writes the shared data must use the *same* lock. Synchronizing the writer but not the reader, or using two different lock objects, protects nothing.
+
+### The Java memory model in four rules
+
+The Java Memory Model (JMM) defines when one thread's write is guaranteed to be visible to another. It does so with **happens-before** edges. If action A happens-before action B, B sees A's effects. The important edges:
+
+| Rule | Edge |
+|---|---|
+| Program order | each action in a thread happens-before the next action in that same thread |
+| Monitor lock | releasing a lock happens-before every later acquire of the same lock |
+| volatile | a write to a volatile field happens-before every later read of that field |
+| Thread start and join | `t.start()` happens-before everything in `t`; everything in `t` happens-before `t.join()` returns |
+
+Happens-before is transitive. Without any such edge between a write and a read, there's a **data race**, and the read may see an old value, the new value, or (for `long` and `double`) half of each. The compiler, the JIT and the CPU are all allowed to reorder instructions as long as a single thread can't tell; only these edges stop the reordering from being visible to other threads.
+
+### volatile
+
+```java
+private volatile boolean running = true;    // writes are seen by every thread at once
+```
+
+`volatile` guarantees visibility and ordering for that one field, and makes reads and writes of `long` and `double` atomic. It does **not** make `count++` atomic: two threads can still read the same value and both write back value + 1. Use it for flags and for publishing an immutable object; use a lock or an atomic class (lesson 5) for anything read-modify-write.
+
+### ReentrantLock and Condition
+
+`java.util.concurrent.locks.ReentrantLock` does what `synchronized` does, plus:
+
+| Feature | Call |
+|---|---|
+| Try without waiting | `lock.tryLock()` |
+| Try with a timeout | `lock.tryLock(1, TimeUnit.SECONDS)` |
+| Interruptible wait | `lock.lockInterruptibly()` |
+| Fair ordering (longest waiter first) | `new ReentrantLock(true)` |
+| Several wait queues | `lock.newCondition()` |
+
+It doesn't unlock itself, so always write:
+
+```java
+lock.lock();
+try {
+    // critical section
+} finally {
+    lock.unlock();
+}
+```
+
+A `Condition` lets a thread wait inside the lock until some state changes: `notEmpty.await()` releases the lock and sleeps; another thread calls `notEmpty.signal()` after adding an item. Always wait in a `while` loop that re-checks the state, because a thread can wake up spuriously or find that someone else got there first.
+
+### wait and notify
+
+Before `java.util.concurrent` (Java 5), the same pattern used `Object.wait()` and `notifyAll()` inside `synchronized`. You'll see it in older code; new code should prefer `BlockingQueue` (lesson 5), `Condition`, or higher-level tools.
+
+### Deadlock
+
+Deadlock needs four things at once: exclusive locks, holding one lock while waiting for another, no forced release, and a cycle of waiting. Break any one and it can't happen. The practical rule is to **break the cycle with a lock order**: give every lock a rank (an account id, say) and always take the lower-ranked lock first. Or avoid holding two locks at all, or use `tryLock` with a timeout and back off.
+
+### synchronized and virtual threads
+
+Since JDK 24 (JEP 491), a virtual thread that blocks inside `synchronized` no longer pins its carrier thread, so `synchronized` is fine with virtual threads too (lesson 4). On Java 21 to 23, `ReentrantLock` was the recommended choice for code that blocks while holding a lock on a virtual thread.
+
+<Callout kind="warn">
+Never synchronize on a <code>String</code> literal, a boxed number or a class you don't own. <code>"lock"</code> is interned and shared with every other piece of code that uses the same literal, and <code>Integer.valueOf(1)</code> is cached. Lock on a private final object made for the purpose: <code>private final Object lock = new Object();</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Locking, signalling and deadlock
+
+The lost-update race from the last lesson, fixed three ways. Each version runs 4 threads that each add 250,000, so the right answer is 1,000,000:
+
+<Run title="1. synchronized fixes lost updates">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class UnsafeCounter {
+        int count;
+        void add() { count++; }
+    }
+
+    static class SyncMethodCounter {
+        private int count;
+        synchronized void add() { count++; }
+        synchronized int get() { return count; }
+    }
+
+    static class SyncBlockCounter {
+        private final Object lock = new Object();
+        private int count;
+        void add() {
+            synchronized (lock) { count++; }
+        }
+        int get() {
+            synchronized (lock) { return count; }
+        }
+    }
+
+    static void hammer(Runnable add) throws InterruptedException {
+        List<Thread> threads = new ArrayList<>();
+        for (int t = 0; t < 4; t++) {
+            Thread th = new Thread(() -> { for (int i = 0; i < 250_000; i++) add.run(); });
+            threads.add(th);
+            th.start();
+        }
+        for (Thread th : threads) th.join();
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        SyncMethodCounter a = new SyncMethodCounter();
+        hammer(a::add);
+        System.out.println("synchronized method: " + a.get());
+
+        SyncBlockCounter b = new SyncBlockCounter();
+        hammer(b::add);
+        System.out.println("synchronized block:  " + b.get());
+
+        UnsafeCounter c = new UnsafeCounter();
+        hammer(c::add);
+        System.out.println("no lock: correct? " + (c.count == 1_000_000));
+    }
+}
+```
+
+```text
+synchronized method: 1000000
+synchronized block:  1000000
+no lock: correct? false
+```
+
+</Run>
+
+The unsafe counter almost always loses updates (its exact total changes every run, so the program only prints whether it was right). The two synchronized versions always give exactly 1,000,000. `get()` is synchronized too: reading without the lock would be a data race, even though here `join()` happens to give the main thread a happens-before edge after all the workers finish.
+
+Visibility without atomicity: a `volatile` flag stops a busy thread, and a `volatile` counter still loses updates.
+
+<Run title="2. volatile: visible, but not atomic">
+
+```java
+public class Main {
+    static volatile boolean running = true;
+    static volatile int volatileCount;
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread spinner = new Thread(() -> {
+            long spins = 0;
+            while (running) spins++;          // re-reads the volatile field every time
+            System.out.println("spinner saw running = false and stopped");
+        });
+        spinner.start();
+        Thread.sleep(50);
+        running = false;                      // the write is guaranteed to become visible
+        spinner.join();
+
+        Thread[] ts = new Thread[4];
+        for (int t = 0; t < ts.length; t++) {
+            ts[t] = new Thread(() -> { for (int i = 0; i < 250_000; i++) volatileCount++; });
+            ts[t].start();
+        }
+        for (Thread t : ts) t.join();
+        System.out.println("volatile counter is 1,000,000? " + (volatileCount == 1_000_000));
+    }
+}
+```
+
+```text
+spinner saw running = false and stopped
+volatile counter is 1,000,000? false
+```
+
+</Run>
+
+Take `volatile` off `running` and, on HotSpot, the spinner very often never stops: the JIT is allowed to read the field once and turn the loop into `while (true)`, because nothing in the loop tells it another thread may change the value. `volatile` forbids that. But `volatileCount++` is still read, add, write, so two threads can both read 41 and both write 42.
+
+`ReentrantLock` with `tryLock`: don't wait forever if the lock is busy.
+
+<Run title="3. ReentrantLock and tryLock">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.locks.*;
+
+public class Main {
+    static final ReentrantLock espressoMachine = new ReentrantLock();
+
+    static void brew(String who) {
+        if (espressoMachine.tryLock()) {
+            try {
+                System.out.println(who + " got the machine");
+            } finally {
+                espressoMachine.unlock();
+            }
+        } else {
+            System.out.println(who + " found it busy and made tea instead");
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        CountDownLatch holding = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(1);
+        Thread rafi = new Thread(() -> {
+            espressoMachine.lock();
+            try {
+                System.out.println("Rafi is using the machine");
+                holding.countDown();
+                done.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                espressoMachine.unlock();
+            }
+        });
+        rafi.start();
+        holding.await();
+
+        brew("Ana");
+        System.out.println("held by another thread? " + espressoMachine.isLocked()
+                + ", by me? " + espressoMachine.isHeldByCurrentThread());
+        boolean waited = espressoMachine.tryLock(100, TimeUnit.MILLISECONDS);
+        System.out.println("Nadia waited 100 ms and got it? " + waited);
+
+        done.countDown();
+        rafi.join();
+        brew("Tom");
+
+        espressoMachine.lock();
+        espressoMachine.lock();                  // reentrant: same thread, no deadlock
+        System.out.println("hold count after locking twice: " + espressoMachine.getHoldCount());
+        espressoMachine.unlock();
+        espressoMachine.unlock();
+    }
+}
+```
+
+```text
+Rafi is using the machine
+Ana found it busy and made tea instead
+held by another thread? true, by me? false
+Nadia waited 100 ms and got it? false
+Tom got the machine
+hold count after locking twice: 2
+```
+
+</Run>
+
+The two latches make the timing exact: Ana only tries after Rafi definitely holds the lock, and Rafi only lets go after the main thread says so. You'll meet `CountDownLatch` properly in lesson 5.
+
+A bounded buffer with a lock and two conditions, the classic producer and consumer:
+
+<Run title="4. Condition: wait until there's room, wait until there's a cup">
+
+```java
+import java.util.*;
+import java.util.concurrent.locks.*;
+
+public class Main {
+    static class CupShelf {
+        private final Deque<String> cups = new ArrayDeque<>();
+        private final int capacity;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Condition notFull = lock.newCondition();
+        private final Condition notEmpty = lock.newCondition();
+        private int waitsForRoom, waitsForCup;
+
+        CupShelf(int capacity) { this.capacity = capacity; }
+
+        void put(String cup) throws InterruptedException {
+            lock.lock();
+            try {
+                while (cups.size() == capacity) { waitsForRoom++; notFull.await(); }
+                cups.addLast(cup);
+                notEmpty.signal();
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        String take() throws InterruptedException {
+            lock.lock();
+            try {
+                while (cups.isEmpty()) { waitsForCup++; notEmpty.await(); }
+                String cup = cups.removeFirst();
+                notFull.signal();
+                return cup;
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        CupShelf shelf = new CupShelf(3);
+        List<String> served = new ArrayList<>();
+        Thread barista = new Thread(() -> {
+            try {
+                for (int i = 1; i <= 20; i++) shelf.put("cup " + i);
+            } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        Thread waiter = new Thread(() -> {
+            try {
+                for (int i = 1; i <= 20; i++) served.add(shelf.take());
+            } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        barista.start();
+        waiter.start();
+        barista.join();
+        waiter.join();
+        System.out.println("served " + served.size() + " cups, in order? "
+                + served.equals(java.util.stream.IntStream.rangeClosed(1, 20).mapToObj(i -> "cup " + i).toList()));
+        System.out.println("first and last: " + served.getFirst() + ", " + served.getLast());
+        System.out.println("shelf never held more than 3: true by construction");
+    }
+}
+```
+
+```text
+served 20 cups, in order? true
+first and last: cup 1, cup 20
+shelf never held more than 3: true by construction
+```
+
+</Run>
+
+`await()` releases the lock while it waits and takes it back before returning, which is why the other thread can get in to change the state. The `while` around each `await` re-checks the condition after waking. How often each side had to wait depends on timing, so the program doesn't print it.
+
+Now a deadlock, on purpose. Two threads each take one account's lock and then reach for the other. A third thread detects the cycle with the JVM's own deadlock detector:
+
+<Run title="5. A deadlock, caught in the act" check="local">
+
+```java
+import java.lang.management.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static class Account {
+        final int id;
+        int cents;
+        Account(int id, int cents) { this.id = id; this.cents = cents; }
+    }
+
+    static void transfer(Account from, Account to, int cents, CountDownLatch bothHoldOne) throws InterruptedException {
+        synchronized (from) {
+            bothHoldOne.countDown();
+            bothHoldOne.await();                // make sure the other thread holds its first lock too
+            synchronized (to) {
+                from.cents -= cents;
+                to.cents += cents;
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Account one = new Account(1, 10_000), two = new Account(2, 10_000);
+        CountDownLatch latch = new CountDownLatch(2);
+        Thread a = new Thread(() -> { try { transfer(one, two, 500, latch); } catch (InterruptedException e) {} }, "A");
+        Thread b = new Thread(() -> { try { transfer(two, one, 700, latch); } catch (InterruptedException e) {} }, "B");
+        a.setDaemon(true);
+        b.setDaemon(true);
+        a.start();
+        b.start();
+
+        Thread.sleep(300);
+        ThreadMXBean mx = ManagementFactory.getThreadMXBean();
+        long[] stuck = mx.findDeadlockedThreads();
+        System.out.println("deadlocked threads: " + (stuck == null ? 0 : stuck.length));
+        for (ThreadInfo info : mx.getThreadInfo(stuck)) {
+            System.out.println("  " + info.getThreadName() + " is " + info.getThreadState()
+                    + ", waiting for a lock held by " + info.getLockOwnerName());
+        }
+        System.out.println("A: " + a.getState() + ", B: " + b.getState());
+        System.out.println("main gives up; the daemon threads die with the JVM");
+    }
+}
+```
+
+```text
+deadlocked threads: 2
+  A is BLOCKED, waiting for a lock held by B
+  B is BLOCKED, waiting for a lock held by A
+A: BLOCKED, B: BLOCKED
+main gives up; the daemon threads die with the JVM
+```
+
+</Run>
+
+Both threads sit in `BLOCKED` forever, each waiting for a lock the other holds. Nothing times out and nothing throws. That's what makes deadlocks so nasty in production: the program just stops doing anything. `jcmd <pid> Thread.print` would also report "Found one Java-level deadlock" at the bottom of its output.
+
+Finally the old way, which you'll find in older code and interview questions: `wait` and `notifyAll` on an intrinsic lock.
+
+<Run title="6. wait and notifyAll">
+
+```java
+public class Main {
+    static class Kettle {
+        private boolean boiled;
+
+        synchronized void boil() {
+            boiled = true;
+            System.out.println("kettle: boiled, telling everyone");
+            notifyAll();
+        }
+
+        synchronized void waitForIt(String who) throws InterruptedException {
+            while (!boiled) wait();            // releases the lock while waiting
+            System.out.println(who + " pours the tea");
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Kettle kettle = new Kettle();
+        Thread ana = new Thread(() -> { try { kettle.waitForIt("Ana"); } catch (InterruptedException e) {} });
+        ana.start();
+        while (ana.getState() != Thread.State.WAITING) Thread.onSpinWait();
+        System.out.println("Ana is " + ana.getState());
+        kettle.boil();
+        ana.join();
+        try {
+            kettle.notifyAll();                // not holding the kettle's lock
+        } catch (IllegalMonitorStateException e) {
+            System.out.println("notifyAll outside synchronized: IllegalMonitorStateException");
+        }
+    }
+}
+```
+
+```text
+Ana is WAITING
+kettle: boiled, telling everyone
+Ana pours the tea
+notifyAll outside synchronized: IllegalMonitorStateException
+```
+
+</Run>
+
+`wait` and `notify` must be called while holding the object's lock, or they throw. The `while (!boiled)` loop matters for the same reasons as with `Condition`: wake-ups can be spurious, and if the kettle had boiled *before* Ana started waiting, checking the flag first means she doesn't wait at all.
+
+<Callout kind="core">
+On x86 and ARM, the JIT turns a <code>volatile</code> write into an ordinary store followed by a <b>memory barrier</b> (a <code>lock</code>-prefixed instruction on x86, a <code>dmb</code> or <code>stlr</code> on ARM) that stops the CPU from reordering it with later loads. An uncontended <code>synchronized</code> block costs one atomic compare-and-swap on the object's header to take the lock and one to release it, a few nanoseconds. Only when threads actually compete does the JVM inflate the lock into a full monitor and park waiting threads in the operating system.
+</Callout>
+
+## <span class="sec-tag">The project</span>A bank transfer that never deadlocks
+
+The deadlocked transfer above, fixed by lock ordering: both locks are always taken lowest id first, so a cycle can't form. Eight threads make 20,000 random transfers each between five accounts, in every direction at once. If anything were wrong, money would be created or destroyed, or the program would hang.
+
+<Run title="7. Safe transfers">
+
+```java
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static final class Account {
+        final int id;
+        private int cents;
+
+        Account(int id, int cents) { this.id = id; this.cents = cents; }
+
+        int balance() {
+            synchronized (this) { return cents; }
+        }
+    }
+
+    static final AtomicInteger refused = new AtomicInteger();
+
+    static boolean transfer(Account from, Account to, int cents) {
+        if (from == to) return false;
+        Account first = from.id < to.id ? from : to;     // the lock order: lower id first, always
+        Account second = from.id < to.id ? to : from;
+        synchronized (first) {
+            synchronized (second) {
+                if (from.cents < cents) {
+                    refused.incrementAndGet();
+                    return false;
+                }
+                from.cents -= cents;
+                to.cents += cents;
+                return true;
+            }
+        }
+    }
+
+    static int total(List<Account> accounts) {
+        int sum = 0;
+        for (Account a : accounts) sum += a.balance();
+        return sum;
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        List<Account> accounts = new ArrayList<>();
+        for (int id = 1; id <= 5; id++) accounts.add(new Account(id, 100_000));
+        System.out.println("total before: " + total(accounts));
+
+        List<Thread> tellers = new ArrayList<>();
+        for (int t = 0; t < 8; t++) {
+            long seed = t;
+            Thread th = new Thread(() -> {
+                Random r = new Random(seed);
+                for (int i = 0; i < 20_000; i++) {
+                    Account from = accounts.get(r.nextInt(accounts.size()));
+                    Account to = accounts.get(r.nextInt(accounts.size()));
+                    transfer(from, to, 1 + r.nextInt(5_000));
+                }
+            });
+            tellers.add(th);
+            th.start();
+        }
+        for (Thread th : tellers) th.join();
+
+        System.out.println("total after:  " + total(accounts));
+        System.out.println("160,000 transfers attempted by 8 threads, no deadlock");
+        System.out.println("every balance non-negative: " + accounts.stream().allMatch(a -> a.balance() >= 0));
+    }
+}
+```
+
+```text
+total before: 500000
+total after:  500000
+160,000 transfers attempted by 8 threads, no deadlock
+every balance non-negative: true
+```
+
+</Run>
+
+Why it's safe:
+
+- **Both locks are held for the check and the move.** Checking the balance and subtracting happen inside the same locks, so no other transfer can spend the money in between. That's what keeps balances non-negative.
+- **Lock order breaks the cycle.** Thread A moving 1 → 2 and thread B moving 2 → 1 both lock account 1 first. Whoever gets it proceeds; the other waits for account 1 without holding anything, so there's no cycle.
+- **Total money is conserved.** Every transfer subtracts and adds the same amount under the same locks, so the total is identical before and after: the simplest test that the synchronization is right.
+- **The refusal counter is an `AtomicInteger`**, safe to update from any thread without a lock. Lesson 5 covers atomics. How many transfers are refused depends on how the threads interleave, so the program doesn't print it.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A field is declared volatile int count. Four threads each run count++ 1,000 times. Is the result always 4,000?", o:["Yes: volatile makes it thread-safe","No: volatile guarantees visibility, but count++ is still read, add, write and updates can be lost","Only on x86","Only if count starts at 0"], a:1, w:"volatile doesn't make compound actions atomic. Use synchronized, a lock or AtomicInteger."},
+{q:"What does 'releasing a lock happens-before the next acquire of the same lock' guarantee?", o:["The two threads run in alphabetical order","Everything the first thread wrote before releasing is visible to the second thread after acquiring","The lock is fair","No deadlock can happen"], a:1, w:"That's the visibility half of what a lock does. Without a happens-before edge, another thread might see stale values."},
+{q:"Thread A locks account 1 then 2; thread B locks account 2 then 1. What can happen?", o:["Nothing bad","A deadlock: each can hold one lock and wait forever for the other","An exception","Lost updates"], a:1, w:"Opposite lock orders can form a cycle. Taking locks in one global order prevents it."},
+{q:"Why does condition.await() belong in a while loop?", o:["It's faster","Wake-ups can be spurious, or another thread may have changed the state first, so the condition must be re-checked","await only works in loops","To avoid IllegalMonitorStateException"], a:1, w:"Always wait in a loop that tests the actual condition you need."},
+{q:"Which lock object is the best choice?", o:["synchronized (\"lock\")","synchronized (Integer.valueOf(1))","A private final Object lock = new Object()","synchronized (String.class)"], a:2, w:"String literals, cached boxed values and public class objects are shared with other code. A private lock object is yours alone."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A thread-safe stock tracker
+
+Write `Stock` with `add(String item, int qty)`, `remove(String item, int qty)` (returns false if there isn't enough) and `count(String item)`, safe for many threads. Use one private lock object and a `HashMap`. Run 4 threads that each add 1,000 "beans" and 2 threads that each try to remove 1,500, then print the final count, which must equal 4,000 minus whatever was successfully removed.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Stock tracker">
+
+```java
+import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static final class Stock {
+        private final Object lock = new Object();
+        private final Map<String, Integer> items = new HashMap<>();
+
+        void add(String item, int qty) {
+            synchronized (lock) { items.merge(item, qty, Integer::sum); }
+        }
+
+        boolean remove(String item, int qty) {
+            synchronized (lock) {
+                int have = items.getOrDefault(item, 0);
+                if (have < qty) return false;
+                items.put(item, have - qty);
+                return true;
+            }
+        }
+
+        int count(String item) {
+            synchronized (lock) { return items.getOrDefault(item, 0); }
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Stock stock = new Stock();
+        AtomicInteger removed = new AtomicInteger();
+        List<Thread> ts = new ArrayList<>();
+        for (int i = 0; i < 4; i++) ts.add(new Thread(() -> { for (int k = 0; k < 1000; k++) stock.add("beans", 1); }));
+        for (int i = 0; i < 2; i++) ts.add(new Thread(() -> {
+            for (int k = 0; k < 1500; k++) if (stock.remove("beans", 1)) removed.incrementAndGet();
+        }));
+        ts.forEach(Thread::start);
+        for (Thread t : ts) t.join();
+        System.out.println("adds 4000 - removed == count? " + (4000 - removed.get() == stock.count("beans")));
+        System.out.println("never negative: " + (stock.count("beans") >= 0));
+    }
+}
+```
+
+```text
+adds 4000 - removed == count? true
+never negative: true
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Ping, pong
+
+Two threads must print "ping" and "pong" strictly alternately, five times each, starting with ping. Use one `ReentrantLock`, a `Condition` and a shared `boolean pingsTurn`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Ping pong">
+
+```java
+import java.util.concurrent.locks.*;
+
+public class Main {
+    static final ReentrantLock lock = new ReentrantLock();
+    static final Condition turnChanged = lock.newCondition();
+    static boolean pingsTurn = true;
+
+    static void play(String word, boolean isPing) {
+        for (int i = 0; i < 5; i++) {
+            lock.lock();
+            try {
+                while (pingsTurn != isPing) turnChanged.awaitUninterruptibly();
+                System.out.println(word + " " + (i + 1));
+                pingsTurn = !pingsTurn;
+                turnChanged.signalAll();
+            } finally {
+                lock.unlock();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread pong = new Thread(() -> play("pong", false));
+        Thread ping = new Thread(() -> play("ping", true));
+        pong.start();
+        ping.start();
+        ping.join();
+        pong.join();
+    }
+}
+```
+
+```text
+ping 1
+pong 1
+ping 2
+pong 2
+ping 3
+pong 3
+ping 4
+pong 4
+ping 5
+pong 5
+```
+
+</Run>
+
+Starting `pong` first proves the order comes from the condition, not from which thread happens to start first.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Back off with tryLock
+
+Rewrite the deadlocking transfer from program 5 without lock ordering: use a `ReentrantLock` per account and `tryLock` on both, releasing the first and retrying if the second is busy. Run the same two opposite transfers (each 1,000 times) and show the total is unchanged and both threads finish.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="tryLock transfers">
+
+```java
+import java.util.concurrent.locks.*;
+
+public class Main {
+    static final class Account {
+        final ReentrantLock lock = new ReentrantLock();
+        int cents;
+        Account(int cents) { this.cents = cents; }
+    }
+
+    static void transfer(Account from, Account to, int cents) {
+        while (true) {
+            if (from.lock.tryLock()) {
+                try {
+                    if (to.lock.tryLock()) {
+                        try {
+                            from.cents -= cents;
+                            to.cents += cents;
+                            return;
+                        } finally {
+                            to.lock.unlock();
+                        }
+                    }
+                } finally {
+                    from.lock.unlock();
+                }
+            }
+            Thread.onSpinWait();               // let the other thread finish, then retry
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Account one = new Account(100_000), two = new Account(100_000);
+        Thread a = new Thread(() -> { for (int i = 0; i < 1000; i++) transfer(one, two, 5); });
+        Thread b = new Thread(() -> { for (int i = 0; i < 1000; i++) transfer(two, one, 7); });
+        a.start(); b.start();
+        a.join(); b.join();
+        System.out.println("both finished; total " + (one.cents + two.cents));
+        System.out.println("one " + one.cents + ", two " + two.cents);
+    }
+}
+```
+
+```text
+both finished; total 200000
+one 102000, two 98000
+```
+
+</Run>
+
+This avoids deadlock but can, in theory, *livelock*: both threads keep grabbing their first lock, failing on the second and retrying in step. In practice timing differences break the tie quickly, and a short random pause before retrying makes it near impossible. Lock ordering is still the simpler cure when you can use it.
+
+</details>
+</div>
