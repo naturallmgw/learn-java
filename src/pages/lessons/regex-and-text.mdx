@@ -1,0 +1,684 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Text, regex and formatting"
+track: l
+module: l10
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "Real programs spend a lot of time picking text apart and putting it back together. You'll learn regular expressions with Pattern and Matcher, capture parts of a match with groups and named groups, split and replace with patterns, format numbers and money for different countries with NumberFormat and Locale, master String.format's patterns, and fill text-block templates. The project is a log-file analyser that finds errors and the times they happened."
+next:
+  href: lessons/threads/
+  label: "Next: Threads"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A pattern with labelled holes
+
+<Fig name="l10-regex" wide caption="A regular expression describes the <b>shape</b> of text. Parentheses make <b>groups</b>; naming them with <code>?&lt;name&gt;</code> lets you pull each part out of a match by name." />
+
+Three ideas carry this lesson:
+
+1. **A regex is a pattern, not a string to find.** `\d{2}:\d{2}` matches any time like `07:42`. You compile it once into a `Pattern`, then use a `Matcher` to find it in as many strings as you like.
+2. **Groups capture.** Parentheses mark the parts you care about, and `matcher.group(1)` or `matcher.group("level")` hands them back. That turns "does this line look like a log entry?" into "what are its time, level and message?".
+3. **Formatting depends on the reader's country.** `1234.5` is "1,234.50" in the UK, "1.234,50" in Germany and "১,২৩৪.৫০" in Bangladesh with Bengali digits. Pass a `Locale` whenever you format for people.
+
+## <span class="sec-tag">The theory</span>Patterns, matchers and formats
+
+### The regex language in one table
+
+| Pattern | Matches |
+|---|---|
+| `abc` | the letters a, b, c in order |
+| `.` | any character except a line break |
+| `\d`, `\w`, `\s` | a digit, a word character (letter, digit, `_`), a whitespace character |
+| `\D`, `\W`, `\S` | anything that isn't a digit / word character / whitespace |
+| `[aeiou]`, `[a-z]`, `[^0-9]` | one of these, a range, anything except these |
+| `x?`, `x*`, `x+` | x zero or one time, zero or more, one or more |
+| `x{3}`, `x{2,4}`, `x{2,}` | exactly 3, from 2 to 4, at least 2 |
+| `a\|b` | a or b |
+| `^`, `$` | start and end of the input (or of each line with the `MULTILINE` flag) |
+| `\b` | a word boundary |
+| `( )` | a numbered group |
+| `(?<name> )` | a named group |
+| `(?: )` | a group that doesn't capture, for grouping only |
+| `x*?`, `x+?` | lazy: as few as possible instead of as many |
+
+Java strings need a backslash escaped, so the regex `\d+` is written `"\\d+"` in code. Text blocks don't help with that, but they make long patterns readable when combined with the `COMMENTS` flag.
+
+### Pattern and Matcher
+
+```java
+Pattern time = Pattern.compile("(\\d{2}):(\\d{2})");   // compile once, reuse
+Matcher m = time.matcher("open 07:30, close 18:00");
+while (m.find()) {                                       // each match in turn
+    System.out.println(m.group() + " hour " + m.group(1));
+}
+time.matcher("07:30").matches();                         // must the WHOLE string match?
+```
+
+| Method | Means |
+|---|---|
+| `matcher.matches()` | the whole input matches the pattern |
+| `matcher.find()` | finds the next match anywhere; call again for the one after |
+| `matcher.lookingAt()` | the start of the input matches |
+| `group()`, `group(n)`, `group("name")` | the whole match, group n, a named group |
+| `start()`, `end()` | where the match is in the input |
+| `matcher.results()` | a stream of all matches (Java 9+) |
+| `replaceAll(...)` | replaces every match; `$1` or `${name}` in the replacement inserts a group |
+
+`String` has shortcuts that compile the pattern every call: `"a,b".split(",")`, `s.matches("\\d+")`, `s.replaceAll("\\s+", " ")`. They're fine for one-offs. In a loop over thousands of lines, compile a `Pattern` once into a `static final` field.
+
+Flags change how the pattern behaves: `Pattern.CASE_INSENSITIVE`, `MULTILINE` (`^` and `$` match at each line), `DOTALL` (`.` matches line breaks too), `COMMENTS` (whitespace and `#` comments in the pattern are ignored). Inline forms like `(?i)` work too.
+
+### split
+
+`"a, b,,c".split(",")` gives `["a", " b", "", "c"]`: empty strings between two separators are kept, but trailing empty strings are dropped. `split(",", -1)` keeps the trailing ones too, and `split(",", 2)` stops after the first separator. Since the argument is a regex, splitting on `"."` or `"|"` needs escaping: `split("\\.")`. `Pattern.quote(".")` does the escaping for you.
+
+### Formatting numbers
+
+`String.format`, `formatted` and `printf` share one mini-language:
+
+| Pattern | Gives |
+|---|---|
+| `%d`, `%5d`, `%-5d`, `%05d` | an integer; width 5 right-aligned, left-aligned, zero-padded |
+| `%,d` | with grouping separators: 1,234,567 |
+| `%.2f`, `%8.2f` | two decimals; width 8 |
+| `%e` | scientific notation |
+| `%s`, `%-10s`, `%.3s` | a string; padded; cut to 3 characters |
+| `%x`, `%o`, `%b`, `%c` | hex, octal, boolean, character |
+| `%n` | the platform's line break |
+| `%%` | a literal % |
+| `%2$s` | the second argument, so arguments can be reused or reordered |
+
+Without a `Locale` these use the JVM's default locale, so the same program prints `3,14` on a German computer. `String.format(Locale.UK, "%.2f", x)` fixes it.
+
+`NumberFormat` does locale-aware formatting of money, percentages and compact numbers: `NumberFormat.getCurrencyInstance(Locale.UK)` prints £1,234.50. For a fixed pattern of your own, `DecimalFormat("#,##0.00")`.
+
+### Templates with text blocks
+
+A text block with `%s` holes plus `formatted(...)` makes a readable template for a receipt, an email or an HTML snippet. Java has no built-in string interpolation (an attempt, string templates, was previewed in Java 21 and 22 and then withdrawn), so `formatted` and `+` are what you use.
+
+<Callout kind="warn">
+A careless regex can take exponential time. A pattern like <code>(a+)+$</code> against a long string of <code>a</code>s ending in <code>b</code> makes the engine try every way of splitting the <code>a</code>s before giving up. Avoid nested repeats of the same thing, and be careful running patterns that users type in.
+</Callout>
+
+## <span class="sec-tag">The code</span>Finding, capturing, replacing, formatting
+
+The four ways to ask a pattern a question:
+
+<Run title="1. matches, find, lookingAt and results">
+
+```java
+import java.util.regex.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Pattern price = Pattern.compile("\\d+\\.\\d{2}");
+
+        System.out.println("matches whole '3.20':      " + price.matcher("3.20").matches());
+        System.out.println("matches whole 'tea 3.20':  " + price.matcher("tea 3.20").matches());
+        System.out.println("lookingAt '3.20 each':     " + price.matcher("3.20 each").lookingAt());
+        System.out.println("String.matches shortcut:   " + "12.50".matches("\\d+\\.\\d{2}"));
+
+        Matcher m = price.matcher("latte 3.20, tea 2.20, cake 3.75");
+        while (m.find()) {
+            System.out.println("found " + m.group() + " at " + m.start() + "-" + m.end());
+        }
+
+        double total = price.matcher("latte 3.20, tea 2.20, cake 3.75").results()
+                .mapToDouble(r -> Double.parseDouble(r.group()))
+                .sum();
+        System.out.printf("total %.2f%n", total);
+
+        Pattern word = Pattern.compile("\\bcoffee\\b", Pattern.CASE_INSENSITIVE);
+        System.out.println("'Coffee' found: " + word.matcher("Coffee shop").find());
+        System.out.println("'coffees' found: " + word.matcher("two coffees").find());
+    }
+}
+```
+
+```text
+matches whole '3.20':      true
+matches whole 'tea 3.20':  false
+lookingAt '3.20 each':     true
+String.matches shortcut:   true
+found 3.20 at 6-10
+found 2.20 at 16-20
+found 3.75 at 27-31
+total 9.15
+'Coffee' found: true
+'coffees' found: false
+```
+
+</Run>
+
+`\b` is a word boundary, so `\bcoffee\b` finds the whole word "coffee" but not the "coffee" inside "coffees".
+
+Groups pull the pieces out of a match. Named groups make the code read like the data:
+
+<Run title="2. Numbered and named groups">
+
+```java
+import java.util.regex.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Pattern order = Pattern.compile("(\\d+) x (\\w[\\w ]*?) @ (\\d+\\.\\d{2})");
+        Matcher m = order.matcher("2 x flat white @ 3.40");
+        if (m.matches()) {
+            System.out.println("groups: " + m.groupCount());
+            System.out.println("whole:  " + m.group(0));
+            System.out.println("qty:    " + m.group(1));
+            System.out.println("item:   " + m.group(2));
+            System.out.println("price:  " + m.group(3));
+        }
+
+        Pattern phone = Pattern.compile("(?<op>01[3-9])(?<rest>\\d{8})");
+        for (String number : new String[] {"01712345678", "01212345678", "0171234567"}) {
+            Matcher p = phone.matcher(number);
+            if (p.matches()) {
+                System.out.println(number + ": operator code " + p.group("op") + ", subscriber " + p.group("rest"));
+            } else {
+                System.out.println(number + ": not a valid Bangladeshi mobile number");
+            }
+        }
+
+        Pattern date = Pattern.compile("(?<y>\\d{4})-(?<m>\\d{2})-(?<d>\\d{2})");
+        System.out.println(date.matcher("Due 2026-12-24 and 2027-01-05").replaceAll("${d}/${m}/${y}"));
+        System.out.println("tea  and   cake".replaceAll("\\s+", " "));
+        System.out.println("Room 101, floor 3".replaceAll("\\d", "#"));
+    }
+}
+```
+
+```text
+groups: 3
+whole:  2 x flat white @ 3.40
+qty:    2
+item:   flat white
+price:  3.40
+01712345678: operator code 017, subscriber 12345678
+01212345678: not a valid Bangladeshi mobile number
+0171234567: not a valid Bangladeshi mobile number
+Due 24/12/2026 and 05/01/2027
+tea and cake
+Room ###, floor #
+```
+
+</Run>
+
+`*?` in the item group is lazy: it takes as few characters as possible, so the item stops before " @ " instead of swallowing it. In the replacement, `${d}` puts the named group back in, which turns dates around without a single `substring`.
+
+`split` has a few surprises worth seeing once:
+
+<Run title="3. split and its edge cases">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static String show(String[] parts) {
+        return parts.length + " " + Arrays.toString(Arrays.stream(parts).map(p -> "'" + p + "'").toArray());
+    }
+
+    public static void main(String[] args) {
+        System.out.println(show("latte,tea,,mocha".split(",")));
+        System.out.println(show("latte,tea,,".split(",")));
+        System.out.println(show("latte,tea,,".split(",", -1)));
+        System.out.println(show("name: Mahin: student".split(":", 2)));
+        System.out.println(show("a1b22c333".split("\\d+")));
+        System.out.println(show("  spaced   out  words ".strip().split("\\s+")));
+        System.out.println(show("1.2.3".split(".")));
+        System.out.println(show("1.2.3".split("\\.")));
+        System.out.println(show("a|b|c".split(Pattern.quote("|"))));
+        System.out.println(show("x, y ,z".split("\\s*,\\s*")));
+    }
+}
+```
+
+```text
+4 ['latte', 'tea', '', 'mocha']
+2 ['latte', 'tea']
+4 ['latte', 'tea', '', '']
+2 ['name', ' Mahin: student']
+3 ['a', 'b', 'c']
+3 ['spaced', 'out', 'words']
+0 []
+3 ['1', '2', '3']
+3 ['a', 'b', 'c']
+3 ['x', 'y', 'z']
+```
+
+</Run>
+
+Splitting `"1.2.3"` on `"."` gives nothing at all, because `.` means "any character", so every character is a separator and every piece is empty. Trailing empty strings are removed, which leaves zero.
+
+Formatting numbers for people, in different countries:
+
+<Run title="4. String.format, NumberFormat and Locale">
+
+```java
+import java.text.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        double takings = 1234567.891;
+        System.out.println(String.format(Locale.UK, "UK:       %,.2f", takings));
+        System.out.println(String.format(Locale.GERMANY, "Germany:  %,.2f", takings));
+        System.out.println(String.format(Locale.forLanguageTag("en-IN"), "India:    %,.2f", takings));
+        System.out.println(String.format(Locale.forLanguageTag("bn-BD"), "Bangla:   %,.2f", takings));
+
+        System.out.println(NumberFormat.getCurrencyInstance(Locale.UK).format(takings));
+        System.out.println(NumberFormat.getCurrencyInstance(Locale.US).format(takings));
+        System.out.println(NumberFormat.getCurrencyInstance(Locale.forLanguageTag("en-BD")).format(takings));
+        System.out.println(NumberFormat.getPercentInstance(Locale.UK).format(0.256));
+        NumberFormat compact = NumberFormat.getCompactNumberInstance(Locale.UK, NumberFormat.Style.SHORT);
+        System.out.println("compact: " + compact.format(1_200) + ", " + compact.format(3_400_000));
+
+        DecimalFormat df = new DecimalFormat("#,##0.00", DecimalFormatSymbols.getInstance(Locale.UK));
+        System.out.println("DecimalFormat: " + df.format(7.5) + " and " + df.format(98765.4321));
+
+        System.out.println(String.format(Locale.UK, "|%5d|%-5d|%05d|%x|%o|%e|", 42, 42, 42, 255, 8, 12345.678));
+        System.out.println(String.format(Locale.UK, "|%10s|%-10s|%.3s|%b|%c|%%|", "tea", "tea", "espresso", true, 'J'));
+        System.out.println(String.format(Locale.UK, "%2$s before %1$s, then %2$s again", "lunch", "coffee"));
+        System.out.println("%s costs %.2f".formatted("mocha", 3.5));
+    }
+}
+```
+
+```text
+UK:       1,234,567.89
+Germany:  1.234.567,89
+India:    1,234,567.89
+Bangla:   ১,২৩৪,৫৬৭.৮৯
+£1,234,567.89
+$1,234,567.89
+BDT1,234,567.89
+26%
+compact: 1K, 3M
+DecimalFormat: 7.50 and 98,765.43
+|   42|42   |00042|ff|10|1.234568e+04|
+|       tea|tea       |esp|true|J|%|
+coffee before lunch, then coffee again
+mocha costs 3.50
+```
+
+</Run>
+
+Germany swaps commas and dots, and the Bengali locale switches to Bengali digits. India is a lesson in limits: people there write 12,34,567.89, grouping in twos above a thousand, but Java's formatters only support one fixed group size, so they print groups of three. The `en-BD` currency format writes the code "BDT"; the Bengali-language locale `bn-BD` uses the ৳ sign and Bengali digits. All of this comes from the Unicode CLDR data built into the JDK, which is updated with each Java release.
+
+Templates with text blocks: a receipt laid out once, filled in many times.
+
+<Run title="5. A text-block template">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Line(String item, int qty, int cents) {}
+
+    static final String RECEIPT = """
+            ============================
+              %s
+              %s
+            ----------------------------
+            %s----------------------------
+              %-14s %11s
+            ============================
+            """;
+
+    static String money(int cents) {
+        return String.format(Locale.UK, "%,d.%02d", cents / 100, cents % 100);
+    }
+
+    public static void main(String[] args) {
+        List<Line> lines = List.of(new Line("Flat white", 2, 340), new Line("Croissant", 1, 275),
+                new Line("Banana bread", 3, 250));
+        StringBuilder body = new StringBuilder();
+        int total = 0;
+        for (Line l : lines) {
+            int sum = l.qty() * l.cents();
+            total += sum;
+            body.append(String.format("  %d x %-12s %10s%n", l.qty(), l.item(), money(sum)));
+        }
+        System.out.print(RECEIPT.formatted("Bean Bar, Dhanmondi", "Order 1042", body, "TOTAL", money(total)));
+    }
+}
+```
+
+```text
+============================
+  Bean Bar, Dhanmondi
+  Order 1042
+----------------------------
+  2 x Flat white         6.80
+  1 x Croissant          2.75
+  3 x Banana bread       7.50
+----------------------------
+  TOTAL                17.05
+============================
+```
+
+</Run>
+
+Cleaning up messy input is a typical job for `replaceAll` with a few patterns in a row:
+
+<Run title="6. Cleaning text">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static final Pattern SPACES = Pattern.compile("\\s+");
+    static final Pattern NOT_DIGIT = Pattern.compile("\\D");
+    static final Pattern EMAIL = Pattern.compile("[\\w.+-]+@[\\w-]+(\\.[\\w-]+)+");
+
+    public static void main(String[] args) {
+        String name = "   mahin    RAHMAN  ";
+        String tidy = SPACES.matcher(name.strip()).replaceAll(" ");
+        String titled = Pattern.compile("\\b(\\p{L})(\\p{L}*)").matcher(tidy.toLowerCase())
+                .replaceAll(r -> r.group(1).toUpperCase() + r.group(2));
+        System.out.println("'" + titled + "'");
+
+        String phone = "+880 1712-345 678";
+        System.out.println("digits only: " + NOT_DIGIT.matcher(phone).replaceAll(""));
+
+        String message = "Contact mahin@example.com or rafi.k+cafe@mail.co.uk, not @oops or a@b";
+        List<String> emails = EMAIL.matcher(message).results().map(MatchResult::group).toList();
+        System.out.println("emails: " + emails);
+
+        String masked = EMAIL.matcher(message).replaceAll(r -> r.group().charAt(0) + "***@***");
+        System.out.println(masked);
+    }
+}
+```
+
+```text
+'Mahin Rahman'
+digits only: 8801712345678
+emails: [mahin@example.com, rafi.k+cafe@mail.co.uk]
+Contact m***@*** or r***@***, not @oops or a@b
+```
+
+</Run>
+
+`replaceAll` accepts a function from match to replacement (Java 9+), which is how the name gets title case: `\p{L}` is any letter in any alphabet, a more honest choice than `[a-zA-Z]`.
+
+<Callout kind="core">
+<code>Pattern.compile</code> turns the pattern into a tree of node objects, and matching walks that tree with <b>backtracking</b>: when a choice fails, the engine goes back and tries the next option. That is what makes features like groups and back-references possible, and also what makes badly written patterns slow. Compiling is the expensive part, which is why patterns used in a loop belong in a <code>static final</code> field.
+</Callout>
+
+## <span class="sec-tag">The project</span>A log-file analyser
+
+A café's ordering system writes a log. Each line has a time, a level, a component and a message. The analyser uses one named-group pattern to read every line, skips lines that don't fit, and reports: lines by level, every error with its time, the busiest hour, the components with the most problems, and the longest gap between two orders.
+
+<Run title="7. Log analyser">
+
+```java
+import java.time.*;
+import java.util.*;
+import java.util.regex.*;
+import java.util.stream.*;
+
+public class Main {
+    record Entry(LocalTime time, String level, String component, String message) {}
+
+    static final Pattern LINE = Pattern.compile(
+            "^(?<time>\\d{2}:\\d{2}:\\d{2}) +(?<level>INFO|WARN|ERROR) +\\[(?<comp>[a-z-]+)\\] +(?<msg>.+)$");
+    static final Pattern ORDER = Pattern.compile("order #(?<id>\\d+)");
+
+    static final String LOG = """
+            07:01:12 INFO  [till] shop opened
+            07:03:40 INFO  [till] order #1001 flat white
+            07:04:02 INFO  [till] order #1002 tea
+            07:15:55 WARN  [grinder] beans low
+            07:31:09 INFO  [till] order #1003 latte
+            07:31:10 ERROR [printer] paper jam on order #1003
+            this line is garbage
+            08:02:44 INFO  [till] order #1004 mocha
+            08:05:13 INFO  [till] order #1005 tea
+            08:05:59 ERROR [grinder] grinder jammed again
+            08:06:30 INFO  [till] order #1006 latte
+            08:40:00 WARN  [card-reader] slow response (2.4 s)
+            08:41:12 ERROR [card-reader] payment declined: timeout
+            08:41:30 INFO  [till] order #1007 espresso
+            09:10:00 INFO  [till] order #1008 flat white
+            """;
+
+    public static void main(String[] args) {
+        List<Entry> entries = new ArrayList<>();
+        int skipped = 0;
+        for (String line : LOG.lines().toList()) {
+            Matcher m = LINE.matcher(line);
+            if (!m.matches()) {
+                skipped++;
+                continue;
+            }
+            entries.add(new Entry(LocalTime.parse(m.group("time")), m.group("level"), m.group("comp"),
+                    m.group("msg")));
+        }
+        System.out.println("read " + entries.size() + " entries, skipped " + skipped);
+
+        System.out.println("by level: " + entries.stream()
+                .collect(Collectors.groupingBy(Entry::level, TreeMap::new, Collectors.counting())));
+
+        System.out.println("errors:");
+        entries.stream().filter(e -> e.level().equals("ERROR"))
+                .forEach(e -> System.out.printf("  %s %-12s %s%n", e.time(), e.component(), e.message()));
+
+        Map<Integer, Long> perHour = entries.stream()
+                .filter(e -> ORDER.matcher(e.message()).find() && e.component().equals("till"))
+                .collect(Collectors.groupingBy(e -> e.time().getHour(), TreeMap::new, Collectors.counting()));
+        System.out.println("orders per hour: " + perHour);
+        perHour.entrySet().stream().max(Map.Entry.comparingByValue())
+                .ifPresent(e -> System.out.printf("busiest hour: %02d:00 with %d orders%n", e.getKey(), e.getValue()));
+
+        System.out.println("problems by component: " + entries.stream()
+                .filter(e -> !e.level().equals("INFO"))
+                .collect(Collectors.groupingBy(Entry::component, TreeMap::new, Collectors.counting())));
+
+        List<LocalTime> orderTimes = entries.stream()
+                .filter(e -> e.component().equals("till") && ORDER.matcher(e.message()).find())
+                .map(Entry::time).toList();
+        Duration longest = Duration.ZERO;
+        LocalTime gapStart = null;
+        for (int i = 1; i < orderTimes.size(); i++) {
+            Duration gap = Duration.between(orderTimes.get(i - 1), orderTimes.get(i));
+            if (gap.compareTo(longest) > 0) {
+                longest = gap;
+                gapStart = orderTimes.get(i - 1);
+            }
+        }
+        System.out.printf("longest gap between orders: %d min %d s, after %s%n",
+                longest.toMinutes(), longest.toSecondsPart(), gapStart);
+    }
+}
+```
+
+```text
+read 14 entries, skipped 1
+by level: {ERROR=3, INFO=9, WARN=2}
+errors:
+  07:31:10 printer      paper jam on order #1003
+  08:05:59 grinder      grinder jammed again
+  08:41:12 card-reader  payment declined: timeout
+orders per hour: {7=3, 8=4, 9=1}
+busiest hour: 08:00 with 4 orders
+problems by component: {card-reader=2, grinder=2, printer=1}
+longest gap between orders: 35 min 0 s, after 08:06:30
+```
+
+</Run>
+
+How it's built:
+
+- **One pattern, anchored with `^` and `$`, reads a whole line.** Lines that don't fit, like the garbage line, fail `matches()` and are counted instead of crashing the program. The level is restricted to three words, so a typo in the log can't sneak in as a new level.
+- **Named groups make the record easy to build.** `m.group("comp")` is far clearer than `m.group(3)`, and stays right if someone adds a group to the pattern later.
+- **A second, smaller pattern finds order numbers inside messages.** Only `till` lines count as orders, because the printer's error also mentions order #1003.
+- **Times become `LocalTime` objects**, so the gap calculation is `Duration.between` rather than arithmetic on strings. Dates and times got their own lesson just before this one.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which Java string is the regex for one or more digits?", o:["\"\\d+\"","\"\\\\d+\"","\"d+\"","\"[0-9]*\""], a:1, w:"The regex is \\d+. In a Java string literal a backslash must itself be escaped, so it's written \"\\\\d+\". [0-9]* would also accept zero digits."},
+{q:"What's the difference between matcher.matches() and matcher.find()?", o:["None","matches needs the whole input to fit the pattern; find looks for the next match anywhere","find needs the whole input; matches looks anywhere","matches is faster"], a:1, w:"matches anchors at both ends. find scans for the next occurrence and can be called repeatedly."},
+{q:"\"1.2.3\".split(\".\") returns an array of what length?", o:["3","5","0","1"], a:2, w:"\".\" in a regex means any character, so every character is a separator and all the pieces are empty. Trailing empty strings are dropped, leaving 0. Use split(\"\\\\.\")."},
+{q:"String.format(\"%.2f\", 3.14159) on a computer set to German. What prints?", o:["3.14","3,14","3.14159","It throws"], a:1, w:"Without a Locale, format uses the default locale, and German uses a comma as the decimal separator. Pass Locale.UK or Locale.ROOT when the output is for machines."},
+{q:"Why store a frequently used Pattern in a static final field?", o:["Patterns can only be static","Compiling a pattern is the expensive part; compile once, reuse the Pattern for every match","It makes the regex case-insensitive","It prevents backtracking"], a:1, w:"String.matches and String.split compile the pattern on every call. A static final Pattern is compiled once."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Validate a username
+
+A username must be 3 to 16 characters, start with a letter, and contain only letters, digits and single underscores (no `__`, and not ending with `_`). Write one regex for it and test it on ten names, printing valid or invalid.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Usernames">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static final Pattern USER = Pattern.compile("(?=.{3,16}$)[A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)*");
+
+    public static void main(String[] args) {
+        for (String u : List.of("mahin", "rafi_99", "ana_b_c", "_tom", "9lives", "ab", "nadia__k",
+                "coffee_", "a_very_long_name_x", "Sam2")) {
+            System.out.printf("%-20s %s%n", u, USER.matcher(u).matches() ? "valid" : "invalid");
+        }
+    }
+}
+```
+
+```text
+mahin                valid
+rafi_99              valid
+ana_b_c              valid
+_tom                 invalid
+9lives               invalid
+ab                   invalid
+nadia__k             invalid
+coffee_              invalid
+a_very_long_name_x   invalid
+Sam2                 valid
+```
+
+</Run>
+
+`(?=.{3,16}$)` is a lookahead: it checks the length without using up any characters. Then a letter, any letters or digits, and any number of groups that are "one underscore followed by at least one letter or digit", which rules out double underscores and a trailing one.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Price list for three countries
+
+Print a three-column table of five menu items with their prices in the UK (`Locale.UK`, pounds), the US (`Locale.US`, dollars) and Bangladesh (`en-BD`, taka), using `NumberFormat.getCurrencyInstance`. Use one price per item in each currency, from a small table in code.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Prices">
+
+```java
+import java.text.NumberFormat;
+import java.util.*;
+
+public class Main {
+    record Item(String name, double gbp, double usd, double bdt) {}
+
+    public static void main(String[] args) {
+        NumberFormat uk = NumberFormat.getCurrencyInstance(Locale.UK);
+        NumberFormat us = NumberFormat.getCurrencyInstance(Locale.US);
+        NumberFormat bd = NumberFormat.getCurrencyInstance(Locale.forLanguageTag("en-BD"));
+        List<Item> menu = List.of(new Item("Espresso", 2.5, 3.25, 250), new Item("Latte", 3.2, 4.5, 350),
+                new Item("Tea", 2.2, 2.75, 60), new Item("Cake", 3.75, 4.95, 400),
+                new Item("Catering box", 1250, 1595, 125000));
+        System.out.printf("%-14s %12s %12s %16s%n", "Item", "UK", "US", "Bangladesh");
+        for (Item i : menu) {
+            System.out.printf("%-14s %12s %12s %16s%n", i.name(), uk.format(i.gbp()), us.format(i.usd()),
+                    bd.format(i.bdt()));
+        }
+    }
+}
+```
+
+```text
+Item                     UK           US       Bangladesh
+Espresso              £2.50        $3.25        BDT250.00
+Latte                 £3.20        $4.50        BDT350.00
+Tea                   £2.20        $2.75         BDT60.00
+Cake                  £3.75        $4.95        BDT400.00
+Catering box      £1,250.00    $1,595.00    BDT125,000.00
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Extract hashtags and mentions
+
+From a few social-media style posts, use one pattern with two named groups (`tag` for `#word`, `user` for `@word`) to count every hashtag (ignoring case) and list every mentioned user. Print the tags most-used first.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Tags and mentions">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static final Pattern TOKEN = Pattern.compile("#(?<tag>\\w+)|@(?<user>\\w+)");
+
+    public static void main(String[] args) {
+        List<String> posts = List.of(
+                "New #latte art by @rafi! #coffee #Latte",
+                "Cold morning in Dhaka, perfect for #chai with @mahin",
+                "#Coffee and cake. Thanks @ana and @rafi #coffee");
+        Map<String, Integer> tags = new TreeMap<>();
+        Set<String> users = new TreeSet<>();
+        for (String post : posts) {
+            Matcher m = TOKEN.matcher(post);
+            while (m.find()) {
+                if (m.group("tag") != null) tags.merge(m.group("tag").toLowerCase(), 1, Integer::sum);
+                else users.add(m.group("user"));
+            }
+        }
+        tags.entrySet().stream()
+                .sorted(Map.Entry.<String, Integer>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey()))
+                .forEach(e -> System.out.println("#" + e.getKey() + " " + e.getValue()));
+        System.out.println("mentioned: " + users);
+    }
+}
+```
+
+```text
+#coffee 3
+#latte 2
+#chai 1
+mentioned: [ana, mahin, rafi]
+```
+
+</Run>
+
+A group that didn't take part in the match returns `null`, which is how the loop tells a hashtag from a mention.
+
+</details>
+</div>
