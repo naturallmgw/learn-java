@@ -1,0 +1,695 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Virtual threads and structured concurrency"
+track: a
+module: a4
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "For twenty-five years, every Java thread was an operating-system thread: about a megabyte of stack each, so a server could only afford a few thousand. Java 21 added virtual threads, which are cheap enough to create one per task, a million at a time. You'll compare platform and virtual threads, use newVirtualThreadPerTaskExecutor, see why blocking code is fine again, learn what pinning was and why it mostly went away in JDK 24, pass context with scoped values, and try structured concurrency, still a preview in Java 25. The project runs ten thousand simulated requests on virtual threads."
+next:
+  href: lessons/concurrent-collections/
+  label: "Next: Concurrent collections and atomics"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Many threads, few carriers
+
+<Fig name="a4-virtual" wide caption="A <b>virtual thread</b> is a Java object with its stack in the heap. The JVM runs it by <b>mounting</b> it on a <b>carrier</b>, an ordinary platform thread. When it blocks on I/O or <code>sleep</code>, it is unmounted and the carrier picks up another virtual thread." />
+
+Three ideas carry this lesson:
+
+1. **A thread per task is affordable again.** A virtual thread costs about as much as a small object. Creating ten thousand, or a million, is fine; you no longer need to ration threads with a pool.
+2. **Blocking no longer wastes an OS thread.** When a virtual thread waits for the network, a lock or `sleep`, the JVM parks it and frees its carrier. So simple, blocking, line-by-line code scales as well as complicated asynchronous callbacks.
+3. **Virtual threads help waiting, not computing.** They make *more* tasks possible, not any single task faster. For CPU-heavy work you still want about one thread per core.
+
+## <span class="sec-tag">The theory</span>Platform threads, virtual threads, and keeping tasks tidy
+
+### Two kinds of thread
+
+| | Platform thread | Virtual thread |
+|---|---|---|
+| Backed by | one operating-system thread for its whole life | whichever carrier it's mounted on right now |
+| Stack | reserved up front (about 1 MB by default) | stored in the heap, grows and shrinks |
+| Cost to create | tens of microseconds | about a microsecond |
+| Practical number | thousands | millions |
+| Daemon? | configurable | always daemon |
+| Good for | long-running work, CPU-bound tasks | short tasks that spend most of their time waiting |
+
+Both are `java.lang.Thread`. Everything you learned in the last three lessons (`join`, `interrupt`, `synchronized`, `ReentrantLock`, `ThreadLocal`, executors, CompletableFuture) works on both.
+
+### Creating them
+
+```java
+Thread t = Thread.ofVirtual().name("order-", 1).start(() -> handle(order));
+Thread.startVirtualThread(() -> handle(order));
+
+try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+    for (Order o : orders) exec.submit(() -> handle(o));   // one new virtual thread per task
+}                                                            // close() waits for all of them
+```
+
+Don't put virtual threads in a pool. Pools exist to reuse threads because platform threads are expensive; virtual threads are cheap, so create a new one for every task and let it finish. To limit how many tasks touch something at once (a database with 20 connections, say), use a `Semaphore`, not a smaller pool.
+
+### Why blocking is cheap again
+
+Before virtual threads, a server handling 10,000 slow requests at once needed 10,000 threads, or an asynchronous style (callbacks, `CompletableFuture` chains, reactive libraries) that never blocks a thread. Virtual threads let you write the blocking version:
+
+```java
+String user = http.send(userRequest, ofString()).body();      // waits, but only this virtual thread
+String orders = http.send(ordersRequest, ofString()).body();  // the carrier runs other work meanwhile
+```
+
+Under the hood the JDK's blocking operations (sockets, `Thread.sleep`, `BlockingQueue.take`, `ReentrantLock.lock`, and more) know they're on a virtual thread and park it instead of blocking the carrier.
+
+### Pinning
+
+Sometimes a virtual thread can't be unmounted, and blocks its carrier: it's **pinned**. On Java 21 to 23 that happened whenever it blocked inside a `synchronized` block or method, so the advice was to use `ReentrantLock` in such code. **JDK 24 removed that limitation** (JEP 491): virtual threads can now block inside `synchronized` and still unmount. Pinning remains when a virtual thread is running native code (a JNI call) or a few rare JDK internals. The JFR event `jdk.VirtualThreadPinned` reports when it happens.
+
+### ThreadLocal and scoped values
+
+A `ThreadLocal` gives each thread its own copy of a value. It works on virtual threads, but a million threads with a million copies of a large object is a million objects. **Scoped values** (`ScopedValue`, final in Java 25) are the modern alternative for passing context, like the current user, down a call chain without adding a parameter to every method. A scoped value is bound for the duration of a call and is immutable:
+
+```java
+static final ScopedValue<String> USER = ScopedValue.newInstance();
+
+ScopedValue.where(USER, "Mahin").run(() -> handleRequest());   // inside, USER.get() is "Mahin"
+```
+
+### Structured concurrency (preview in Java 25)
+
+When a task splits into subtasks, structured concurrency treats them as one unit: they start together, and the scope doesn't end until all of them finish, fail or are cancelled. If one fails, the others are cancelled automatically, so no thread is left running in the background.
+
+```java
+try (var scope = StructuredTaskScope.open()) {
+    Subtask<Menu> menu = scope.fork(() -> loadMenu());
+    Subtask<Prices> prices = scope.fork(() -> loadPrices());
+    scope.join();                         // waits for both; throws if either failed
+    return new Page(menu.get(), prices.get());
+}
+```
+
+`StructuredTaskScope` is in its fifth preview in Java 25 (JEP 505), so its API may still change, and using it needs `--enable-preview` at compile and run time. The idea is settled; the details aren't. This lesson's Run blocks don't use it; the shell sessions below show it in action.
+
+<Callout kind="cs">
+C# solved the same problem differently: <code>async</code> and <code>await</code> turn a method into a state machine that gives its thread back at each <code>await</code>. Java's virtual threads give the same scalability without changing how methods are written: there's no "async" colour, and ordinary blocking calls do the right thing.
+</Callout>
+
+## <span class="sec-tag">The code</span>Virtual threads at work
+
+Creating virtual threads, and how they differ on the surface:
+
+<Run title="1. Platform and virtual threads side by side">
+
+```java
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        Thread platform = Thread.ofPlatform().name("barista").start(() -> {
+            Thread me = Thread.currentThread();
+            System.out.println(me.getName() + ": virtual? " + me.isVirtual() + ", daemon? " + me.isDaemon());
+        });
+        platform.join();
+
+        Thread virtual = Thread.ofVirtual().name("order-", 1).start(() -> {
+            Thread me = Thread.currentThread();
+            System.out.println(me.getName() + ": virtual? " + me.isVirtual() + ", daemon? " + me.isDaemon());
+        });
+        virtual.join();
+
+        Thread quick = Thread.startVirtualThread(() -> System.out.println("an unnamed virtual thread says hi"));
+        quick.join();
+        System.out.println("its name is empty: " + quick.getName().isEmpty());
+
+        Thread.Builder builder = Thread.ofVirtual().name("worker-", 0);
+        Thread a = builder.start(() -> {});
+        Thread b = builder.start(() -> {});
+        a.join(); b.join();
+        System.out.println("builder numbers them: " + a.getName() + ", " + b.getName());
+        System.out.println("main is virtual? " + Thread.currentThread().isVirtual());
+    }
+}
+```
+
+```text
+barista: virtual? false, daemon? false
+order-1: virtual? true, daemon? true
+an unnamed virtual thread says hi
+its name is empty: true
+builder numbers them: worker-0, worker-1
+main is virtual? false
+```
+
+</Run>
+
+Virtual threads are always daemons, so they never keep the JVM alive on their own; join them, or use an executor whose `close()` waits.
+
+Ten thousand threads that each sleep for a second. With virtual threads they all sleep at the same time, and the whole thing takes about one second:
+
+<Run title="2. Ten thousand sleepers">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    public static void main(String[] args) {
+        AtomicInteger finished = new AtomicInteger();
+        long t0 = System.nanoTime();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 10_000; i++) {
+                exec.submit(() -> {
+                    Thread.sleep(1_000);                  // a slow call to another service
+                    finished.incrementAndGet();
+                    return null;
+                });
+            }
+        }                                                 // waits for all 10,000
+        double seconds = (System.nanoTime() - t0) / 1e9;
+        System.out.println("finished: " + finished.get());
+        System.out.println("about one second, not 10,000? " + (seconds < 5));
+    }
+}
+```
+
+```text
+finished: 10000
+about one second, not 10,000? true
+```
+
+</Run>
+
+The same job on platform threads needs either 10,000 operating-system threads (about 10 GB of reserved stack, and often an `OutOfMemoryError: unable to create native thread`) or a pool, which then takes ten thousand seconds divided by the pool size. Here's that comparison measured; timings depend on the machine, so run it yourself:
+
+<Run title="3. Pool of 200 platform threads vs virtual threads" check="skip">
+
+```java
+import java.util.concurrent.*;
+
+public class Main {
+    static void run(String label, ExecutorService exec, int tasks) {
+        long t0 = System.nanoTime();
+        try (exec) {
+            for (int i = 0; i < tasks; i++) {
+                exec.submit(() -> { Thread.sleep(100); return null; });
+            }
+        }
+        System.out.printf("%-28s %6d tasks in %6.2f s%n", label, tasks, (System.nanoTime() - t0) / 1e9);
+    }
+
+    public static void main(String[] args) {
+        run("fixed pool, 200 platform", Executors.newFixedThreadPool(200), 10_000);
+        run("virtual thread per task", Executors.newVirtualThreadPerTaskExecutor(), 10_000);
+        run("virtual thread per task", Executors.newVirtualThreadPerTaskExecutor(), 100_000);
+    }
+}
+```
+
+```text
+fixed pool, 200 platform      10000 tasks in   5.11 s
+virtual thread per task       10000 tasks in   0.18 s
+virtual thread per task      100000 tasks in   0.47 s
+```
+
+</Run>
+
+The pool of 200 can only wait for 200 sleeps at once: 10,000 tasks of 100 ms take 50 rounds, about five seconds. Virtual threads wait for all of them at once. Even a hundred thousand took under half a second on this four-core machine.
+
+Virtual threads don't make computing faster. A CPU-bound task still needs a core:
+
+<Run title="4. CPU work: no speed-up from more threads">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static long countPrimes(int from, int to) {
+        long n = 0;
+        outer:
+        for (int x = Math.max(2, from); x < to; x++) {
+            for (int d = 2; (long) d * d <= x; d++) if (x % d == 0) continue outer;
+            n++;
+        }
+        return n;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int cores = Runtime.getRuntime().availableProcessors();
+        List<Callable<Long>> slices = new ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            int from = i * 2_000, to = from + 2_000;
+            slices.add(() -> countPrimes(from, to));
+        }
+        long viaVirtual = 0, viaPool = 0;
+        try (ExecutorService v = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Future<Long> f : v.invokeAll(slices)) viaVirtual += f.get();
+        }
+        try (ExecutorService p = Executors.newFixedThreadPool(cores)) {
+            for (Future<Long> f : p.invokeAll(slices)) viaPool += f.get();
+        }
+        System.out.println("primes below 2,000,000: " + viaVirtual + " (virtual), " + viaPool + " (pool)");
+        System.out.println("both use at most " + cores + " cores at a time; carriers = cores by default");
+    }
+}
+```
+
+```text
+primes below 2,000,000: 148933 (virtual), 148933 (pool)
+both use at most 4 cores at a time; carriers = cores by default
+```
+
+</Run>
+
+Both give the same answer in about the same time, because the virtual threads run on a carrier pool with one thread per core. A thousand virtual threads can't compute faster than the cores underneath them.
+
+Limit concurrency with a `Semaphore`, not a pool: a thousand virtual threads, but at most five may use the "database" at once.
+
+<Run title="5. A Semaphore instead of a small pool">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    static final Semaphore connections = new Semaphore(5);
+    static final AtomicInteger inUse = new AtomicInteger();
+    static final AtomicInteger mostAtOnce = new AtomicInteger();
+
+    static int query(int id) throws InterruptedException {
+        connections.acquire();
+        try {
+            int now = inUse.incrementAndGet();
+            mostAtOnce.accumulateAndGet(now, Math::max);
+            Thread.sleep(5);                        // the database is busy
+            return id % 7;
+        } finally {
+            inUse.decrementAndGet();
+            connections.release();
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        LongAdder total = new LongAdder();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 1_000; i++) {
+                int id = i;
+                exec.submit(() -> { total.add(query(id)); return null; });
+            }
+        }
+        System.out.println("1,000 queries, sum of results " + total.sum());
+        System.out.println("never more than 5 at once: " + (mostAtOnce.get() <= 5) + " (max was " + mostAtOnce.get() + ")");
+    }
+}
+```
+
+```text
+1,000 queries, sum of results 2997
+never more than 5 at once: true (max was 5)
+```
+
+</Run>
+
+Context with a scoped value: the current customer is visible to every method called inside `run`, without being passed as a parameter, and to nothing outside it.
+
+<Run title="6. ScopedValue instead of ThreadLocal">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static final ScopedValue<String> CUSTOMER = ScopedValue.newInstance();
+
+    static String handle(String drink) {
+        return brew(drink) + " for " + CUSTOMER.get();
+    }
+
+    static String brew(String drink) {
+        log("brewing " + drink);
+        return "a " + drink;
+    }
+
+    static void log(String msg) {
+        String who = CUSTOMER.isBound() ? CUSTOMER.get() : "nobody";
+        System.out.println("[" + who + "] " + msg);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(ScopedValue.where(CUSTOMER, "Mahin").call(() -> handle("flat white")));
+        log("between requests");
+
+        List<String> results = new ArrayList<>();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<String>> fs = new ArrayList<>();
+            for (String name : List.of("Ana", "Rafi", "Nadia")) {
+                fs.add(exec.submit(() -> ScopedValue.where(CUSTOMER, name).call(() -> {
+                    String cup = "a tea for " + CUSTOMER.get();
+                    ScopedValue.where(CUSTOMER, name + "'s friend").run(() -> {});   // rebinding nests, then ends
+                    return cup + " (still " + CUSTOMER.get() + ")";
+                })));
+            }
+            for (Future<String> f : fs) results.add(f.get());
+        }
+        results.forEach(System.out::println);
+        try {
+            CUSTOMER.get();
+        } catch (NoSuchElementException e) {
+            System.out.println("outside any binding: NoSuchElementException");
+        }
+    }
+}
+```
+
+```text
+[Mahin] brewing flat white
+a flat white for Mahin
+[nobody] between requests
+a tea for Ana (still Ana)
+a tea for Rafi (still Rafi)
+a tea for Nadia (still Nadia)
+outside any binding: NoSuchElementException
+```
+
+</Run>
+
+Unlike a `ThreadLocal`, a scoped value can't be changed with a setter; you rebind it for a nested call, and the old value comes back when that call returns. That makes it impossible to leak a value into the next request handled by the same thread, a classic `ThreadLocal` bug in thread pools.
+
+### Structured concurrency, in a shell
+
+Because `StructuredTaskScope` is a preview API in Java 25, it needs `--enable-preview`. This program forks two subtasks, then shows a failing subtask cancelling its sibling, and a "first success wins" scope:
+
+```java
+import java.util.concurrent.StructuredTaskScope;
+import java.util.concurrent.StructuredTaskScope.*;
+
+public class Sc {
+    static String fetch(String what, int ms) throws InterruptedException { Thread.sleep(ms); return what; }
+
+    public static void main(String[] args) throws Exception {
+        try (var scope = StructuredTaskScope.open()) {
+            Subtask<String> menu = scope.fork(() -> fetch("menu", 100));
+            Subtask<String> prices = scope.fork(() -> fetch("prices", 50));
+            scope.join();
+            System.out.println(menu.get() + " + " + prices.get());
+        }
+        try (var scope = StructuredTaskScope.open()) {
+            scope.fork(() -> fetch("menu", 1000));
+            scope.fork(() -> { Thread.sleep(50); throw new IllegalStateException("prices down"); });
+            scope.join();
+        } catch (StructuredTaskScope.FailedException e) {
+            System.out.println("failed: " + e.getCause());
+        }
+        try (var scope = StructuredTaskScope.open(Joiner.<String>anySuccessfulResultOrThrow())) {
+            scope.fork(() -> fetch("slow mirror", 300));
+            scope.fork(() -> fetch("fast mirror", 30));
+            System.out.println("first: " + scope.join());
+        }
+    }
+}
+```
+
+```shell
+$ java --enable-preview --source 25 Sc.java
+menu + prices
+failed: java.lang.IllegalStateException: prices down
+first: fast mirror
+```
+
+In the second scope, the one-second "menu" subtask is cancelled (interrupted) as soon as "prices" fails, so the scope ends after about 50 ms instead of a second. In the third, the slow mirror is cancelled when the fast one answers.
+
+<Callout kind="core">
+A virtual thread's stack frames live in heap objects called <b>stack chunks</b>. Unmounting copies the frames from the carrier's stack into a chunk; mounting copies them back, lazily, a few frames at a time. Because the frames are ordinary heap data, an idle virtual thread costs only the memory its frames actually use, often a few hundred bytes, and the garbage collector manages it like any other object. The carriers form a dedicated <code>ForkJoinPool</code>, sized to the number of cores.
+</Callout>
+
+## <span class="sec-tag">The project</span>Ten thousand simulated requests
+
+A café chain's order service gets ten thousand requests at once. Handling each one means three slow calls: look up the customer (30 ms), check stock (20 ms), charge the card (40 ms), with at most 50 card payments allowed in flight at a time. The code is plain blocking code, one virtual thread per request, with a scoped value carrying the request id into the logging.
+
+<Run title="7. Order service">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+
+public class Main {
+    record Request(int id, String customer, String drink) {}
+    record Response(int id, String status, int cents) {}
+
+    static final ScopedValue<Integer> REQUEST_ID = ScopedValue.newInstance();
+    static final Semaphore cardGateway = new Semaphore(50);
+    static final AtomicInteger paymentsInFlight = new AtomicInteger();
+    static final AtomicInteger mostPayments = new AtomicInteger();
+    static final Map<String, Integer> PRICES = Map.of("latte", 320, "tea", 220, "mocha", 350, "matcha", 400);
+    static final List<String> problems = Collections.synchronizedList(new ArrayList<>());
+
+    static void pause(int ms) throws InterruptedException { Thread.sleep(ms); }
+
+    static String lookUpCustomer(String name) throws InterruptedException {
+        pause(30);
+        return name.toUpperCase();
+    }
+
+    static boolean inStock(String drink) throws InterruptedException {
+        pause(20);
+        return !drink.equals("matcha");
+    }
+
+    static void charge(int cents) throws InterruptedException {
+        cardGateway.acquire();
+        try {
+            mostPayments.accumulateAndGet(paymentsInFlight.incrementAndGet(), Math::max);
+            pause(40);
+        } finally {
+            paymentsInFlight.decrementAndGet();
+            cardGateway.release();
+        }
+    }
+
+    static Response handle(Request r) throws InterruptedException {
+        String customer = lookUpCustomer(r.customer());
+        if (!inStock(r.drink())) {
+            if (problems.size() < 3) problems.add("request " + REQUEST_ID.get() + ": no " + r.drink() + " for " + customer);
+            return new Response(r.id(), "out of stock", 0);
+        }
+        int cents = PRICES.get(r.drink());
+        charge(cents);
+        return new Response(r.id(), "served", cents);
+    }
+
+    public static void main(String[] args) throws Exception {
+        String[] names = {"Mahin", "Rafi", "Ana", "Nadia", "Tom"};
+        String[] drinks = {"latte", "tea", "mocha", "latte", "matcha", "tea", "latte"};
+        List<Request> requests = new ArrayList<>();
+        for (int i = 0; i < 10_000; i++) requests.add(new Request(i, names[i % names.length], drinks[i % drinks.length]));
+
+        long t0 = System.nanoTime();
+        List<Future<Response>> futures = new ArrayList<>();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (Request r : requests) {
+                futures.add(exec.submit(() -> ScopedValue.where(REQUEST_ID, r.id()).call(() -> handle(r))));
+            }
+        }
+        double seconds = (System.nanoTime() - t0) / 1e9;
+
+        Map<String, Integer> byStatus = new TreeMap<>();
+        long takings = 0;
+        for (Future<Response> f : futures) {
+            Response resp = f.resultNow();
+            byStatus.merge(resp.status(), 1, Integer::sum);
+            takings += resp.cents();
+        }
+        System.out.println("responses: " + byStatus);
+        System.out.printf("takings: %,d.%02d%n", takings / 100, takings % 100);
+        System.out.println("payments in flight never above 50: " + (mostPayments.get() <= 50));
+        System.out.println("first problems logged: " + problems.stream().sorted().limit(3).count() + " of them, e.g. "
+                + problems.stream().sorted().findFirst().orElse("none").replaceAll("\\d+", "N"));
+        System.out.println("10,000 requests of 90 ms each finished in well under 20 s: " + (seconds < 20));
+    }
+}
+```
+
+```text
+responses: {out of stock=1428, served=8572}
+takings: 25,002.10
+payments in flight never above 50: true
+first problems logged: 3 of them, e.g. request N: no matcha for RAFI
+10,000 requests of 90 ms each finished in well under 20 s: true
+```
+
+</Run>
+
+What makes it scale:
+
+- **One virtual thread per request.** Ten thousand of them exist at once, and each one blocks freely in `Thread.sleep`, standing in for network calls. No callbacks, no `CompletableFuture` chain.
+- **The real bottleneck is the card gateway.** With 50 payments of 40 ms at a time, 8,572 paid orders need at least 8,572 × 40 ÷ 50 ms, about 7 seconds. The semaphore enforces the limit; the threads waiting for it cost almost nothing.
+- **Request context travels in a scoped value.** `handle` and the log messages read `REQUEST_ID` without it being passed as a parameter. Every request has its own binding, even though they share carrier threads.
+- **The code is the same shape you'd write for one request.** That's the whole point of virtual threads: the simple style is now the scalable one.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"You need to run 50,000 tasks that each wait about a second for a web service. What's the simplest scalable choice?", o:["Executors.newFixedThreadPool(50_000)","Executors.newVirtualThreadPerTaskExecutor()","A parallel stream","One thread doing them in a loop"], a:1, w:"Waiting tasks are what virtual threads are for. 50,000 platform threads would exhaust memory."},
+{q:"Will virtual threads make a CPU-heavy calculation faster than a fixed pool sized to the number of cores?", o:["Yes, much faster","No: they still run on one carrier per core, so the computing power is the same","Only for recursive code","Only with structured concurrency"], a:1, w:"Virtual threads improve throughput for waiting, not raw computation."},
+{q:"How should you limit a thousand virtual threads to 10 database connections?", o:["Use a pool of 10 virtual threads","Use a Semaphore with 10 permits around the database call","Call Thread.yield()","Use synchronized"], a:1, w:"Don't pool virtual threads; create one per task and limit access to the scarce resource with a Semaphore."},
+{q:"What changed for synchronized and virtual threads in JDK 24?", o:["synchronized was removed","A virtual thread blocking inside synchronized no longer pins its carrier thread","synchronized became faster than volatile","Virtual threads can no longer use synchronized"], a:1, w:"JEP 491 lets virtual threads unmount while blocked in synchronized, removing the main cause of pinning."},
+{q:"What happens to sibling subtasks in a StructuredTaskScope when one fails (with the default joiner)?", o:["They keep running in the background","They are cancelled, and join() throws","The failure is ignored","The JVM exits"], a:1, w:"Structured concurrency treats the subtasks as one unit: a failure cancels the rest, so nothing outlives the scope."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A million virtual threads
+
+Start one million virtual threads that each add 1 to a `LongAdder` and then sleep 10 ms, using `newVirtualThreadPerTaskExecutor`. Print the final sum and whether it finished in under 30 seconds.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A million" check="local">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.LongAdder;
+
+public class Main {
+    public static void main(String[] args) {
+        LongAdder count = new LongAdder();
+        long t0 = System.nanoTime();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 1_000_000; i++) {
+                exec.submit(() -> {
+                    count.increment();
+                    Thread.sleep(10);
+                    return null;
+                });
+            }
+        }
+        System.out.println("sum " + count.sum());
+        System.out.println("under 30 s: " + ((System.nanoTime() - t0) / 1e9 < 30));
+    }
+}
+```
+
+```text
+sum 1000000
+under 30 s: true
+```
+
+</Run>
+
+A million platform threads would need a terabyte of reserved stack. A million virtual threads fit in a few hundred megabytes of heap at most, and most of them are only alive for ten milliseconds.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fetch a page's parts in parallel
+
+A product page needs three things: the product (60 ms), its reviews (90 ms) and its stock level (30 ms). Write `loadPage()` that fetches all three on virtual threads at once with an executor and `Future`s, and returns a record with all three. Print it and whether it took under 150 ms rather than the 180 ms of doing them one by one.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Product page">
+
+```java
+import java.util.concurrent.*;
+
+public class Main {
+    record Page(String product, int reviews, int stock) {}
+
+    static <T> T slow(T value, int ms) throws InterruptedException {
+        Thread.sleep(ms);
+        return value;
+    }
+
+    static Page loadPage() throws Exception {
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            Future<String> product = exec.submit(() -> slow("Ethiopian beans 250 g", 60));
+            Future<Integer> reviews = exec.submit(() -> slow(128, 90));
+            Future<Integer> stock = exec.submit(() -> slow(17, 30));
+            return new Page(product.get(), reviews.get(), stock.get());
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        long t0 = System.nanoTime();
+        Page p = loadPage();
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        System.out.println(p);
+        System.out.println("under 150 ms: " + (ms < 150));
+    }
+}
+```
+
+```text
+Page[product=Ethiopian beans 250 g, reviews=128, stock=17]
+under 150 ms: true
+```
+
+</Run>
+
+The slowest part decides the time: about 90 ms. With structured concurrency (once it's final) the same method would also cancel the other two if one failed.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Which thread am I on?
+
+Start 6 virtual threads that each record the name of their carrier thread before and after a 20 ms sleep. `Thread.currentThread().toString()` on a virtual thread includes the carrier, like `VirtualThread[#29]/runnable@ForkJoinPool-1-worker-1`. Print how many virtual threads came back on a different carrier than they started on (it will vary), and the number of different carriers used, which is at most the number of cores.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Carriers" check="skip">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static String carrier() {
+        String s = Thread.currentThread().toString();
+        return s.substring(s.indexOf('@') + 1);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Set<String> carriers = ConcurrentHashMap.newKeySet();
+        List<Future<Boolean>> moved = new ArrayList<>();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 6; i++) {
+                moved.add(exec.submit(() -> {
+                    String before = carrier();
+                    Thread.sleep(20);
+                    String after = carrier();
+                    carriers.add(before);
+                    carriers.add(after);
+                    return !before.equals(after);
+                }));
+            }
+        }
+        long changed = 0;
+        for (Future<Boolean> f : moved) if (f.get()) changed++;
+        System.out.println("threads that changed carrier: " + changed + " of 6");
+        System.out.println("carriers used: " + carriers.size() + ", cores: " + Runtime.getRuntime().availableProcessors());
+    }
+}
+```
+
+```text
+threads that changed carrier: 4 of 6
+carriers used: 4, cores: 4
+```
+
+</Run>
+
+A virtual thread isn't tied to a carrier: after it unmounts to sleep, it resumes on whichever carrier is free. That's also why `synchronized` used to pin: the lock was recorded against the carrier, not the virtual thread, until JDK 24 changed that.
+
+</details>
+</div>
