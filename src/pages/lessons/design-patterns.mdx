@@ -1,0 +1,802 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Design patterns in modern Java"
+track: a
+module: a8
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A design pattern is a well-known shape for code that has to change in a particular way: a new pricing rule, a new kind of listener, a new extra on a drink. You'll build the patterns you'll meet most in real Java code (builder, static factory, singleton, strategy, observer, decorator, adapter, command and template method), see how lambdas, records, enums and sealed types make most of them much shorter than the classic versions, and learn when a pattern is overkill. The project is a café till that uses five patterns together."
+next:
+  href: lessons/what-the-jvm-is/
+  label: "Next: What the JVM actually is"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Three families of patterns
+
+<Fig name="a8-patterns" wide caption="The classic patterns fall into three families: <b>creational</b> (how objects are made), <b>structural</b> (how objects are wrapped and combined) and <b>behavioural</b> (how behaviour is passed around and swapped). Each one names a problem and a known shape of solution." />
+
+Three ideas carry this lesson:
+
+1. **A pattern is a name for a solution you'd reach anyway.** Saying "make the discount a strategy" tells another developer the whole design in four words. The value is shared vocabulary, not the class diagram.
+2. **Most patterns are about one thing changing without touching the rest.** Strategy lets the algorithm change, observer lets the listeners change, decorator lets the features change. Ask "what will change?" and the pattern follows.
+3. **Modern Java shrinks them.** An interface with one method plus a lambda is a strategy or a command; an `enum` is the best singleton; a `record` with a static factory replaces many builders. Write the small version first and grow it only when needed.
+
+## <span class="sec-tag">The theory</span>The patterns you'll actually use
+
+### Creational
+
+- **Static factory method:** `Drink.of("latte")`, `List.of(...)`, `Optional.empty()`. Unlike a constructor it has a name, can return a cached object or a subtype, and can refuse bad input with a clear message.
+- **Builder:** for objects with many optional parts, `Order.builder().customer("Ana").add("latte").takeaway().build()`. It avoids constructors with eight parameters in a row, and the final `build()` can check the whole object at once.
+- **Singleton:** exactly one instance. In Java, write it as an `enum` with one constant: thread-safe, serialization-safe and impossible to copy by reflection. Use sparingly; a singleton is global state, which makes testing harder. Passing the object in (dependency injection) is usually better.
+
+### Structural
+
+- **Decorator:** wrap an object in another with the same interface to add behaviour: `new BufferedReader(new FileReader(...))` is a decorator chain you already used. Each wrapper adds one thing.
+- **Adapter:** make an existing class fit an interface it wasn't written for, such as a third-party payment library behind your own `PaymentGateway` interface. Your code then depends on your interface, not on their API.
+- **Composite:** treat a group like a single item: a combo meal that is itself a menu item whose price is the sum of its parts.
+
+### Behavioural
+
+- **Strategy:** pass the varying algorithm in as an object. `list.sort(comparator)` takes a strategy. In modern Java the strategy is usually a lambda.
+- **Observer:** objects subscribe to events and are told when they happen: button click listeners, "order placed" notifications. The subject doesn't know what its observers do.
+- **Command:** turn an action into an object you can store, queue, log or undo.
+- **Template method:** a base method fixes the steps of an algorithm and subclasses fill in some of them. Often replaced today by passing a lambda for the varying step.
+- **Iterator:** walk a collection without knowing its structure: every `for (x : collection)` uses one.
+
+### When not to use a pattern
+
+A pattern adds names, types and indirection. If there's one pricing rule and no sign of a second, a plain method is better than a `PricingStrategy` interface with one implementation and a factory to choose it. "You aren't gonna need it" (YAGNI) is a principle too: refactor towards a pattern when the second case actually arrives.
+
+<Callout kind="cs">
+The patterns are the same in C#. C# delegates and events give you strategy and observer in the language itself; in Java the equivalents are functional interfaces (<code>Function</code>, <code>Consumer</code>, your own) and lists of listeners. Java's <code>enum</code> singleton has no direct C# counterpart; C# usually uses a static readonly instance or <code>Lazy&lt;T&gt;</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Each pattern, small
+
+**Static factory and builder.** A record with a factory that validates, and a builder for an object with many optional parts:
+
+<Run title="1. Static factory and builder">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Drink(String name, int cents) {
+        private static final Map<String, Integer> MENU = Map.of("latte", 320, "tea", 220, "mocha", 350);
+        static Drink of(String name) {
+            Integer price = MENU.get(name);
+            if (price == null) throw new IllegalArgumentException("not on the menu: " + name);
+            return new Drink(name, price);
+        }
+    }
+
+    static final class Order {
+        private final String customer;
+        private final List<Drink> drinks;
+        private final boolean takeaway;
+        private final String note;
+
+        private Order(Builder b) {
+            this.customer = b.customer;
+            this.drinks = List.copyOf(b.drinks);
+            this.takeaway = b.takeaway;
+            this.note = b.note;
+        }
+
+        static Builder builder() { return new Builder(); }
+
+        @Override public String toString() {
+            int total = drinks.stream().mapToInt(Drink::cents).sum();
+            return customer + ": " + drinks.stream().map(Drink::name).toList() + (takeaway ? " to go" : " to stay")
+                    + (note.isEmpty() ? "" : " (" + note + ")") + ", total " + total;
+        }
+
+        static final class Builder {
+            private String customer;
+            private final List<Drink> drinks = new ArrayList<>();
+            private boolean takeaway;
+            private String note = "";
+
+            Builder customer(String c) { this.customer = c; return this; }
+            Builder add(String drink) { drinks.add(Drink.of(drink)); return this; }
+            Builder takeaway() { this.takeaway = true; return this; }
+            Builder note(String n) { this.note = n; return this; }
+
+            Order build() {
+                if (customer == null || customer.isBlank()) throw new IllegalStateException("an order needs a customer");
+                if (drinks.isEmpty()) throw new IllegalStateException("an order needs at least one drink");
+                return new Order(this);
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        System.out.println(Drink.of("latte"));
+        System.out.println(Order.builder().customer("Ana").add("latte").add("tea").takeaway().note("oat milk").build());
+        System.out.println(Order.builder().customer("Tom").add("mocha").build());
+        for (Runnable bad : List.<Runnable>of(
+                () -> Drink.of("espresso martini"),
+                () -> Order.builder().add("tea").build(),
+                () -> Order.builder().customer("Rafi").build())) {
+            try { bad.run(); } catch (RuntimeException e) { System.out.println(e.getClass().getSimpleName() + ": " + e.getMessage()); }
+        }
+    }
+}
+```
+
+```text
+Drink[name=latte, cents=320]
+Ana: [latte, tea] to go (oat milk), total 540
+Tom: [mocha] to stay, total 350
+IllegalArgumentException: not on the menu: espresso martini
+IllegalStateException: an order needs a customer
+IllegalStateException: an order needs at least one drink
+```
+
+</Run>
+
+The builder's methods each return `this`, so calls chain. `build()` is the one place that checks the finished object, and `Order` itself is immutable: no setters, and `List.copyOf` takes a frozen copy.
+
+**Singleton as an enum.** One instance, created when the class is first used, safe across threads:
+
+<Run title="2. Enum singleton">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    enum TicketMachine {
+        INSTANCE;
+        private final AtomicInteger next = new AtomicInteger(100);
+        int take() { return next.incrementAndGet(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        TicketMachine a = TicketMachine.INSTANCE, b = TicketMachine.valueOf("INSTANCE");
+        System.out.println("same object? " + (a == b));
+        System.out.println("first tickets: " + a.take() + ", " + b.take());
+
+        ConcurrentHashMap<Integer, Boolean> seen = new ConcurrentHashMap<>();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 1_000; i++) exec.submit(() -> seen.put(TicketMachine.INSTANCE.take(), true));
+        }
+        System.out.println("1,000 tickets from many threads, all different: " + (seen.size() == 1_000));
+        try {
+            var c = TicketMachine.class.getDeclaredConstructors()[0];
+            c.setAccessible(true);
+            c.newInstance("SECOND", 1);
+        } catch (Exception e) {
+            System.out.println("making a second one by reflection: " + e.getClass().getSimpleName());
+        }
+    }
+}
+```
+
+```text
+same object? true
+first tickets: 101, 102
+1,000 tickets from many threads, all different: true
+making a second one by reflection: IllegalArgumentException
+```
+
+</Run>
+
+The JVM guarantees an enum constant is created exactly once, and reflection refuses to construct another. Remember the caution: code that calls `TicketMachine.INSTANCE` directly is hard to test with a fake machine. Prefer to pass the machine in as a parameter.
+
+**Strategy.** The discount rule varies, so it's passed in. The classic version is an interface with classes; the modern version is the same interface with lambdas:
+
+<Run title="3. Strategy with lambdas">
+
+```java
+import java.time.*;
+import java.util.*;
+
+public class Main {
+    @FunctionalInterface
+    interface Discount {
+        int apply(int cents);
+        default Discount then(Discount next) { return c -> next.apply(apply(c)); }
+        static Discount none() { return c -> c; }
+        static Discount percent(int p) { return c -> c - c * p / 100; }
+        static Discount minus(int off) { return c -> Math.max(0, c - off); }
+    }
+
+    record Till(Discount rule) {
+        int charge(int cents) { return rule.apply(cents); }
+    }
+
+    static Discount forTime(LocalTime t) {
+        if (t.isBefore(LocalTime.of(9, 0))) return Discount.percent(20);                // early bird
+        if (t.isAfter(LocalTime.of(16, 0))) return Discount.minus(50);                  // afternoon
+        return Discount.none();
+    }
+
+    public static void main(String[] args) {
+        int basket = 960;
+        Map<String, Discount> rules = new LinkedHashMap<>();
+        rules.put("none", Discount.none());
+        rules.put("10% off", Discount.percent(10));
+        rules.put("50 off", Discount.minus(50));
+        rules.put("10% then 50 off", Discount.percent(10).then(Discount.minus(50)));
+        rules.put("staff (lambda)", c -> c / 2);
+        rules.forEach((name, rule) -> System.out.printf("%-18s %d%n", name, new Till(rule).charge(basket)));
+
+        for (LocalTime t : List.of(LocalTime.of(8, 15), LocalTime.of(12, 0), LocalTime.of(17, 30)))
+            System.out.println("at " + t + ": " + new Till(forTime(t)).charge(basket));
+    }
+}
+```
+
+```text
+none               960
+10% off            864
+50 off             910
+10% then 50 off    814
+staff (lambda)     480
+at 08:15: 768
+at 12:00: 960
+at 17:30: 910
+```
+
+</Run>
+
+`Till` doesn't know any discount rules; it just applies whichever one it's given. Adding a new rule touches no existing code. The default method `then` composes strategies, the same trick `Comparator.thenComparing` uses.
+
+**Observer.** The kitchen display, the loyalty program and the sales log all want to know when an order is placed. The till keeps a list of listeners and tells each one:
+
+<Run title="4. Observer">
+
+```java
+import java.util.*;
+import java.util.function.Consumer;
+
+public class Main {
+    record OrderPlaced(int id, String customer, List<String> drinks, int cents) {}
+
+    static class EventBus<E> {
+        private final List<Consumer<? super E>> listeners = new ArrayList<>();
+        Runnable subscribe(Consumer<? super E> l) {
+            listeners.add(l);
+            return () -> listeners.remove(l);             // call it to unsubscribe
+        }
+        void publish(E event) {
+            for (Consumer<? super E> l : List.copyOf(listeners)) {
+                try { l.accept(event); }
+                catch (RuntimeException e) { System.out.println("  (a listener failed: " + e.getMessage() + ")"); }
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        EventBus<OrderPlaced> bus = new EventBus<>();
+        Map<String, Integer> points = new TreeMap<>();
+        int[] takings = {0};
+
+        bus.subscribe(e -> System.out.println("  kitchen: make " + e.drinks() + " for #" + e.id()));
+        Runnable stopLoyalty = bus.subscribe(e -> points.merge(e.customer(), e.cents() / 100, Integer::sum));
+        bus.subscribe(e -> takings[0] += e.cents());
+        bus.subscribe(e -> { if (e.drinks().contains("matcha")) throw new IllegalStateException("printer out of paper"); });
+
+        System.out.println("order 1"); bus.publish(new OrderPlaced(1, "Ana", List.of("latte", "tea"), 540));
+        System.out.println("order 2"); bus.publish(new OrderPlaced(2, "Tom", List.of("matcha"), 400));
+        stopLoyalty.run();
+        System.out.println("order 3"); bus.publish(new OrderPlaced(3, "Ana", List.of("mocha"), 350));
+        System.out.println("points " + points + ", takings " + takings[0]);
+    }
+}
+```
+
+```text
+order 1
+  kitchen: make [latte, tea] for #1
+order 2
+  kitchen: make [matcha] for #2
+  (a listener failed: printer out of paper)
+order 3
+  kitchen: make [mocha] for #3
+points {Ana=5, Tom=4}, takings 1290
+```
+
+</Run>
+
+The bus knows nothing about kitchens or loyalty. Two details matter in real code: one failing listener mustn't stop the others, and `publish` loops over a copy, so a listener that unsubscribes during an event doesn't break the loop.
+
+**Decorator.** Each extra wraps a drink and adds to its price and description. Any number of extras, in any order, without a class for every combination:
+
+<Run title="5. Decorator">
+
+```java
+import java.util.List;
+
+public class Main {
+    interface Drink {
+        String describe();
+        int cents();
+    }
+
+    record Base(String name, int cents) implements Drink {
+        public String describe() { return name; }
+    }
+
+    record Extra(Drink inner, String what, int add) implements Drink {
+        public String describe() { return inner.describe() + " + " + what; }
+        public int cents() { return inner.cents() + add; }
+    }
+
+    static Drink oatMilk(Drink d) { return new Extra(d, "oat milk", 40); }
+    static Drink extraShot(Drink d) { return new Extra(d, "extra shot", 60); }
+    static Drink syrup(Drink d, String flavour) { return new Extra(d, flavour + " syrup", 30); }
+
+    public static void main(String[] args) {
+        Drink plain = new Base("latte", 320);
+        Drink fancy = syrup(extraShot(oatMilk(plain)), "vanilla");
+        Drink doubleShot = extraShot(extraShot(new Base("flat white", 330)));
+        for (Drink d : List.of(plain, fancy, doubleShot))
+            System.out.printf("%-48s %d%n", d.describe(), d.cents());
+    }
+}
+```
+
+```text
+latte                                            320
+latte + oat milk + extra shot + vanilla syrup    450
+flat white + extra shot + extra shot             450
+```
+
+</Run>
+
+With subclasses you'd need `LatteWithOatMilk`, `LatteWithOatMilkAndShot`, and so on: one class per combination. Decorators need one class per extra. Java's I/O streams are built exactly this way.
+
+**Adapter and command.** An old receipt printer with its own odd API is adapted to the `Printer` interface the till expects. Each till action is a command object, so the till can undo the last one:
+
+<Run title="6. Adapter and command with undo">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a library we can't change
+    static class LegacyThermalPrinter {
+        void feedAndPrint(char[] text, int copies) {
+            for (int i = 0; i < copies; i++) System.out.println("  [printer] " + new String(text));
+        }
+    }
+
+    interface Printer { void print(String line); }
+
+    static Printer adapt(LegacyThermalPrinter old) {
+        return line -> old.feedAndPrint(line.toUpperCase().toCharArray(), 1);      // the adapter
+    }
+
+    interface Command {
+        void run();
+        void undo();
+        String name();
+    }
+
+    static class Basket {
+        final List<String> items = new ArrayList<>();
+        final Deque<Command> history = new ArrayDeque<>();
+        void apply(Command c) { c.run(); history.push(c); }
+        void undoLast() {
+            Command c = history.poll();
+            if (c == null) { System.out.println("  nothing to undo"); return; }
+            c.undo();
+            System.out.println("  undid: " + c.name());
+        }
+    }
+
+    static Command add(Basket b, String item) {
+        return new Command() {
+            public void run() { b.items.add(item); }
+            public void undo() { b.items.remove(b.items.size() - 1); }
+            public String name() { return "add " + item; }
+        };
+    }
+
+    static Command clear(Basket b) {
+        List<String> saved = new ArrayList<>();
+        return new Command() {
+            public void run() { saved.clear(); saved.addAll(b.items); b.items.clear(); }
+            public void undo() { b.items.addAll(saved); }
+            public String name() { return "clear basket"; }
+        };
+    }
+
+    public static void main(String[] args) {
+        Printer printer = adapt(new LegacyThermalPrinter());
+        Basket b = new Basket();
+        b.apply(add(b, "latte"));
+        b.apply(add(b, "tea"));
+        b.apply(add(b, "muffin"));
+        System.out.println("basket " + b.items);
+        b.undoLast();
+        b.apply(clear(b));
+        System.out.println("basket " + b.items);
+        b.undoLast();
+        System.out.println("basket " + b.items);
+        printer.print("receipt: " + String.join(", ", b.items));
+        b.undoLast(); b.undoLast(); b.undoLast();
+    }
+}
+```
+
+```text
+basket [latte, tea, muffin]
+  undid: add muffin
+basket []
+  undid: clear basket
+basket [latte, tea]
+  [printer] RECEIPT: LATTE, TEA
+  undid: add tea
+  undid: add latte
+  nothing to undo
+```
+
+</Run>
+
+The till code only ever sees `Printer`, so replacing the old printer means writing one new adapter. Each command remembers what it needs to reverse itself (`clear` keeps the items it removed), and a stack of commands gives multi-level undo, the way every text editor does it.
+
+**Template method, then and now.** The steps of making any drink are fixed; only the brewing step differs. First as an abstract class, then as a method that takes the varying step as a lambda:
+
+<Run title="7. Template method, two ways">
+
+```java
+import java.util.function.Supplier;
+
+public class Main {
+    abstract static class Recipe {
+        final String make() {                                   // the template: fixed order of steps
+            return "boil water -> " + brew() + " -> pour -> " + (wantsMilk() ? "add milk" : "no milk");
+        }
+        abstract String brew();                                  // subclasses must fill this in
+        boolean wantsMilk() { return false; }                    // and may change this "hook"
+    }
+
+    static class Tea extends Recipe {
+        String brew() { return "steep the leaves 3 min"; }
+    }
+
+    static class Latte extends Recipe {
+        String brew() { return "pull an espresso shot"; }
+        @Override boolean wantsMilk() { return true; }
+    }
+
+    static String make(Supplier<String> brew, boolean milk) {     // the same idea with a lambda
+        return "boil water -> " + brew.get() + " -> pour -> " + (milk ? "add milk" : "no milk");
+    }
+
+    public static void main(String[] args) {
+        System.out.println("tea:    " + new Tea().make());
+        System.out.println("latte:  " + new Latte().make());
+        System.out.println("matcha: " + make(() -> "whisk the powder", true));
+    }
+}
+```
+
+```text
+tea:    boil water -> steep the leaves 3 min -> pour -> no milk
+latte:  boil water -> pull an espresso shot -> pour -> add milk
+matcha: boil water -> whisk the powder -> pour -> add milk
+```
+
+</Run>
+
+`make` is `final` so subclasses can't change the order of steps, only fill them in. The lambda version needs no class hierarchy at all, which is why template methods are rarer in new Java code.
+
+<Callout kind="core">
+Several JDK classes are patterns you already use: <code>Collections.unmodifiableList</code> is a decorator, <code>Arrays.asList</code> is an adapter from an array to a <code>List</code>, <code>Iterator</code> is the iterator pattern, <code>Comparator</code> is a strategy, <code>StringBuilder</code> and <code>HttpRequest.newBuilder()</code> are builders, <code>Runtime.getRuntime()</code> is a singleton, and <code>InputStream.read(byte[])</code> is a template method built on the abstract <code>read()</code>. Spring, which you'll meet in section 7, is largely built from factories, proxies (decorators) and observers.
+</Callout>
+
+## <span class="sec-tag">The project</span>A café till built from five patterns
+
+The till takes orders built with a builder, prices drinks with decorators, applies a pricing strategy chosen at run time, records every action as an undoable command, and publishes events to observers (kitchen and loyalty). Each pattern solves one thing that changes, and `main` reads like a description of a shift at the counter.
+
+<Run title="8. Café till">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    // --- decorator: drinks and extras
+    interface Item { String label(); int cents(); }
+    record Drink(String label, int cents) implements Item {}
+    record WithExtra(Item inner, String extra, int add) implements Item {
+        public String label() { return inner.label() + "+" + extra; }
+        public int cents() { return inner.cents() + add; }
+    }
+
+    // --- strategy: pricing
+    interface Pricing extends UnaryOperator<Integer> {
+        static Pricing standard() { return c -> c; }
+        static Pricing happyHour() { return c -> c * 80 / 100; }
+        static Pricing loyalty(int pointsToSpend) { return c -> Math.max(0, c - pointsToSpend * 10); }
+    }
+
+    // --- observer: events
+    sealed interface Event permits Paid, Voided {}
+    record Paid(int ticket, String customer, List<String> items, int cents) implements Event {}
+    record Voided(int ticket) implements Event {}
+
+    static class Till {
+        private final List<Consumer<Event>> observers = new ArrayList<>();
+        private final Deque<Runnable> undo = new ArrayDeque<>();      // command pattern: undo actions
+        private final List<Item> basket = new ArrayList<>();
+        private Pricing pricing = Pricing.standard();
+        private int nextTicket = 1;
+
+        void subscribe(Consumer<Event> o) { observers.add(o); }
+        private void publish(Event e) { observers.forEach(o -> o.accept(e)); }
+
+        void add(Item i) {
+            basket.add(i);
+            undo.push(() -> basket.remove(basket.size() - 1));
+        }
+        void setPricing(Pricing p) {
+            Pricing old = pricing;
+            pricing = p;
+            undo.push(() -> pricing = old);
+        }
+        void undoLast() { if (!undo.isEmpty()) undo.pop().run(); }
+
+        int subtotal() { return basket.stream().mapToInt(Item::cents).sum(); }
+
+        int pay(String customer) {
+            int ticket = nextTicket++;
+            int total = pricing.apply(subtotal());
+            publish(new Paid(ticket, customer, basket.stream().map(Item::label).toList(), total));
+            basket.clear();
+            undo.clear();
+            pricing = Pricing.standard();
+            return ticket;
+        }
+        void voidTicket(int ticket) { publish(new Voided(ticket)); }
+    }
+
+    // --- builder: a whole order in one readable expression
+    static final class OrderBuilder {
+        private final Till till;
+        private String customer = "guest";
+        OrderBuilder(Till t) { this.till = t; }
+        OrderBuilder forCustomer(String c) { customer = c; return this; }
+        OrderBuilder drink(String name, int cents, String... extras) {
+            Item item = new Drink(name, cents);
+            for (String x : extras) item = new WithExtra(item, x, x.equals("shot") ? 60 : 40);
+            till.add(item);
+            return this;
+        }
+        OrderBuilder pricing(Pricing p) { till.setPricing(p); return this; }
+        int pay() { return till.pay(customer); }
+    }
+
+    public static void main(String[] args) {
+        Till till = new Till();
+        Map<String, Integer> points = new TreeMap<>();
+        List<String> kitchen = new ArrayList<>();
+        Map<Integer, Integer> sales = new TreeMap<>();
+
+        till.subscribe(e -> {                                          // kitchen display
+            if (e instanceof Paid p) kitchen.add("#" + p.ticket() + " " + p.items());
+            if (e instanceof Voided v) kitchen.removeIf(s -> s.startsWith("#" + v.ticket() + " "));
+        });
+        till.subscribe(e -> {                                          // loyalty scheme
+            if (e instanceof Paid p && !p.customer().equals("guest")) points.merge(p.customer(), p.cents() / 100, Integer::sum);
+        });
+        till.subscribe(e -> {                                          // sales ledger
+            switch (e) {
+                case Paid p -> sales.put(p.ticket(), p.cents());
+                case Voided v -> sales.remove(v.ticket());
+            }
+        });
+
+        int t1 = new OrderBuilder(till).forCustomer("Ana").drink("latte", 320, "oat").drink("tea", 220).pay();
+
+        OrderBuilder second = new OrderBuilder(till).forCustomer("Mahin").drink("mocha", 350, "shot", "oat").drink("muffin", 280);
+        till.undoLast();                                               // changed their mind about the muffin
+        int t2 = second.pricing(Pricing.happyHour()).pay();
+
+        int t3 = new OrderBuilder(till).drink("flat white", 330).drink("cookie", 150).pay();
+
+        int t4 = new OrderBuilder(till).forCustomer("Ana").drink("latte", 320).pricing(Pricing.loyalty(5)).pay();
+        till.voidTicket(t3);                                           // the guest left before it was made
+
+        System.out.println("tickets " + List.of(t1, t2, t3, t4));
+        System.out.println("kitchen queue:");
+        kitchen.forEach(k -> System.out.println("  " + k));
+        System.out.println("sales by ticket " + sales + ", total " + sales.values().stream().mapToInt(Integer::intValue).sum());
+        System.out.println("loyalty points " + points);
+    }
+}
+```
+
+```text
+tickets [1, 2, 3, 4]
+kitchen queue:
+  #1 [latte+oat, tea]
+  #2 [mocha+shot+oat]
+  #4 [latte]
+sales by ticket {1=580, 2=360, 4=270}, total 1210
+loyalty points {Ana=7, Mahin=3}
+```
+
+</Run>
+
+Where each pattern earns its place:
+
+- **Decorator** prices "mocha + shot + oat" without a class per combination.
+- **Strategy** lets the shift manager switch to happy-hour or loyalty pricing without touching `pay`.
+- **Command** (here just `Runnable` undo actions on a stack) lets Mahin take the muffin back off.
+- **Observer** keeps the till ignorant of the kitchen, the loyalty scheme and the ledger; voiding ticket 3 updates all three because each reacts to the `Voided` event. The ledger uses a pattern-matching `switch` over the sealed `Event` type, so adding a new event type makes the compiler point to every place that must handle it.
+- **Builder** makes each order one readable line.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which is the recommended way to write a singleton in Java?", o:["A class with a public static field set in a static block","An enum with one constant","A class whose constructor checks a static boolean","A static method that creates a new object each call"], a:1, w:"An enum constant is created exactly once by the JVM, is thread-safe, and can't be duplicated by reflection or serialization."},
+{q:"list.sort((a, b) -> a.price() - b.price()) is an example of which pattern?", o:["Observer","Strategy","Decorator","Builder"], a:1, w:"The comparison algorithm is passed in as an object (here a lambda): the strategy pattern."},
+{q:"new BufferedReader(new InputStreamReader(new FileInputStream(f))) is which pattern?", o:["Adapter only","Decorator: each layer wraps another and adds behaviour","Singleton","Template method"], a:1, w:"Each wrapper adds one feature (buffering, decoding) behind a similar interface. InputStreamReader also adapts bytes to characters."},
+{q:"What problem does the builder pattern solve best?", o:["Creating exactly one instance","Constructing an object with many optional parts readably, and validating it once at the end","Notifying listeners","Undoing actions"], a:1, w:"Builders replace long telescoping constructors and can check the finished object in build()."},
+{q:"You have one tax rule and no plans for another. Should you create a TaxStrategy interface, a factory and one implementation?", o:["Yes, patterns always make code better","No: a plain method is simpler; introduce the pattern when a second rule appears","Yes, but only as a singleton","Only if you use Spring"], a:1, w:"Patterns add indirection. Apply them when the change they support is real (YAGNI)."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A composite menu
+
+Make `MenuItem` an interface with `name()` and `cents()`. A `Single` is one item; a `Combo` holds a list of `MenuItem`s (which may include other combos) and costs the sum of its parts minus 10%. Build a "breakfast" combo of a latte and a croissant, and a "family" combo of two breakfasts and a juice, and print both prices.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Composite menu">
+
+```java
+import java.util.List;
+
+public class Main {
+    interface MenuItem { String name(); int cents(); }
+    record Single(String name, int cents) implements MenuItem {}
+    record Combo(String name, List<MenuItem> parts) implements MenuItem {
+        public int cents() {
+            int sum = parts.stream().mapToInt(MenuItem::cents).sum();
+            return sum - sum / 10;
+        }
+    }
+
+    public static void main(String[] args) {
+        MenuItem breakfast = new Combo("breakfast", List.of(new Single("latte", 320), new Single("croissant", 250)));
+        MenuItem family = new Combo("family", List.of(breakfast, breakfast, new Single("juice", 300)));
+        System.out.println(breakfast.name() + " " + breakfast.cents());
+        System.out.println(family.name() + " " + family.cents());
+    }
+}
+```
+
+```text
+breakfast 513
+family 1194
+```
+
+</Run>
+
+A combo treats its parts uniformly, whether they are single items or combos: that's the composite pattern. The family combo applies 10% off the breakfasts' already-discounted prices.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Observers with filters
+
+Extend the event bus from program 4 so a listener can subscribe with a `Predicate`, receiving only events that match. Subscribe one listener for orders over 500 cents and one for orders from "Ana", publish four orders and print what each listener received.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Filtered observers">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    record Order(String customer, int cents) {}
+
+    static class Bus<E> {
+        private final List<Consumer<E>> listeners = new ArrayList<>();
+        void subscribe(Predicate<? super E> when, Consumer<? super E> what) {
+            listeners.add(e -> { if (when.test(e)) what.accept(e); });
+        }
+        void publish(E e) { listeners.forEach(l -> l.accept(e)); }
+    }
+
+    public static void main(String[] args) {
+        Bus<Order> bus = new Bus<>();
+        List<Order> big = new ArrayList<>(), ana = new ArrayList<>();
+        bus.subscribe(o -> o.cents() > 500, big::add);
+        bus.subscribe(o -> o.customer().equals("Ana"), ana::add);
+        for (Order o : List.of(new Order("Ana", 320), new Order("Tom", 640), new Order("Ana", 900), new Order("Rafi", 220)))
+            bus.publish(o);
+        System.out.println("big orders: " + big);
+        System.out.println("Ana's:      " + ana);
+    }
+}
+```
+
+```text
+big orders: [Order[customer=Tom, cents=640], Order[customer=Ana, cents=900]]
+Ana's:      [Order[customer=Ana, cents=320], Order[customer=Ana, cents=900]]
+```
+
+</Run>
+
+Wrapping the listener in a filtering lambda keeps `publish` unchanged: another small decorator.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Adapter for a payment library
+
+A third-party library offers `class AcmePay { boolean charge(String cardToken, double dollars) }`. Your code uses `interface Payments { Result pay(String token, int cents); }` where `Result` is a sealed interface with `Ok(String reference)` and `Declined(String reason)`. Write the adapter (AcmePay declines amounts over 100 dollars), and print the results of paying 450 cents and 15000 cents.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Payment adapter">
+
+```java
+public class Main {
+    static class AcmePay {                       // can't change this
+        private int counter = 7000;
+        boolean charge(String cardToken, double dollars) { return dollars <= 100.0; }
+        String lastReference() { return "ACME-" + (counter++); }
+    }
+
+    sealed interface Result permits Ok, Declined {}
+    record Ok(String reference) implements Result {}
+    record Declined(String reason) implements Result {}
+
+    interface Payments { Result pay(String token, int cents); }
+
+    static class AcmeAdapter implements Payments {
+        private final AcmePay acme;
+        AcmeAdapter(AcmePay acme) { this.acme = acme; }
+        public Result pay(String token, int cents) {
+            boolean ok = acme.charge(token, cents / 100.0);
+            return ok ? new Ok(acme.lastReference()) : new Declined("Acme refused " + cents + " cents");
+        }
+    }
+
+    public static void main(String[] args) {
+        Payments payments = new AcmeAdapter(new AcmePay());
+        for (int cents : new int[] {450, 15_000}) {
+            String msg = switch (payments.pay("tok_123", cents)) {
+                case Ok ok -> "paid, reference " + ok.reference();
+                case Declined d -> "declined: " + d.reason();
+            };
+            System.out.println(cents + " cents: " + msg);
+        }
+    }
+}
+```
+
+```text
+450 cents: paid, reference ACME-7000
+15000 cents: declined: Acme refused 15000 cents
+```
+
+</Run>
+
+The rest of your code never sees `double` dollars or `AcmePay`; if you switch providers, you write a new adapter and nothing else changes.
+
+</details>
+</div>
