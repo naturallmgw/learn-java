@@ -1,0 +1,616 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Startup, native images and the future"
+track: k
+module: k9
+meta: about 55 minutes · 5 programs · 5-question quiz · 3 exercises
+lede: "A Java program is slow to start because the JVM loads, checks and links hundreds of classes and runs everything in the interpreter until the JIT catches up. You'll see that work happen, then cut it down three ways: class data sharing and the new ahead-of-time cache in JDK 25, lazy initialisation in your own code, and GraalVM native images that start in milliseconds. The lesson ends with where Java is heading: Project Leyden, Valhalla's value classes and Panama's calls into C."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Where start-up time goes
+
+<Fig name="k9-startup" wide caption="The same program started four ways, measured on one machine. The JDK's built-in archive of ready-made classes halves start-up compared with switching it off. JDK 25's ahead-of-time cache adds the program's own classes. A native image skips the JVM's start-up work entirely, at a price you'll see below." />
+
+Three ideas carry this lesson:
+
+1. **Start-up is class work, then slow code.** Before `main` does anything useful the JVM reads, verifies, links and initialises hundreds of classes, and your code then runs interpreted until the JIT has seen enough to compile it. For a server that runs for weeks this hardly matters; for a command-line tool, a serverless function or a container that scales up under load, it's most of the cost.
+2. **Do that work once, not on every start.** Class data sharing and the AOT cache save the result of loading and linking to a file that later runs map straight into memory. Lazy initialisation goes the other way: don't build what this run doesn't need.
+3. **Native images trade flexibility for speed.** GraalVM's `native-image` compiles the whole program ahead of time into one executable. It starts in milliseconds and uses little memory, but it has to know at build time every class the program could ever use, so reflection and dynamic class loading need extra description.
+
+## <span class="sec-tag">The theory</span>Sharing, caching, compiling ahead
+
+### What happens before main
+
+From the class-loading and JIT lessons: for each class the JVM finds the bytes, parses them, **verifies** the bytecode, **links** it (resolving references to other classes) and runs its static initialiser on first active use. A plain "hello" loads over 400 JDK classes; a small program that uses `java.time`, logging and streams touches over a thousand. The first calls to each method then run in the interpreter.
+
+### Class data sharing and the AOT cache
+
+| Feature | Since | What it stores | How you use it |
+|---|---|---|---|
+| default CDS archive | JDK 12 | over a thousand common JDK classes, parsed and verified | nothing to do: on by default |
+| AppCDS | JDK 10, dynamic in 13 | your classes too | `-XX:ArchiveClassesAtExit=app.jsa`, then `-XX:SharedArchiveFile=app.jsa` |
+| AOT cache (Project Leyden) | JDK 24, one step in 25 | classes loaded and linked, lambdas resolved, plus method profiles (JDK 25) | `-XX:AOTCacheOutput=app.aot` on a training run, then `-XX:AOTCache=app.aot` |
+
+The **training run** is a normal run of your program doing typical work; the JVM watches what it loads and writes the cache. Production runs then start with those classes already in place, and since JDK 25 the JIT also starts with the training run's profiles, so it compiles the right methods sooner. The cache must be made with the same JDK and the same class path, and your classes have to come from JAR files, not a directory of `.class` files. Project Leyden's later steps aim to cache compiled machine code too.
+
+### Native images
+
+GraalVM's `native-image` starts from `main`, works out every class and method the program can reach (**closed-world** analysis), compiles them to machine code, and even runs some static initialisers at build time and stores the resulting objects in the executable's **image heap**. The result has no bytecode, no class loading and no JIT at start-up.
+
+| | JVM | Native image |
+|---|---|---|
+| start-up | tens to hundreds of ms | a few ms |
+| memory | JVM plus heap | much smaller |
+| peak speed | JIT uses live profiles; usually higher | fixed at build time; profile-guided builds narrow the gap |
+| build time | seconds | tens of seconds to minutes, a lot of memory |
+| reflection, dynamic proxies, resources, `Class.forName` | just work | must be declared in **reachability metadata** |
+| one binary runs on | any OS with a JVM | the OS and CPU it was built for |
+
+Frameworks such as Spring Boot, Quarkus and Micronaut generate the metadata for their own code, so native builds of typical services work with little effort.
+
+### Doing less at start-up in your own code
+
+The JVM initialises a class the first time it's actively used: an instance is created, a static method is called, or a static field that isn't a compile-time constant is read. The **holder idiom** uses that: put an expensive table in its own small nested class, and it's built the first time something reads it, safely even with many threads, with no locks in your code.
+
+<Callout kind="cs">
+.NET has the same trade-offs: ReadyToRun images play the part of the AOT cache, and Native AOT matches GraalVM native images, with the same rules about trimming and reflection. <code>Lazy&lt;T&gt;</code> is the usual way to defer building something.
+</Callout>
+
+## <span class="sec-tag">The code</span>Seeing and cutting start-up work
+
+How many classes does each piece of the library cost the first time you use it? The JVM counts every class it loads:
+
+<Run title="1. Classes loaded on the way">
+
+```java
+import java.lang.management.*;
+import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.logging.Logger;
+import java.util.*;
+import java.util.regex.*;
+import java.util.stream.*;
+
+public class Main {
+    static final ClassLoadingMXBean CL = ManagementFactory.getClassLoadingMXBean();
+
+    static void step(String what, Runnable r) {
+        long before = CL.getTotalLoadedClassCount();
+        r.run();
+        long added = CL.getTotalLoadedClassCount() - before;
+        System.out.print(what);                                           // plain prints: no formatter,
+        System.out.print(": ");                                           // no string concatenation, so the
+        System.out.println(added > 100 ? "more than 100 new classes"       // printing loads nothing new itself
+                : added > 30 ? "more than 30 new classes" : "a few new classes, or none");
+    }
+
+    public static void main(String[] args) {
+        System.out.print("classes loaded before main, the JDK's own included, more than 400: ");
+        System.out.println(CL.getTotalLoadedClassCount() > 400);
+        Runnable nothing = () -> {};
+        step("nothing at all", nothing);                                  // also warms up step itself
+        step("an ArrayList of strings", () -> new ArrayList<>(List.of("latte", "tea")).add("mocha"));
+        step("a stream with a lambda", () -> Stream.of("latte", "tea").map(s -> s.length() * 2).toList());
+        step("a regular expression", () -> Pattern.compile("(\\w+)@(\\d+)").matcher("latte@3").matches());
+        step("java.time and its formatter", () -> LocalDate.of(2026, 12, 24).format(DateTimeFormatter.ISO_WEEK_DATE));
+        step("a second date, formatted", () -> LocalDate.of(2027, 1, 1).format(DateTimeFormatter.ISO_WEEK_DATE));
+        step("a first log message", () -> Logger.getLogger("cafe").fine("open"));
+    }
+}
+```
+
+```text
+classes loaded before main, the JDK's own included, more than 400: true
+nothing at all: a few new classes, or none
+an ArrayList of strings: a few new classes, or none
+a stream with a lambda: a few new classes, or none
+a regular expression: a few new classes, or none
+java.time and its formatter: more than 30 new classes
+a second date, formatted: a few new classes, or none
+a first log message: more than 100 new classes
+```
+
+</Run>
+
+Much of what you use is already loaded, by the JDK's own start-up or by earlier code; here, streams and regular expressions were already in place by the time `main` measured them. `java.time` and `java.util.logging` were new, and their first use pulled in dozens to hundreds of classes. The second date cost nothing: classes are loaded once per run. That per-run cost is exactly what the AOT cache saves.
+
+When does a static initialiser run? Not when the class is mentioned, but on first active use:
+
+<Run title="2. Static initialisers run on first use">
+
+```java
+public class Main {
+    static class Menu {
+        static { System.out.println("  (building the menu)"); }
+        static final String NAME = "Today's menu";             // a compile-time constant
+        static final java.util.List<String> ITEMS = java.util.List.of("latte", "chai", "mocha");
+    }
+
+    static class Shop {
+        static { System.out.println("  (opening the shop)"); }
+        static class Menu2 {                                   // a holder: its own class, its own moment
+            static { System.out.println("  (building the second menu)"); }
+            static final java.util.List<String> TODAY = java.util.List.of("flat white", "green tea");
+        }
+        static String greet() { return "welcome"; }
+        static String menu() { return String.join(", ", Menu2.TODAY); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("main starts; nothing else has been built yet");
+        Menu[] none = new Menu[3];                             // an array type doesn't initialise Menu
+        System.out.println("made an empty array of Menu: " + none.length);
+        System.out.println("read Menu.NAME:");
+        System.out.println("  " + Menu.NAME);
+        System.out.println("read Menu.ITEMS:");
+        System.out.println("  " + Menu.ITEMS);
+        System.out.println("calling Shop.greet():");
+        System.out.println("  " + Shop.greet());
+        System.out.println("calling Shop.menu():");
+        System.out.println("  " + Shop.menu());
+        System.out.println("calling Shop.menu() again:");
+        System.out.println("  " + Shop.menu());
+    }
+}
+```
+
+```text
+main starts; nothing else has been built yet
+made an empty array of Menu: 3
+read Menu.NAME:
+  Today's menu
+read Menu.ITEMS:
+  (building the menu)
+  [latte, chai, mocha]
+calling Shop.greet():
+  (opening the shop)
+  welcome
+calling Shop.menu():
+  (building the second menu)
+  flat white, green tea
+calling Shop.menu() again:
+  flat white, green tea
+```
+
+</Run>
+
+Making an array of `Menu` didn't initialise `Menu`. Reading `Menu.NAME` didn't either: it's a compile-time constant, so javac copied the text into `main` (the javac lesson showed this). Reading `ITEMS` did. Calling `Shop.greet()` initialised `Shop` but not its nested `Menu2`, which waited until `menu()` read it. That's the holder idiom, and the second call found everything ready.
+
+### The AOT cache in practice
+
+The figure's program is a small menu tool: it parses a menu with a regular expression, groups it with streams and formats a date. Here it is packed in a JAR and run in a terminal. The first command is the training run; JDK 25 writes the cache in one step:
+
+```shell
+$ java -XX:AOTCacheOutput=app.aot -jar menu.jar
+Menu for Thursday 24 December
+  coffee       4 items, from 2.50
+  cold drinks  1 items, from 3.00
+  food         2 items, from 2.90
+  tea          2 items, from 2.80
+  hot and milky: latte, flat white, chai
+Temporary AOTConfiguration recorded: app.aot.config
+Launching child process /usr/lib/jvm/java-25-openjdk-amd64/bin/java to assemble AOT cache app.aot using configuration app.aot.config
+Picked up JAVA_TOOL_OPTIONS: -Djava.class.path=menu.jar -XX:AOTCacheOutput=app.aot -XX:AOTConfiguration=app.aot.config -XX:AOTMode=create
+Reading AOTConfiguration app.aot.config and writing AOTCache app.aot
+AOTCache creation is complete: app.aot 13275136 bytes
+Removed temporary AOT configuration file app.aot.config
+$ java -XX:AOTCache=app.aot -Xlog:class+load -jar menu.jar | grep Main | head -3
+[0.024s][info][class,load] Main source: shared objects file
+[0.024s][info][class,load] Main$$Lambda/0x800000028 source: shared objects file
+[0.024s][info][class,load] Main$$Lambda/0x800000029 source: shared objects file
+```
+
+With the cache, even the program's own class and its lambdas come from the "shared objects file" instead of being read from the JAR and linked. Median of 20 runs each: 112 ms with sharing switched off, 65 ms with the default CDS archive, 48 ms with the AOT cache. A framework-based service that loads thousands of its own classes has far more to gain than this small program. If you run with an option or class path different from the training run, the JVM prints a warning and simply runs without the cache.
+
+### A native image, and what it can't see
+
+The same program through GraalVM's `native-image` (output trimmed to its last lines):
+
+```shell
+$ native-image -cp . Main menu
+...
+Finished generating 'menu' in 30.8s.
+$ ./menu
+Menu for Thursday 24 December
+  coffee       4 items, from 2.50
+...
+```
+
+The 14 MB executable starts and finishes in about 5 ms with a peak of 14 MB of memory, against 48 ms and 44 MB for the JVM with its AOT cache. The build took 30 seconds and over a gigabyte of memory.
+
+Now a program that chooses a class by name at run time:
+
+<Run title="3. Reflection works on the JVM">
+
+```java
+import java.util.*;
+
+public class Main {
+    public interface Drink { String describe(); }
+    public static class Latte implements Drink { public String describe() { return "latte with steamed milk"; } }
+    public static class Chai implements Drink { public String describe() { return "chai with spices"; } }
+
+    public static void main(String[] args) throws Exception {
+        String wanted = args.length > 0 ? args[0] : "Latte";           // chosen at run time
+        Class<?> type = Class.forName("Main$" + wanted);
+        Drink d = (Drink) type.getDeclaredConstructor().newInstance();
+        System.out.println("made a " + d.describe());
+    }
+}
+```
+
+```text
+made a latte with steamed milk
+```
+
+</Run>
+
+On the JVM, `Class.forName` finds any class on the class path. Built as a native image, the closed-world analysis saw no code that uses `Chai` or `Latte` directly, so they were left out:
+
+```shell
+$ native-image -cp . Main drinks
+...
+Finished generating 'drinks' in 29.5s.
+$ ./drinks Chai
+Exception in thread "main" java.lang.ClassNotFoundException: Main$Chai
+	at org.graalvm.nativeimage.builder/com.oracle.svm.core.hub.ClassForNameSupport.forName(ClassForNameSupport.java:327)
+	...
+	at Main.main(Main.java:10)
+```
+
+The fix is **reachability metadata**. GraalVM's tracing agent records what a normal JVM run uses reflectively; run it over each path your program can take, then build again:
+
+```shell
+$ java -agentlib:native-image-agent=config-output-dir=META-INF/native-image -cp . Main Chai
+made a chai with spices
+$ java -agentlib:native-image-agent=config-merge-dir=META-INF/native-image -cp . Main Latte
+made a latte with steamed milk
+$ cat META-INF/native-image/reachability-metadata.json
+{
+  "reflection": [
+    {
+      "type": "Main$Chai",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    },
+    {
+      "type": "Main$Latte",
+      "methods": [
+        {
+          "name": "<init>",
+          "parameterTypes": []
+        }
+      ]
+    }
+  ]
+}
+$ native-image -cp . Main drinks
+...
+$ ./drinks Chai
+made a chai with spices
+$ ./drinks Latte
+made a latte with steamed milk
+```
+
+The builder picks up files under `META-INF/native-image` on the class path by itself. The agent only sees the paths your runs took, so a drink you never tried during tracing would still fail; that's why native builds need tests that exercise every reflective path. Libraries increasingly ship their own metadata, and GraalVM keeps a shared repository of it for popular ones.
+
+### Panama: calling C without JNI
+
+The Foreign Function and Memory API (final in Java 22) is Project Panama's replacement for JNI: Java code describes a C function's signature and calls it directly, and C can call back into Java. It also allocates memory outside the heap, freed deterministically when its `Arena` closes:
+
+<Run title="4. Calling C from Java, and C calling Java" check="skip local nowarn">
+
+```java
+import java.lang.foreign.*;
+import java.lang.invoke.*;
+import java.util.Arrays;
+
+public class Main {
+    // called by C's qsort to compare two ints
+    static int compare(MemorySegment a, MemorySegment b) {
+        return Integer.compare(a.get(ValueLayout.JAVA_INT, 0), b.get(ValueLayout.JAVA_INT, 0));
+    }
+
+    public static void main(String[] args) throws Throwable {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup libc = linker.defaultLookup();
+
+        // 1. Java calls C: strlen(const char*)
+        MethodHandle strlen = linker.downcallHandle(
+                libc.find("strlen").orElseThrow(),
+                FunctionDescriptor.of(ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+
+        // 2. C calls Java: qsort(void*, size_t, size_t, int (*)(const void*, const void*))
+        MethodHandle qsort = linker.downcallHandle(
+                libc.find("qsort").orElseThrow(),
+                FunctionDescriptor.ofVoid(ValueLayout.ADDRESS, ValueLayout.JAVA_LONG, ValueLayout.JAVA_LONG, ValueLayout.ADDRESS));
+        FunctionDescriptor cmpDesc = FunctionDescriptor.of(ValueLayout.JAVA_INT,
+                ValueLayout.ADDRESS.withTargetLayout(ValueLayout.JAVA_INT),
+                ValueLayout.ADDRESS.withTargetLayout(ValueLayout.JAVA_INT));
+        MethodHandle cmp = MethodHandles.lookup().findStatic(Main.class, "compare",
+                MethodType.methodType(int.class, MemorySegment.class, MemorySegment.class));
+
+        try (Arena arena = Arena.ofConfined()) {                       // native memory, freed at the end of the block
+            MemorySegment text = arena.allocateFrom("flat white");     // a C string, with its 0 byte
+            System.out.println("strlen(\"flat white\") = " + (long) strlen.invokeExact(text));
+
+            int[] prices = {380, 250, 420, 340, 290};
+            MemorySegment array = arena.allocateFrom(ValueLayout.JAVA_INT, prices);
+            MemorySegment callback = linker.upcallStub(cmp, cmpDesc, arena);
+            qsort.invokeExact(array, (long) prices.length, ValueLayout.JAVA_INT.byteSize(), callback);
+            System.out.println("sorted by C's qsort: " + Arrays.toString(array.toArray(ValueLayout.JAVA_INT)));
+        }
+    }
+}
+```
+
+```text
+strlen("flat white") = 10
+sorted by C's qsort: [250, 290, 340, 380, 420]
+```
+
+</Run>
+
+Calling native code can crash the whole JVM if a signature is wrong, so these are **restricted methods**: javac warns when it compiles them, and without `--enable-native-access=ALL-UNNAMED` (or a module name) the JVM prints a warning, and a future release will refuse. The `jextract` tool generates these declarations from a C header file, so for a real library you don't write them by hand. Because the online runner prints that warning into the output, this one runs on your own computer.
+
+### Valhalla: value classes
+
+Project Valhalla is changing what objects cost. Today every object has a header and identity, and an array of `Point` records is an array of references to separate objects scattered over the heap (the memory lesson measured this). A **value class** gives up identity (no `==` on references, no synchronising on it) so the JVM can store its fields flat, inside arrays and other objects, like a primitive:
+
+```java
+value record Point(int x, int y) {}      // early-access syntax: not in JDK 25
+Point[] path = new Point[1_000_000];     // can be laid out as 2 million ints in a row
+```
+
+Value classes are available as a preview in early-access builds and are expected to arrive in stages; later steps bring null-restricted types and generics over primitives, so that a `List<int>` would hold ints, not `Integer` objects. None of it changes code you write today, but it's why records and immutability are good habits: they're ready to become value classes.
+
+## <span class="sec-tag">The project</span>Cut a program's start-up time in half
+
+A café's price tool answers one question per run, yet it builds three big tables at start-up: translations for 40 languages, 3,000 validation rules and the price list. The program measures the time to the first answer with every table built eagerly, then with each table in its own holder class:
+
+<Run title="5. Eager versus lazy start-up">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static final String[] DRINKS = {"latte", "flat white", "espresso", "chai", "green tea", "mocha"};
+
+    static Map<String, String> buildTranslations() {             // 40 languages x 4,000 phrases
+        Map<String, String> m = new HashMap<>();
+        for (int lang = 0; lang < 40; lang++)
+            for (int p = 0; p < 4_000; p++) m.put("lang" + lang + ".phrase" + p, "text " + p + " in " + lang);
+        return m;
+    }
+
+    static List<Pattern> buildRules() {                          // 3,000 validation rules
+        List<Pattern> rules = new ArrayList<>();
+        for (int i = 0; i < 3_000; i++) rules.add(Pattern.compile("(order|ticket)-" + i + "-[a-z]{2,8}\\d*"));
+        return rules;
+    }
+
+    static Map<String, Integer> buildPrices() {                  // the only table priceOf needs
+        Map<String, Integer> m = new HashMap<>();
+        for (int i = 0; i < DRINKS.length; i++) m.put(DRINKS[i], 250 + 30 * i);
+        return m;
+    }
+
+    // before: everything is built as soon as the class is first used
+    static class EagerShop {
+        static final Map<String, String> TRANSLATIONS = buildTranslations();
+        static final List<Pattern> RULES = buildRules();
+        static final Map<String, Integer> PRICES = buildPrices();
+        static int priceOf(String drink) { return PRICES.get(drink); }
+    }
+
+    // after: each table lives in its own holder class, built the first time it's needed
+    static class LazyShop {
+        static class Translations { static final Map<String, String> MAP = buildTranslations(); }
+        static class Rules { static final List<Pattern> LIST = buildRules(); }
+        static class Prices { static final Map<String, Integer> MAP = buildPrices(); }
+        static int priceOf(String drink) { return Prices.MAP.get(drink); }
+        static String translate(String key) { return Translations.MAP.get(key); }
+    }
+
+    public static void main(String[] args) {
+        long t0 = System.nanoTime();
+        int eager = EagerShop.priceOf("chai");
+        long eagerTime = System.nanoTime() - t0;
+
+        t0 = System.nanoTime();
+        int lazy = LazyShop.priceOf("chai");
+        long lazyTime = System.nanoTime() - t0;
+
+        System.out.println("price of chai: eager " + eager + ", lazy " + lazy);
+        System.out.println("lazy answered the first question at least 10 times sooner: " + (eagerTime > lazyTime * 10));
+
+        t0 = System.nanoTime();
+        String text = LazyShop.translate("lang7.phrase42");
+        long later = System.nanoTime() - t0;
+        System.out.println("translation, built on first use: " + text);
+        System.out.println("that first translation paid the cost the eager version paid at start: " + (later > lazyTime * 10));
+    }
+}
+```
+
+```text
+price of chai: eager 340, lazy 340
+lazy answered the first question at least 10 times sooner: true
+translation, built on first use: text 42 in 7
+that first translation paid the cost the eager version paid at start: true
+```
+
+</Run>
+
+Inside one run, the lazy version answers the price question without paying for tables the price lookup never touches. The cost hasn't vanished: the first translation pays it, in the runs that need translations. Packed into a JAR with `main` answering only the price, the whole process measured from a terminal (median of 20 runs):
+
+| Version | Time to exit | Peak memory |
+|---|---|---|
+| eager tables | 102 ms | 103 MB |
+| lazy holders | 29 ms | 42 MB |
+| lazy holders and an AOT cache | 26 ms | 36 MB |
+
+Laziness did most of the work here: start-up dropped to under a third. The AOT cache then trimmed the JVM's own share. The order matters: first stop doing work you don't need, then make the remaining work cheaper.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does JDK 25's AOT cache save between runs?", o:["Machine code for every method","Classes already loaded and linked, resolved lambdas and method profiles from a training run","The heap of the last run","Compressed JAR files"], a:1, w:"The training run records what was loaded and linked; later runs map it in instead of redoing the work."},
+{q:"Which of these does NOT initialise class Menu?", o:["new Menu()","Calling a static method of Menu","Reading a static final String constant like Menu.NAME = \"Today\"","Reading a static List field of Menu"], a:2, w:"A compile-time constant is copied into the caller by javac, so reading it never touches Menu."},
+{q:"Why did the native image throw ClassNotFoundException for Main$Chai?", o:["native-image doesn't support nested classes","Closed-world analysis found no direct use of Chai, so it wasn't included; reflection needs metadata","The class name was wrong","Native images can't use interfaces"], a:1, w:"Anything reached only by reflection must be declared in reachability metadata."},
+{q:"A long-running server spends a week at full load. Which usually has the higher peak speed?", o:["A native image, always","The JVM with its JIT, which compiles using live profiles","They're always identical","Neither can be measured"], a:1, w:"The JIT optimises using what actually happens at run time; native images are fixed at build time, though profile-guided builds narrow the gap."},
+{q:"What's the holder idiom for?", o:["Making a field thread-local","Building an expensive static value only when it's first needed, thread-safely, without locks","Holding references to avoid garbage collection","Speeding up the garbage collector"], a:1, w:"The nested class is initialised on first use, and class initialisation is already thread-safe."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A lazy price list
+
+Write a class `Prices` with a public static method `of(String drink)` whose table is built in a nested holder class that prints `(loading prices)` when it's initialised. `main` should print a line, call a different static method of `Prices` that doesn't need the table, print another line, then look up two prices. Show that the table is built exactly once, just before the first price.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Lazy price list">
+
+```java
+import java.util.Map;
+
+public class Main {
+    static class Prices {
+        private static class Table {
+            static { System.out.println("(loading prices)"); }
+            static final Map<String, Integer> MAP = Map.of("latte", 380, "chai", 340, "mocha", 410);
+        }
+        static String currency() { return "BDT"; }
+        static int of(String drink) { return Table.MAP.get(drink); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("open");
+        System.out.println("prices are in " + Prices.currency());
+        System.out.println("first order");
+        System.out.println("latte " + Prices.of("latte"));
+        System.out.println("chai " + Prices.of("chai"));
+    }
+}
+```
+
+```text
+open
+prices are in BDT
+first order
+(loading prices)
+latte 380
+chai 340
+```
+
+</Run>
+
+`Prices.currency()` initialises `Prices` but not `Table`. The first `of` call reads `Table.MAP`, which runs `Table`'s initialiser once; the JVM guarantees that only one thread runs it and others wait, so no locking is needed.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>What does a library cost to start?
+
+Measure the classes loaded by the first log message with `java.util.logging`, the first regular expression, and a second log message. Warm up the measuring code first so it doesn't count itself. Log at `fine` level so nothing is printed.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Class cost of libraries">
+
+```java
+import java.lang.management.*;
+import java.util.logging.*;
+import java.util.regex.*;
+
+public class Main {
+    static final ClassLoadingMXBean CL = ManagementFactory.getClassLoadingMXBean();
+
+    static long cost(Runnable r) {
+        long before = CL.getTotalLoadedClassCount();
+        r.run();
+        return CL.getTotalLoadedClassCount() - before;
+    }
+
+    public static void main(String[] args) {
+        Runnable warm = () -> {};
+        cost(warm);                                                   // load the lambda machinery first
+        long logger = cost(() -> Logger.getLogger("cafe").fine("open"));
+        long pattern = cost(() -> Pattern.compile("[a-z]+").matcher("latte").matches());
+        long logger2 = cost(() -> Logger.getLogger("cafe").fine("closed"));
+        System.out.println("the first log message loaded more than 50 classes: " + (logger > 50));
+        System.out.println("the first pattern loaded fewer than the first log message: " + (pattern < logger));
+        System.out.println("the second log message loaded fewer than 5: " + (logger2 < 5));
+    }
+}
+```
+
+```text
+the first log message loaded more than 50 classes: true
+the first pattern loaded fewer than the first log message: true
+the second log message loaded fewer than 5: true
+```
+
+</Run>
+
+The logging framework reads its configuration and sets up handlers on first use, which is why many programs feel slow on their first log line. The second message reuses everything. Numbers like these tell you which libraries are worth deferring, or worth including in an AOT training run.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Call another C function
+
+Using program 4 as a model, call C's `abs` function (`int abs(int)`) and `toupper` (`int toupper(int)`) from Java, and print `abs(-42)` and `toupper('j')` as a character. Run it with `--enable-native-access=ALL-UNNAMED`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="abs and toupper from C" check="skip local nowarn">
+
+```java
+import java.lang.foreign.*;
+import java.lang.invoke.MethodHandle;
+
+public class Main {
+    public static void main(String[] args) throws Throwable {
+        Linker linker = Linker.nativeLinker();
+        SymbolLookup libc = linker.defaultLookup();
+        FunctionDescriptor intToInt = FunctionDescriptor.of(ValueLayout.JAVA_INT, ValueLayout.JAVA_INT);
+        MethodHandle abs = linker.downcallHandle(libc.find("abs").orElseThrow(), intToInt);
+        MethodHandle toupper = linker.downcallHandle(libc.find("toupper").orElseThrow(), intToInt);
+
+        System.out.println("abs(-42) = " + (int) abs.invokeExact(-42));
+        System.out.println("toupper('j') = " + (char) (int) toupper.invokeExact((int) 'j'));
+    }
+}
+```
+
+```text
+abs(-42) = 42
+toupper('j') = J
+```
+
+</Run>
+
+Both functions take and return a C `int`, which is `JAVA_INT` on every platform Java runs on, so one descriptor serves both. `invokeExact` needs the exact types in the call, hence the `(int)` casts. No arena is needed because nothing is allocated outside the heap.
+
+</details>
+</div>
