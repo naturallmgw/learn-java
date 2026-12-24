@@ -1,0 +1,10 @@
+---
+// A screenshot of a real program run, saved in public/shots/.
+//   <Shot file="u5-editor.png" alt="The level editor" caption="..." width={560} />
+const { file, alt, caption, width } = Astro.props;
+const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
+---
+<figure class="fig shot">
+  <img src={`${base}shots/${file}`} alt={alt} width={width} loading="lazy" />
+  {caption && <figcaption set:html={caption} />}
+</figure>

@@ -19,7 +19,7 @@
 // lib: libraries the program needs (h2, junit, mockito, slf4j); the site then shows no Run button and names them.
 // tools/check.py compiles and runs every Run block with JDK 25 and compares the output.
 const { title, stdin = '', check = '', args = '', lib = '' } = Astro.props;
-const libs = { h2: 'the H2 database', junit: 'JUnit', mockito: 'Mockito', assertj: 'AssertJ', slf4j: 'SLF4J and Logback', jmh: 'the JMH library and its annotation processor' };
+const libs = { h2: 'the H2 database', junit: 'JUnit', mockito: 'Mockito', assertj: 'AssertJ', javafx: 'JavaFX', slf4j: 'SLF4J and Logback', jmh: 'the JMH library and its annotation processor' };
 const parts = lib.split(',').map((n) => n.trim()).filter(Boolean);
 if ((parts.includes('mockito') || parts.includes('assertj')) && !parts.includes('junit')) parts.unshift('junit');
 const names = parts.map((n) => libs[n] || n);

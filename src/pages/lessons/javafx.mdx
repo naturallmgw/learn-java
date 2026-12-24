@@ -1,0 +1,993 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Desktop apps with JavaFX"
+track: u
+module: u5
+meta: about 60 minutes · 7 programs · a working level editor · 5-question quiz · 3 exercises
+lede: "JavaFX builds desktop windows with buttons, canvases and charts, on Windows, macOS and Linux from one code base. You'll see how a window is a tree of nodes, how events reach your code, how properties and bindings keep the screen in step with your data without manual updates, and why everything that touches the screen must happen on one thread. The project is a level editor for a 2D game: paint walls, coins and spikes with the mouse, fill areas, and save the level as a text file."
+---
+import Fig from '../../components/Fig.astro';
+import Shot from '../../components/Shot.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Stage, scene and a tree of nodes
+
+<Fig name="u5-scene" wide caption="A <b>Stage</b> is a window. It shows a <b>Scene</b>, whose root is a layout node holding more nodes: here a palette of buttons at the top, a canvas in the middle and a status label at the bottom. Layouts position their children; controls react to the mouse and keyboard." />
+
+Three ideas carry this lesson:
+
+1. **The screen is a tree of objects.** Every button, label and layout is a `Node` object. You build the tree in Java code (or in FXML), and JavaFX draws it and redraws whatever changes.
+2. **Bind the view to the data.** JavaFX **properties** announce their changes, and **bindings** keep one property equal to an expression of others. Bind the status label to the level's state once, and it's never out of date.
+3. **One thread owns the screen.** All drawing and every change to nodes on screen happen on the JavaFX Application Thread. Long work (loading a file, a network call) goes to another thread and hands its result back with `Platform.runLater`, or the window freezes.
+
+## <span class="sec-tag">The theory</span>Nodes, layouts, events and properties
+
+### Building blocks
+
+| Kind | Examples |
+|---|---|
+| layouts | `BorderPane` (top, left, center, right, bottom), `HBox` and `VBox` (a row or column), `GridPane` (rows and columns), `StackPane` (on top of each other) |
+| controls | `Button`, `ToggleButton`, `CheckBox`, `TextField`, `Label`, `ListView`, `TableView`, `Slider`, `ComboBox` |
+| drawing | `Canvas` with a `GraphicsContext` for pixels; `Rectangle`, `Circle`, `Text` shapes as nodes |
+| others | `ImageView`, charts (`LineChart`, `BarChart`), `WebView` (a browser), `MediaView` (video) |
+
+A program extends `Application` and overrides `start(Stage stage)`. `launch(args)` starts the JavaFX runtime, which then calls `start` on the application thread.
+
+### Events
+
+Controls fire events: `button.setOnAction(e -> ...)` for a click, `canvas.setOnMousePressed(...)` and `setOnMouseDragged(...)` for the mouse, `scene.setOnKeyPressed(...)` for keys. A handler runs on the application thread, so it should be quick.
+
+### Properties and bindings
+
+Almost every value on a node is a **property**: `textProperty()`, `disableProperty()`, `widthProperty()`. Properties can be listened to, and **bound**: `label.textProperty().bind(status)` makes the label follow `status` from then on, and `Bindings`, `and`, `greaterThan`, `when(...).then(...)` build expressions. `bindBidirectional` keeps two properties equal in both directions, which is how a check box and a setting stay in step.
+
+### FXML and CSS
+
+Layouts can also be written in **FXML**, an XML file that a designer tool (Scene Builder) can edit, with a controller class that holds the event handlers:
+
+```xml
+<BorderPane xmlns:fx="http://javafx.com/fxml" fx:controller="editor.EditorController">
+  <top>
+    <HBox spacing="6">
+      <ToggleButton text="Wall" onAction="#chooseWall"/>
+      <CheckBox fx:id="fill" text="Fill"/>
+    </HBox>
+  </top>
+  <center><Canvas fx:id="canvas" width="560" height="336"/></center>
+</BorderPane>
+```
+
+Appearance is styled with CSS files (`.button { -fx-background-radius: 6; }`), so the look can change without touching code.
+
+### Getting JavaFX
+
+JavaFX isn't part of the JDK since Java 11; it's a set of libraries from the OpenJFX project. Add `org.openjfx:javafx-controls` with Maven or Gradle (the `javafx-maven-plugin` adds a `mvn javafx:run` goal), or use a JDK build that bundles it. Version 25 of JavaFX matches JDK 25. To ship a JavaFX app, use jlink and jpackage from the packaging lesson: they handle JavaFX's modules like any others.
+
+### Swing in a paragraph
+
+Before JavaFX, Java's desktop toolkit was **Swing** (`javax.swing`, 1998), still part of the JDK and still found in many tools, IntelliJ IDEA's own interface among them. It has the same ideas (components in containers, listeners, one UI thread called the Event Dispatch Thread with `SwingUtilities.invokeLater`) but no properties or bindings. New desktop apps usually start with JavaFX; maintaining Swing code means knowing the same rules.
+
+<Callout kind="cs">
+JavaFX is closest to WPF and Avalonia: a tree of controls, XML layouts (FXML for XAML), properties with change notification, and bindings. <code>Platform.runLater</code> is <code>Dispatcher.Invoke</code>, and Scene Builder plays the part of the XAML designer.
+</Callout>
+
+## <span class="sec-tag">The code</span>The ideas behind the window
+
+What a property is: a value that tells its listeners when it changes. A binding is just a property that listens to another and recalculates:
+
+<Run title="1. A property by hand">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    // a value that tells listeners when it changes: the idea behind every JavaFX property
+    static class Property<T> {
+        private T value;
+        private final List<BiConsumer<T, T>> listeners = new ArrayList<>();
+        Property(T initial) { value = initial; }
+        T get() { return value; }
+        void set(T v) {
+            if (Objects.equals(v, value)) return;          // no change, no news
+            T old = value;
+            value = v;
+            for (var l : List.copyOf(listeners)) l.accept(old, v);
+        }
+        void addListener(BiConsumer<T, T> l) { listeners.add(l); }
+
+        // a binding: a property that recalculates itself whenever its source changes
+        <R> Property<R> map(Function<T, R> f) {
+            Property<R> result = new Property<>(f.apply(value));
+            addListener((o, n) -> result.set(f.apply(n)));
+            return result;
+        }
+    }
+
+    public static void main(String[] args) {
+        Property<Integer> coins = new Property<>(0);
+        Property<String> label = coins.map(n -> n + (n == 1 ? " coin" : " coins"));
+        label.addListener((o, n) -> System.out.println("status bar now says: " + n));
+
+        coins.set(1);
+        coins.set(3);
+        coins.set(3);                                       // same value: nothing happens
+        coins.set(7);
+        System.out.println("label holds: " + label.get());
+    }
+}
+```
+
+```text
+status bar now says: 1 coin
+status bar now says: 3 coins
+status bar now says: 7 coins
+label holds: 7 coins
+```
+
+</Run>
+
+Setting the same value again sends nothing, which matters when hundreds of nodes listen. Nothing in `main` updates the label; the binding does it.
+
+JavaFX's real properties and bindings live in `javafx.base`, which has no windows in it, so this program runs without a screen. It needs JavaFX on the class path, so it runs on your own computer:
+
+<Run title="2. JavaFX properties and bindings" lib="javafx">
+
+```java
+import javafx.beans.binding.*;
+import javafx.beans.property.*;
+
+public class Main {
+    public static void main(String[] args) {
+        IntegerProperty coins = new SimpleIntegerProperty(0);
+        IntegerProperty spikes = new SimpleIntegerProperty(0);
+        BooleanProperty hasStart = new SimpleBooleanProperty(false);
+
+        // bindings recalculate whenever anything they depend on changes
+        StringExpression status = Bindings.format("%d coins, %d spikes", coins, spikes);
+        BooleanBinding ready = hasStart.and(coins.greaterThan(0));
+        StringBinding saveButton = Bindings.when(ready).then("Save").otherwise("Save (not ready)");
+
+        status.addListener((obs, old, now) -> System.out.println("status: " + now));
+        System.out.println(saveButton.get());
+
+        coins.set(3);
+        spikes.set(2);
+        hasStart.set(true);
+        System.out.println(saveButton.get());
+
+        // a bidirectional binding keeps two properties equal, whichever one changes
+        BooleanProperty fillCheckBox = new SimpleBooleanProperty(false);
+        BooleanProperty fillMode = new SimpleBooleanProperty(false);
+        fillCheckBox.bindBidirectional(fillMode);
+        fillMode.set(true);
+        System.out.println("check box ticked: " + fillCheckBox.get());
+        fillCheckBox.set(false);
+        System.out.println("fill mode: " + fillMode.get());
+    }
+}
+```
+
+```text
+Save (not ready)
+status: 3 coins, 0 spikes
+status: 3 coins, 2 spikes
+Save
+check box ticked: true
+fill mode: false
+```
+
+</Run>
+
+`Bindings.format` builds a string from other properties; `and` and `greaterThan` build a true-or-false expression; `when(...).then(...).otherwise(...)` chooses between values. In the editor, these drive the status bar and enable the Save button.
+
+Only the application thread may touch the screen. This program stands in for that thread with a queue of tasks, and shows the wrong and the right way to report back from a background thread:
+
+<Run title="3. One thread for the screen">
+
+```java
+import java.util.concurrent.*;
+
+public class Main {
+    // JavaFX runs every UI change on one thread; other threads hand work to it with Platform.runLater.
+    // This stands in for that thread: a queue of tasks run one after another.
+    static final BlockingQueue<Runnable> uiQueue = new LinkedBlockingQueue<>();
+    static final Thread uiThread = Thread.ofPlatform().name("ui-thread").unstarted(() -> {
+        try { while (true) uiQueue.take().run(); } catch (InterruptedException e) { }
+    });
+    static void runLater(Runnable r) { uiQueue.add(r); }
+    static String statusText = "";
+
+    static void setStatus(String text) {
+        if (Thread.currentThread() != uiThread)
+            throw new IllegalStateException("Not on FX application thread; currentThread = " + Thread.currentThread().getName());
+        statusText = text;
+        System.out.println("[" + Thread.currentThread().getName() + "] status: " + text);
+    }
+
+    public static void main(String[] args) throws Exception {
+        uiThread.setDaemon(true);
+        uiThread.start();
+        CountDownLatch done = new CountDownLatch(1);
+
+        runLater(() -> {
+            setStatus("loading level...");
+            Thread.ofVirtual().name("loader").start(() -> {     // slow work goes to another thread
+                String level = "S...#####...G";                  // pretend this took a while to read
+                try {
+                    setStatus("loaded");                           // wrong: touching the UI from another thread
+                } catch (IllegalStateException e) {
+                    System.out.println("[loader] " + e.getMessage());
+                }
+                runLater(() -> {                                    // right: hand the change to the UI thread
+                    setStatus("loaded " + level.length() + " tiles");
+                    done.countDown();
+                });
+            });
+        });
+        done.await();
+    }
+}
+```
+
+```text
+[ui-thread] status: loading level...
+[loader] Not on FX application thread; currentThread = loader
+[ui-thread] status: loaded 13 tiles
+```
+
+</Run>
+
+Real JavaFX throws exactly that `IllegalStateException` ("Not on FX application thread") from many node methods, and `Platform.runLater` puts work on its queue. JavaFX's `Task` class wraps the pattern: run `call()` on another thread, then update progress and results on the application thread.
+
+## <span class="sec-tag">The project</span>A level editor for your game
+
+The editor is two classes. `Level` holds the grid and knows the rules; it has no JavaFX in it, so it can be tested on its own. `EditorApp` is the window.
+
+### The model
+
+```java
+package editor;
+
+import java.util.*;
+
+/** The level itself: a grid of tiles, with no JavaFX in it at all. */
+public class Level {
+    public enum Tile {
+        EMPTY('.'), WALL('#'), COIN('o'), SPIKE('^'), START('S'), GOAL('G');
+        public final char symbol;
+        Tile(char symbol) { this.symbol = symbol; }
+        static Tile of(char c) {
+            for (Tile t : values()) if (t.symbol == c) return t;
+            throw new IllegalArgumentException("unknown tile '" + c + "'");
+        }
+    }
+
+    private final Tile[][] tiles;
+
+    public Level(int width, int height) {
+        tiles = new Tile[height][width];
+        for (Tile[] row : tiles) Arrays.fill(row, Tile.EMPTY);
+    }
+
+    public int width() { return tiles[0].length; }
+    public int height() { return tiles.length; }
+    public Tile get(int x, int y) { return tiles[y][x]; }
+
+    /** Paints one tile. There may be only one START and one GOAL, so painting a new one moves it. */
+    public void paint(int x, int y, Tile tile) {
+        if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+        if (tile == Tile.START || tile == Tile.GOAL) replaceAll(tile, Tile.EMPTY);
+        tiles[y][x] = tile;
+    }
+
+    private void replaceAll(Tile from, Tile to) {
+        for (Tile[] row : tiles) for (int i = 0; i < row.length; i++) if (row[i] == from) row[i] = to;
+    }
+
+    /** Fills the connected area of same tiles around (x, y), like a paint bucket. */
+    public int fill(int x, int y, Tile tile) {
+        Tile target = get(x, y);
+        if (target == tile) return 0;
+        int changed = 0;
+        Deque<int[]> todo = new ArrayDeque<>(List.of(new int[]{x, y}));
+        while (!todo.isEmpty()) {
+            int[] p = todo.pop();
+            if (p[0] < 0 || p[1] < 0 || p[0] >= width() || p[1] >= height() || tiles[p[1]][p[0]] != target) continue;
+            tiles[p[1]][p[0]] = tile;
+            changed++;
+            todo.push(new int[]{p[0] + 1, p[1]}); todo.push(new int[]{p[0] - 1, p[1]});
+            todo.push(new int[]{p[0], p[1] + 1}); todo.push(new int[]{p[0], p[1] - 1});
+        }
+        return changed;
+    }
+
+    public long count(Tile tile) {
+        return Arrays.stream(tiles).flatMap(Arrays::stream).filter(t -> t == tile).count();
+    }
+
+    public List<String> problems() {
+        List<String> p = new ArrayList<>();
+        if (count(Tile.START) == 0) p.add("no start");
+        if (count(Tile.GOAL) == 0) p.add("no goal");
+        return p;
+    }
+
+    public String toText() {
+        StringBuilder sb = new StringBuilder();
+        for (Tile[] row : tiles) {
+            for (Tile t : row) sb.append(t.symbol);
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    public static Level fromText(String text) {
+        List<String> lines = text.lines().filter(l -> !l.isBlank()).toList();
+        Level level = new Level(lines.get(0).length(), lines.size());
+        for (int y = 0; y < lines.size(); y++)
+            for (int x = 0; x < lines.get(y).length(); x++) level.tiles[y][x] = Tile.of(lines.get(y).charAt(x));
+        return level;
+    }
+}
+```
+
+The model in action, without any window (the `Level` class is pasted in below `Main`, out of its package):
+
+<Run title="4. The level model on its own">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        Level level = new Level(12, 5);
+        for (int x = 0; x < 12; x++) level.paint(x, 4, Level.Tile.WALL);        // a floor
+        level.paint(0, 3, Level.Tile.START);
+        level.paint(11, 3, Level.Tile.GOAL);
+        level.paint(5, 3, Level.Tile.START);                                  // a second start moves the first
+        level.paint(3, 1, Level.Tile.COIN);
+        System.out.print(level.toText());
+        System.out.println("problems: " + level.problems());
+
+        int filled = level.fill(0, 0, Level.Tile.SPIKE);                       // fill the empty air: oops
+        System.out.println("fill changed " + filled + " tiles; spikes now " + level.count(Level.Tile.SPIKE));
+
+        Level copy = Level.fromText(level.toText());
+        System.out.println("text round trip gives the same level: " + copy.toText().equals(level.toText()));
+        try {
+            Level.fromText("S..X..G");
+        } catch (IllegalArgumentException e) {
+            System.out.println("bad file: " + e.getMessage());
+        }
+    }
+}
+
+/** The level itself: a grid of tiles, with no JavaFX in it at all. */
+class Level {
+    public enum Tile {
+        EMPTY('.'), WALL('#'), COIN('o'), SPIKE('^'), START('S'), GOAL('G');
+        public final char symbol;
+        Tile(char symbol) { this.symbol = symbol; }
+        static Tile of(char c) {
+            for (Tile t : values()) if (t.symbol == c) return t;
+            throw new IllegalArgumentException("unknown tile '" + c + "'");
+        }
+    }
+
+    private final Tile[][] tiles;
+
+    public Level(int width, int height) {
+        tiles = new Tile[height][width];
+        for (Tile[] row : tiles) Arrays.fill(row, Tile.EMPTY);
+    }
+
+    public int width() { return tiles[0].length; }
+    public int height() { return tiles.length; }
+    public Tile get(int x, int y) { return tiles[y][x]; }
+
+    /** Paints one tile. There may be only one START and one GOAL, so painting a new one moves it. */
+    public void paint(int x, int y, Tile tile) {
+        if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+        if (tile == Tile.START || tile == Tile.GOAL) replaceAll(tile, Tile.EMPTY);
+        tiles[y][x] = tile;
+    }
+
+    private void replaceAll(Tile from, Tile to) {
+        for (Tile[] row : tiles) for (int i = 0; i < row.length; i++) if (row[i] == from) row[i] = to;
+    }
+
+    /** Fills the connected area of same tiles around (x, y), like a paint bucket. */
+    public int fill(int x, int y, Tile tile) {
+        Tile target = get(x, y);
+        if (target == tile) return 0;
+        int changed = 0;
+        Deque<int[]> todo = new ArrayDeque<>(List.of(new int[]{x, y}));
+        while (!todo.isEmpty()) {
+            int[] p = todo.pop();
+            if (p[0] < 0 || p[1] < 0 || p[0] >= width() || p[1] >= height() || tiles[p[1]][p[0]] != target) continue;
+            tiles[p[1]][p[0]] = tile;
+            changed++;
+            todo.push(new int[]{p[0] + 1, p[1]}); todo.push(new int[]{p[0] - 1, p[1]});
+            todo.push(new int[]{p[0], p[1] + 1}); todo.push(new int[]{p[0], p[1] - 1});
+        }
+        return changed;
+    }
+
+    public long count(Tile tile) {
+        return Arrays.stream(tiles).flatMap(Arrays::stream).filter(t -> t == tile).count();
+    }
+
+    public List<String> problems() {
+        List<String> p = new ArrayList<>();
+        if (count(Tile.START) == 0) p.add("no start");
+        if (count(Tile.GOAL) == 0) p.add("no goal");
+        return p;
+    }
+
+    public String toText() {
+        StringBuilder sb = new StringBuilder();
+        for (Tile[] row : tiles) {
+            for (Tile t : row) sb.append(t.symbol);
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    public static Level fromText(String text) {
+        List<String> lines = text.lines().filter(l -> !l.isBlank()).toList();
+        Level level = new Level(lines.get(0).length(), lines.size());
+        for (int y = 0; y < lines.size(); y++)
+            for (int x = 0; x < lines.get(y).length(); x++) level.tiles[y][x] = Tile.of(lines.get(y).charAt(x));
+        return level;
+    }
+}
+```
+
+```text
+............
+...o........
+............
+.....S.....G
+############
+problems: []
+fill changed 45 tiles; spikes now 45
+text round trip gives the same level: true
+bad file: unknown tile 'X'
+```
+
+</Run>
+
+A second start moved the first one, the problems list is empty because there's one start and one goal, and the fill shows exactly what a paint bucket does to open air. Keeping the rules in a plain class means they can be tested like any other code.
+
+### The window
+
+```java
+package editor;
+
+import editor.Level.Tile;
+import java.io.IOException;
+import java.nio.file.*;
+import java.util.Map;
+import javafx.application.Application;
+import javafx.beans.property.*;
+import javafx.geometry.Insets;
+import javafx.scene.Scene;
+import javafx.scene.canvas.*;
+import javafx.scene.control.*;
+import javafx.scene.input.MouseEvent;
+import javafx.scene.layout.*;
+import javafx.scene.paint.Color;
+import javafx.stage.*;
+
+public class EditorApp extends Application {
+    static final int CELL = 28;
+    static final Map<Tile, Color> COLORS = Map.of(
+            Tile.EMPTY, Color.web("#f4efe6"), Tile.WALL, Color.web("#5b4636"), Tile.COIN, Color.web("#e0a526"),
+            Tile.SPIKE, Color.web("#c0392b"), Tile.START, Color.web("#2e86c1"), Tile.GOAL, Color.web("#27ae60"));
+
+    private Level level = new Level(20, 12);
+    private final ObjectProperty<Tile> brush = new SimpleObjectProperty<>(Tile.WALL);
+    private final BooleanProperty fillMode = new SimpleBooleanProperty(false);
+    private final StringProperty status = new SimpleStringProperty();
+    private final Canvas canvas = new Canvas(20 * CELL, 12 * CELL);
+
+    @Override
+    public void start(Stage stage) {
+        // a palette: one toggle button per tile type, only one selected at a time
+        ToggleGroup group = new ToggleGroup();
+        HBox palette = new HBox(6);
+        for (Tile t : Tile.values()) {
+            ToggleButton b = new ToggleButton(t.name().charAt(0) + t.name().substring(1).toLowerCase());
+            b.setToggleGroup(group);
+            b.setSelected(t == brush.get());
+            b.setOnAction(e -> brush.set(t));
+            palette.getChildren().add(b);
+        }
+        CheckBox fill = new CheckBox("Fill");
+        fill.selectedProperty().bindBidirectional(fillMode);
+        Button save = new Button("Save...");
+        save.setOnAction(e -> save(stage));
+        palette.getChildren().addAll(new Separator(), fill, save);
+
+        Label statusBar = new Label();
+        statusBar.textProperty().bind(status);              // the label always shows the status text
+
+        canvas.setOnMousePressed(this::paintAt);
+        canvas.setOnMouseDragged(this::paintAt);
+
+        BorderPane root = new BorderPane(canvas, palette, null, statusBar, null);
+        BorderPane.setMargin(palette, new Insets(8));
+        BorderPane.setMargin(statusBar, new Insets(6, 8, 8, 8));
+        stage.setScene(new Scene(root));
+        stage.setTitle("Level editor");
+        redraw();
+        stage.show();
+
+        // for the screenshot in the lesson: paint a small level and save a picture of the window
+        String shot = getParameters().getNamed().get("snapshot");
+        if (shot != null) demo(stage, Path.of(shot));
+    }
+
+    private void paintAt(MouseEvent e) {
+        int x = (int) (e.getX() / CELL), y = (int) (e.getY() / CELL);
+        if (x < 0 || y < 0 || x >= level.width() || y >= level.height()) return;
+        if (fillMode.get()) level.fill(x, y, brush.get());
+        else level.paint(x, y, brush.get());
+        redraw();
+    }
+
+    private void redraw() {
+        GraphicsContext g = canvas.getGraphicsContext2D();
+        for (int y = 0; y < level.height(); y++)
+            for (int x = 0; x < level.width(); x++) {
+                g.setFill(COLORS.get(level.get(x, y)));
+                g.fillRect(x * CELL, y * CELL, CELL, CELL);
+                g.setStroke(Color.web("#00000018"));
+                g.strokeRect(x * CELL + 0.5, y * CELL + 0.5, CELL - 1, CELL - 1);
+            }
+        var problems = level.problems();
+        status.set(level.count(Tile.COIN) + " coins, " + level.count(Tile.SPIKE) + " spikes"
+                + (problems.isEmpty() ? "  ·  ready to play" : "  ·  missing: " + String.join(", ", problems)));
+    }
+
+    private void save(Stage stage) {
+        FileChooser chooser = new FileChooser();
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Levels", "*.level"));
+        var file = chooser.showSaveDialog(stage);
+        if (file == null) return;
+        try {
+            Files.writeString(file.toPath(), level.toText());
+            status.set("saved " + file.getName());
+        } catch (IOException ex) {
+            new Alert(Alert.AlertType.ERROR, "Could not save: " + ex.getMessage()).showAndWait();
+        }
+    }
+
+    private void demo(Stage stage, Path out) {
+        level = Level.fromText("""
+                ....................
+                ....................
+                ...........o.o.o....
+                ..........######....
+                ....o.o.............
+                ...#####.......o....
+                ..............###...
+                ......o.............
+                S...#####...^^...G..
+                ####################
+                ####################
+                ....................
+                """);
+        redraw();
+        javafx.application.Platform.runLater(() -> {
+            var image = stage.getScene().snapshot(null);
+            try {
+                javax.imageio.ImageIO.write(javafx.embed.swing.SwingFXUtils.fromFXImage(image, null), "png", out.toFile());
+            } catch (IOException ex) { throw new java.io.UncheckedIOException(ex); }
+            javafx.application.Platform.exit();
+        });
+    }
+
+    public static void main(String[] args) { launch(args); }
+}
+```
+
+and its module descriptor:
+
+```java
+module editor {
+    requires javafx.controls;
+    requires javafx.swing;          // only for saving the screenshot
+    requires java.desktop;
+    exports editor;
+}
+```
+
+Compile and run with the JavaFX JARs on the module path (Maven's `javafx:run` does the same):
+
+```shell
+$ javac --module-path javafx-sdk/lib -d out $(find src -name "*.java")
+$ java --module-path javafx-sdk/lib:out -m editor/editor.EditorApp
+```
+
+<Shot file="u5-editor.png" width="560" alt="The level editor window: a row of buttons for Empty, Wall, Coin, Spike, Start and Goal, a Fill check box and a Save button above a grid of tiles with brown platforms, gold coins, red spikes, a blue start and a green goal, and a status line reading 7 coins, 2 spikes, ready to play." caption="The editor running, with a small level painted in. This picture was taken by the program itself: <code>--snapshot=editor.png</code> makes it paint a level, take a snapshot of its scene and exit." />
+
+Click a tile type, then click or drag on the grid to paint. With Fill ticked, a click fills the connected area. The status line follows every change through its binding. Save opens a file chooser and writes the level as text, the same format `Level.fromText` reads, so the game can load it. JavaFX prints a warning about native access when it starts on JDK 25 (it loads its own native libraries); `--enable-native-access=javafx.graphics` silences it.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does a Stage represent?", o:["A layout","A window, which shows one Scene","A button","A thread"], a:1, w:"The scene holds the tree of nodes."},
+{q:"label.textProperty().bind(status) does what?", o:["Copies status once","Keeps the label's text equal to status from then on","Sets status from the label","Nothing until redraw"], a:1, w:"A bound property follows its source automatically."},
+{q:"A button handler reads a 200 MB file before updating a label. What goes wrong?", o:["Nothing","The window freezes, because the handler runs on the application thread that also draws the screen","The file is read twice","JavaFX refuses large files"], a:1, w:"Do slow work on another thread and update the label with Platform.runLater."},
+{q:"Why keep Level free of JavaFX classes?", o:["JavaFX is slow","So the rules can be tested and reused without a window","FXML requires it","Records can't hold JavaFX objects"], a:1, w:"The model is plain Java; the window only shows and edits it."},
+{q:"What is FXML for?", o:["Styling","Describing a layout in XML, editable with Scene Builder, with a controller class for the code","Saving levels","Running on Android"], a:1, w:"CSS handles styling."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Undo and redo
+
+Give the editor undo and redo by keeping snapshots of the level: before each change, push the current level's text onto an undo stack. Write `undo()` and `redo()` and test them on a small level.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Undo and redo">
+
+```java
+import java.util.*;
+
+public class Main {
+    // undo by keeping snapshots: before each change, remember the level as text
+    static class History {
+        private final Deque<String> undo = new ArrayDeque<>(), redo = new ArrayDeque<>();
+        private Level level;
+        History(Level start) { level = start; }
+        Level level() { return level; }
+
+        void change(java.util.function.Consumer<Level> edit) {
+            undo.push(level.toText());
+            redo.clear();                                  // a new change makes the old redo path meaningless
+            edit.accept(level);
+        }
+        boolean undo() {
+            if (undo.isEmpty()) return false;
+            redo.push(level.toText());
+            level = Level.fromText(undo.pop());
+            return true;
+        }
+        boolean redo() {
+            if (redo.isEmpty()) return false;
+            undo.push(level.toText());
+            level = Level.fromText(redo.pop());
+            return true;
+        }
+    }
+
+    public static void main(String[] args) {
+        History h = new History(new Level(6, 2));
+        h.change(l -> l.paint(0, 1, Level.Tile.START));
+        h.change(l -> l.paint(5, 1, Level.Tile.GOAL));
+        h.change(l -> l.fill(1, 0, Level.Tile.WALL));
+        System.out.print(h.level().toText());
+        h.undo();
+        System.out.print("after undo:\n" + h.level().toText());
+        h.undo();
+        System.out.print("after another undo:\n" + h.level().toText());
+        h.redo();
+        System.out.print("after redo:\n" + h.level().toText());
+        System.out.println("undo three more times: " + h.undo() + " " + h.undo() + " " + h.undo());
+    }
+}
+
+/** The level itself: a grid of tiles, with no JavaFX in it at all. */
+class Level {
+    public enum Tile {
+        EMPTY('.'), WALL('#'), COIN('o'), SPIKE('^'), START('S'), GOAL('G');
+        public final char symbol;
+        Tile(char symbol) { this.symbol = symbol; }
+        static Tile of(char c) {
+            for (Tile t : values()) if (t.symbol == c) return t;
+            throw new IllegalArgumentException("unknown tile '" + c + "'");
+        }
+    }
+
+    private final Tile[][] tiles;
+
+    public Level(int width, int height) {
+        tiles = new Tile[height][width];
+        for (Tile[] row : tiles) Arrays.fill(row, Tile.EMPTY);
+    }
+
+    public int width() { return tiles[0].length; }
+    public int height() { return tiles.length; }
+    public Tile get(int x, int y) { return tiles[y][x]; }
+
+    /** Paints one tile. There may be only one START and one GOAL, so painting a new one moves it. */
+    public void paint(int x, int y, Tile tile) {
+        if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+        if (tile == Tile.START || tile == Tile.GOAL) replaceAll(tile, Tile.EMPTY);
+        tiles[y][x] = tile;
+    }
+
+    private void replaceAll(Tile from, Tile to) {
+        for (Tile[] row : tiles) for (int i = 0; i < row.length; i++) if (row[i] == from) row[i] = to;
+    }
+
+    /** Fills the connected area of same tiles around (x, y), like a paint bucket. */
+    public int fill(int x, int y, Tile tile) {
+        Tile target = get(x, y);
+        if (target == tile) return 0;
+        int changed = 0;
+        Deque<int[]> todo = new ArrayDeque<>(List.of(new int[]{x, y}));
+        while (!todo.isEmpty()) {
+            int[] p = todo.pop();
+            if (p[0] < 0 || p[1] < 0 || p[0] >= width() || p[1] >= height() || tiles[p[1]][p[0]] != target) continue;
+            tiles[p[1]][p[0]] = tile;
+            changed++;
+            todo.push(new int[]{p[0] + 1, p[1]}); todo.push(new int[]{p[0] - 1, p[1]});
+            todo.push(new int[]{p[0], p[1] + 1}); todo.push(new int[]{p[0], p[1] - 1});
+        }
+        return changed;
+    }
+
+    public long count(Tile tile) {
+        return Arrays.stream(tiles).flatMap(Arrays::stream).filter(t -> t == tile).count();
+    }
+
+    public List<String> problems() {
+        List<String> p = new ArrayList<>();
+        if (count(Tile.START) == 0) p.add("no start");
+        if (count(Tile.GOAL) == 0) p.add("no goal");
+        return p;
+    }
+
+    public String toText() {
+        StringBuilder sb = new StringBuilder();
+        for (Tile[] row : tiles) {
+            for (Tile t : row) sb.append(t.symbol);
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    public static Level fromText(String text) {
+        List<String> lines = text.lines().filter(l -> !l.isBlank()).toList();
+        Level level = new Level(lines.get(0).length(), lines.size());
+        for (int y = 0; y < lines.size(); y++)
+            for (int x = 0; x < lines.get(y).length(); x++) level.tiles[y][x] = Tile.of(lines.get(y).charAt(x));
+        return level;
+    }
+}
+```
+
+```text
+######
+S####G
+after undo:
+......
+S....G
+after another undo:
+......
+S.....
+after redo:
+......
+S....G
+undo three more times: true true false
+```
+
+</Run>
+
+Saving the whole level as text is simple and safe for small levels; big editors store only the change and how to reverse it (the Command pattern). A new change clears the redo stack, as in every editor. In the window, Ctrl+Z and Ctrl+Y would call these through `scene.getAccelerators()`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Disable Save until the level is playable
+
+Using JavaFX properties, make a `BooleanBinding` that is true unless there is exactly one start and one goal, and bind a stand-in for `saveButton.disableProperty()` to it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Save button binding" lib="javafx">
+
+```java
+import javafx.beans.binding.*;
+import javafx.beans.property.*;
+
+public class Main {
+    public static void main(String[] args) {
+        IntegerProperty starts = new SimpleIntegerProperty(0);
+        IntegerProperty goals = new SimpleIntegerProperty(0);
+
+        // Save is disabled until there is exactly one start and one goal
+        BooleanBinding cannotSave = starts.isNotEqualTo(1).or(goals.isNotEqualTo(1));
+        BooleanProperty saveDisabled = new SimpleBooleanProperty();   // stands in for saveButton.disableProperty()
+        saveDisabled.bind(cannotSave);
+
+        System.out.println("empty level, Save disabled: " + saveDisabled.get());
+        starts.set(1);
+        System.out.println("with a start, Save disabled: " + saveDisabled.get());
+        goals.set(1);
+        System.out.println("with a goal too, Save disabled: " + saveDisabled.get());
+        try {
+            saveDisabled.set(false);
+        } catch (RuntimeException e) {
+            System.out.println("setting a bound property by hand: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+empty level, Save disabled: true
+with a start, Save disabled: true
+with a goal too, Save disabled: false
+setting a bound property by hand: A bound value cannot be set.
+```
+
+</Run>
+
+In the editor you'd keep `starts` and `goals` as properties updated in `redraw()`, and write `save.disableProperty().bind(cannotSave)`. A bound property refuses to be set by hand, which stops two pieces of code fighting over the same button.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Can every coin be reached?
+
+A level is no fun if coins are walled off. Write `reachableCoins(level)`, which walks from the start through every tile that isn't a wall or a spike and counts the coins it finds. Test it on a level where a spike blocks a gap.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reachable coins">
+
+```java
+import java.util.*;
+
+public class Main {
+    // which coins can the player reach? walk from START through every tile that isn't a wall or a spike
+    static int reachableCoins(Level level) {
+        int sx = -1, sy = -1;
+        for (int y = 0; y < level.height(); y++)
+            for (int x = 0; x < level.width(); x++)
+                if (level.get(x, y) == Level.Tile.START) { sx = x; sy = y; }
+        if (sx < 0) return 0;
+        boolean[][] seen = new boolean[level.height()][level.width()];
+        Deque<int[]> queue = new ArrayDeque<>(List.of(new int[]{sx, sy}));
+        seen[sy][sx] = true;
+        int coins = 0;
+        while (!queue.isEmpty()) {
+            int[] p = queue.poll();
+            if (level.get(p[0], p[1]) == Level.Tile.COIN) coins++;
+            for (int[] d : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                int nx = p[0] + d[0], ny = p[1] + d[1];
+                if (nx < 0 || ny < 0 || nx >= level.width() || ny >= level.height() || seen[ny][nx]) continue;
+                Level.Tile t = level.get(nx, ny);
+                if (t == Level.Tile.WALL || t == Level.Tile.SPIKE) continue;
+                seen[ny][nx] = true;
+                queue.add(new int[]{nx, ny});
+            }
+        }
+        return coins;
+    }
+
+    public static void main(String[] args) {
+        Level level = Level.fromText("""
+                ##########
+                #S..#..o.#
+                #.o.#.##.#
+                #...^.#oG#
+                ##########
+                """);
+        System.out.println("coins in the level: " + level.count(Level.Tile.COIN));
+        System.out.println("coins the player can reach: " + reachableCoins(level));
+        level.paint(4, 3, Level.Tile.EMPTY);                     // remove the spike in the gap
+        System.out.println("after clearing the spike: " + reachableCoins(level));
+    }
+}
+
+/** The level itself: a grid of tiles, with no JavaFX in it at all. */
+class Level {
+    public enum Tile {
+        EMPTY('.'), WALL('#'), COIN('o'), SPIKE('^'), START('S'), GOAL('G');
+        public final char symbol;
+        Tile(char symbol) { this.symbol = symbol; }
+        static Tile of(char c) {
+            for (Tile t : values()) if (t.symbol == c) return t;
+            throw new IllegalArgumentException("unknown tile '" + c + "'");
+        }
+    }
+
+    private final Tile[][] tiles;
+
+    public Level(int width, int height) {
+        tiles = new Tile[height][width];
+        for (Tile[] row : tiles) Arrays.fill(row, Tile.EMPTY);
+    }
+
+    public int width() { return tiles[0].length; }
+    public int height() { return tiles.length; }
+    public Tile get(int x, int y) { return tiles[y][x]; }
+
+    /** Paints one tile. There may be only one START and one GOAL, so painting a new one moves it. */
+    public void paint(int x, int y, Tile tile) {
+        if (x < 0 || y < 0 || x >= width() || y >= height()) return;
+        if (tile == Tile.START || tile == Tile.GOAL) replaceAll(tile, Tile.EMPTY);
+        tiles[y][x] = tile;
+    }
+
+    private void replaceAll(Tile from, Tile to) {
+        for (Tile[] row : tiles) for (int i = 0; i < row.length; i++) if (row[i] == from) row[i] = to;
+    }
+
+    /** Fills the connected area of same tiles around (x, y), like a paint bucket. */
+    public int fill(int x, int y, Tile tile) {
+        Tile target = get(x, y);
+        if (target == tile) return 0;
+        int changed = 0;
+        Deque<int[]> todo = new ArrayDeque<>(List.of(new int[]{x, y}));
+        while (!todo.isEmpty()) {
+            int[] p = todo.pop();
+            if (p[0] < 0 || p[1] < 0 || p[0] >= width() || p[1] >= height() || tiles[p[1]][p[0]] != target) continue;
+            tiles[p[1]][p[0]] = tile;
+            changed++;
+            todo.push(new int[]{p[0] + 1, p[1]}); todo.push(new int[]{p[0] - 1, p[1]});
+            todo.push(new int[]{p[0], p[1] + 1}); todo.push(new int[]{p[0], p[1] - 1});
+        }
+        return changed;
+    }
+
+    public long count(Tile tile) {
+        return Arrays.stream(tiles).flatMap(Arrays::stream).filter(t -> t == tile).count();
+    }
+
+    public List<String> problems() {
+        List<String> p = new ArrayList<>();
+        if (count(Tile.START) == 0) p.add("no start");
+        if (count(Tile.GOAL) == 0) p.add("no goal");
+        return p;
+    }
+
+    public String toText() {
+        StringBuilder sb = new StringBuilder();
+        for (Tile[] row : tiles) {
+            for (Tile t : row) sb.append(t.symbol);
+            sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    public static Level fromText(String text) {
+        List<String> lines = text.lines().filter(l -> !l.isBlank()).toList();
+        Level level = new Level(lines.get(0).length(), lines.size());
+        for (int y = 0; y < lines.size(); y++)
+            for (int x = 0; x < lines.get(y).length(); x++) level.tiles[y][x] = Tile.of(lines.get(y).charAt(x));
+        return level;
+    }
+}
+```
+
+```text
+coins in the level: 3
+coins the player can reach: 1
+after clearing the spike: 3
+```
+
+</Run>
+
+A breadth-first search from the start visits every tile the player could walk to. The editor could show "2 coins can't be reached" in the status bar, so the designer sees the problem while painting. (A real platformer would also account for gravity and jump height, which makes the search more interesting.)
+
+</details>
+</div>

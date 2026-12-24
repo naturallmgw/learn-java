@@ -368,3 +368,6 @@ details>*:not(summary){margin-left:16px;margin-right:16px}
 .run-l{color:var(--tc)}
 @media (max-width:720px){.lh{grid-template-columns:1fr}}
 .label .beans{border-left:0;padding:0}
+
+/* screenshots of real program runs */
+.fig.shot img { display: block; max-width: 100%; height: auto; margin: 0 auto; border: 1px solid var(--line, #ccc); border-radius: 6px; }
