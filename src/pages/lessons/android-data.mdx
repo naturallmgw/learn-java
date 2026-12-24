@@ -1,0 +1,798 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Android: lists, data and the network"
+track: u
+module: u7
+meta: about 65 minutes · 6 programs · a to-do app that saves its list · 5-question quiz · 3 exercises
+lede: "Real apps show lists, keep data, and talk to servers, without ever freezing the screen. You'll see how RecyclerView shows a thousand items with a handful of views, how a ViewModel keeps data through rotation, how LiveData updates the screen only while it's showing, how Room stores data in SQLite, and how background threads and the network fit in. The project is a to-do app whose list survives rotation, the app being closed, and the phone restarting."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From the database to the screen
+
+<Fig name="u7-data" wide caption="Google's recommended layering for Android apps. The database owns the data; the ViewModel exposes it as observable LiveData and accepts the user's actions; the activity only draws and forwards taps. Each layer can be replaced or tested on its own." />
+
+Three ideas carry this lesson:
+
+1. **Recycle views, not items.** A list of a thousand tasks needs only as many row views as fit on the screen. RecyclerView creates a few and keeps rebinding them to different items as you scroll.
+2. **Data lives longer than screens.** An activity can be destroyed at any moment (rotation, memory pressure). A **ViewModel** outlives those changes, and a **Room** database outlives the app itself. The activity just observes.
+3. **The main thread is only for the screen.** Database queries and network calls run on background threads; their results come back to the main thread to be shown. Room and Android's network rules refuse to let you do otherwise.
+
+## <span class="sec-tag">The theory</span>Jetpack's building blocks
+
+### RecyclerView
+
+A `RecyclerView` needs a **layout manager** (`LinearLayoutManager` for a vertical list, `GridLayoutManager` for a grid) and an **adapter**. The adapter's `onCreateViewHolder` inflates a row layout and wraps it in a `ViewHolder`; `onBindViewHolder` puts one item's data into a holder. `ListAdapter` adds **DiffUtil**: give it a new list with `submitList`, and it works out on a background thread which rows were added, removed or changed, updates only those, and animates them.
+
+### ViewModel and LiveData
+
+`new ViewModelProvider(this).get(TodoViewModel.class)` returns the same ViewModel to the new activity after a rotation, so loaded data isn't lost or reloaded. `LiveData` holds a value and notifies observers that are **started** (on screen), skipping hidden ones and catching them up when they return, and removing them when their screen is destroyed, so there are no leaks. Newer Kotlin code often uses Kotlin's `StateFlow` for the same job.
+
+### Room
+
+Room is a layer over Android's built-in SQLite. An `@Entity` class is a table, a `@Dao` interface declares queries with `@Query`, `@Insert`, `@Update` and `@Delete`, and an abstract `@Database` class ties them together. Room's annotation processor checks every SQL query **at build time** against the entities and writes the implementation. A query that returns `LiveData` is re-run automatically whenever its tables change. Room refuses to run queries on the main thread.
+
+### Background work and the network
+
+| Tool | For |
+|---|---|
+| `ExecutorService` | short background jobs from a ViewModel, such as a database write |
+| Kotlin coroutines | the same, in Kotlin code |
+| `WorkManager` | work that must happen even if the app closes: uploads, syncs, scheduled tasks |
+| `HttpURLConnection`, OkHttp, Retrofit | HTTP calls; Retrofit turns a REST API into a Java interface, much as Spring Data does for SQL |
+
+An app needs `<uses-permission android:name="android.permission.INTERNET" />` in its manifest, and Android refuses plain `http://` by default: use HTTPS. A network call on the main thread throws `NetworkOnMainThreadException`.
+
+<Callout kind="cs">
+In .NET terms: RecyclerView with an adapter is <code>CollectionView</code> with an <code>ItemTemplate</code>, a ViewModel with LiveData is an MVVM view model with <code>INotifyPropertyChanged</code>, and Room is close to EF Core over SQLite, with the queries checked at build time.
+</Callout>
+
+## <span class="sec-tag">The code</span>The ideas, runnable
+
+How RecyclerView gets by with a few views. Scrolling through 1,000 items with 8 rows on screen:
+
+<Run title="1. Recycling row views">
+
+```java
+import java.util.*;
+
+public class Main {
+    // RecyclerView in miniature: a screen fits a few rows; row views are made once and then reused
+    static int created = 0, bound = 0;
+
+    static class Holder {
+        final int number = ++created;
+        String shows;
+    }
+
+    public static void main(String[] args) {
+        List<String> items = new ArrayList<>();
+        for (int i = 1; i <= 1_000; i++) items.add("task " + i);
+        int visible = 8;                                       // rows that fit on the screen
+        Deque<Holder> pool = new ArrayDeque<>();               // rows that scrolled off, ready for reuse
+        Deque<Holder> onScreen = new ArrayDeque<>();
+
+        for (int first = 0; first + visible <= items.size(); first++) {
+            // keep exactly the rows first .. first+visible-1 on screen
+            while (onScreen.size() == visible) pool.push(onScreen.pollFirst());   // the top row scrolls off
+            while (onScreen.size() < visible) {
+                Holder h = pool.isEmpty() ? new Holder() : pool.pop();            // onCreateViewHolder only if needed
+                h.shows = items.get(first + onScreen.size());                       // onBindViewHolder every time
+                bound++;
+                onScreen.addLast(h);
+            }
+        }
+        System.out.println("items: " + items.size());
+        System.out.println("row views created: " + created);
+        System.out.println("times a row was bound to an item: " + bound);
+        System.out.println("bottom row now shows \"" + onScreen.peekLast().shows + "\" in row view #" + onScreen.peekLast().number);
+    }
+}
+```
+
+```text
+items: 1000
+row views created: 8
+times a row was bound to an item: 1000
+bottom row now shows "task 1000" in row view #8
+```
+
+</Run>
+
+Eight row views served a thousand items; each item was bound exactly once as it scrolled into view. Creating views (inflating XML, measuring) is the expensive part, binding (setting some text) is cheap, which is why recycling makes long lists smooth. It's also why `onBindViewHolder` must set **every** property of a row: a recycled row still shows whatever its last item left there.
+
+LiveData's rule about who gets told, and when:
+
+<Run title="2. Updates only while on screen">
+
+```java
+import java.util.*;
+import java.util.function.Consumer;
+
+public class Main {
+    enum Lifecycle { STOPPED, STARTED, DESTROYED }
+
+    static class Screen {
+        Lifecycle state = Lifecycle.STARTED;
+        final String name;
+        Screen(String name) { this.name = name; }
+    }
+
+    // LiveData in miniature: holds the latest value and only tells screens that are on show
+    static class LiveData<T> {
+        private T value;
+        private final Map<Screen, Consumer<T>> observers = new LinkedHashMap<>();
+        private final Map<Screen, T> lastSeen = new HashMap<>();
+
+        void observe(Screen s, Consumer<T> o) { observers.put(s, o); deliver(s); }
+        void setValue(T v) { value = v; observers.keySet().forEach(this::deliver); }
+        void lifecycleChanged(Screen s) {
+            if (s.state == Lifecycle.DESTROYED) { observers.remove(s); lastSeen.remove(s); }
+            else deliver(s);                                    // coming back on screen: catch up
+        }
+        private void deliver(Screen s) {
+            if (s.state != Lifecycle.STARTED || value == null || value.equals(lastSeen.get(s))) return;
+            lastSeen.put(s, value);
+            observers.get(s).accept(value);
+        }
+    }
+
+    public static void main(String[] args) {
+        LiveData<List<String>> todos = new LiveData<>();
+        Screen screen = new Screen("list screen");
+        todos.observe(screen, list -> System.out.println("  " + screen.name + " shows " + list));
+
+        System.out.println("the database delivers a list:");
+        todos.setValue(List.of("buy beans"));
+        System.out.println("the user presses Home; two changes arrive while the screen is hidden:");
+        screen.state = Lifecycle.STOPPED;
+        todos.lifecycleChanged(screen);
+        todos.setValue(List.of("buy beans", "fix the grinder"));
+        todos.setValue(List.of("fix the grinder"));
+        System.out.println("the user comes back: only the latest value is delivered");
+        screen.state = Lifecycle.STARTED;
+        todos.lifecycleChanged(screen);
+        System.out.println("the screen is destroyed: no more updates, no leak");
+        screen.state = Lifecycle.DESTROYED;
+        todos.lifecycleChanged(screen);
+        todos.setValue(List.of());
+        System.out.println("  (nothing printed)");
+    }
+}
+```
+
+```text
+the database delivers a list:
+  list screen shows [buy beans]
+the user presses Home; two changes arrive while the screen is hidden:
+the user comes back: only the latest value is delivered
+  list screen shows [fix the grinder]
+the screen is destroyed: no more updates, no leak
+  (nothing printed)
+```
+
+</Run>
+
+Two changes arrived while the screen was hidden; it received only the newest when it came back, so it never wasted work drawing a list nobody saw. After destruction, the screen was forgotten, which is the leak that hand-written listeners often cause.
+
+Background work, reporting back to the main thread. This stands in for a network call made from a ViewModel:
+
+<Run title="3. Off the main thread and back">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    // the main thread draws the screen; a database or network call there would freeze it.
+    // This stands in for Android's main thread with a queue, like Handler.post / runOnUiThread.
+    static final BlockingQueue<Runnable> mainQueue = new LinkedBlockingQueue<>();
+
+    static String fakeNetworkCall(String city) throws InterruptedException {
+        Thread.sleep(200);                                     // pretend this is a slow HTTP request
+        if (city.isBlank()) throw new IllegalArgumentException("no city given");
+        return "{\"city\":\"" + city + "\",\"tempC\":21}";
+    }
+
+    public static void main(String[] args) throws Exception {
+        ExecutorService io = Executors.newSingleThreadExecutor();
+        for (String city : List.of("Dhaka", "")) {
+            io.execute(() -> {
+                try {
+                    String json = fakeNetworkCall(city);
+                    String temp = json.replaceAll(".*\"tempC\":(-?\\d+).*", "$1");
+                    mainQueue.add(() -> System.out.println("[main] show: " + city + " " + temp + " degrees C"));
+                } catch (Exception e) {
+                    mainQueue.add(() -> System.out.println("[main] show error: " + e.getMessage()));
+                }
+            });
+        }
+        System.out.println("[main] the screen stays responsive while the calls run");
+        for (int done = 0; done < 2; done++) mainQueue.take().run();   // the main thread's loop
+        io.shutdown();
+    }
+}
+```
+
+```text
+[main] the screen stays responsive while the calls run
+[main] show: Dhaka 21 degrees C
+[main] show error: no city given
+```
+
+</Run>
+
+The main thread printed its line first: it was never blocked. Both the result and the error come back as tasks for the main thread, which is the only one allowed to touch views. LiveData's `postValue`, `Activity.runOnUiThread` and Kotlin's `withContext(Dispatchers.Main)` are the real ways to do that last step.
+
+## <span class="sec-tag">The project</span>A to-do app that saves its list
+
+Type a task and press Add (or the keyboard's Done), tick tasks off, and clear the finished ones. The list is kept in a Room database, so it survives everything.
+
+### The data layer
+
+`TodoItem.java`, the table:
+
+```java
+package com.example.todo;
+
+import androidx.room.Entity;
+import androidx.room.PrimaryKey;
+
+@Entity(tableName = "todo")
+public class TodoItem {
+    @PrimaryKey(autoGenerate = true)
+    public long id;
+    public String text;
+    public boolean done;
+    public long createdAt;
+
+    public TodoItem(String text, long createdAt) {
+        this.text = text;
+        this.createdAt = createdAt;
+    }
+}
+```
+
+`TodoDao.java`, the queries. Room writes the implementation:
+
+```java
+package com.example.todo;
+
+import androidx.lifecycle.LiveData;
+import androidx.room.*;
+import java.util.List;
+
+@Dao
+public interface TodoDao {
+    @Query("SELECT * FROM todo ORDER BY done, createdAt DESC")
+    LiveData<List<TodoItem>> all();                       // Room re-runs this and notifies observers when the table changes
+
+    @Insert
+    long insert(TodoItem item);
+
+    @Update
+    void update(TodoItem item);
+
+    @Query("DELETE FROM todo WHERE done = 1")
+    int clearDone();
+}
+```
+
+`AppDatabase.java`, one database for the whole app:
+
+```java
+package com.example.todo;
+
+import android.content.Context;
+import androidx.room.Database;
+import androidx.room.Room;
+import androidx.room.RoomDatabase;
+
+@Database(entities = {TodoItem.class}, version = 1)
+public abstract class AppDatabase extends RoomDatabase {
+    public abstract TodoDao todos();
+
+    private static volatile AppDatabase instance;
+
+    public static AppDatabase get(Context context) {
+        if (instance == null) {
+            synchronized (AppDatabase.class) {
+                if (instance == null)
+                    instance = Room.databaseBuilder(context.getApplicationContext(), AppDatabase.class, "todo.db").build();
+            }
+        }
+        return instance;
+    }
+}
+```
+
+### The ViewModel
+
+```java
+package com.example.todo;
+
+import android.app.Application;
+import androidx.lifecycle.AndroidViewModel;
+import androidx.lifecycle.LiveData;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** Survives rotation; the activity asks it for data and tells it what the user did. */
+public class TodoViewModel extends AndroidViewModel {
+    private final TodoDao dao;
+    private final ExecutorService io = Executors.newSingleThreadExecutor();   // Room refuses to run on the main thread
+    public final LiveData<List<TodoItem>> items;
+
+    public TodoViewModel(Application app) {
+        super(app);
+        dao = AppDatabase.get(app).todos();
+        items = dao.all();
+    }
+
+    public void add(String text) {
+        String clean = text.trim();
+        if (clean.isEmpty()) return;
+        io.execute(() -> dao.insert(new TodoItem(clean, System.currentTimeMillis())));
+    }
+
+    public void toggle(TodoItem item) {
+        TodoItem changed = new TodoItem(item.text, item.createdAt);   // a copy: never change an item the list is showing,
+        changed.id = item.id;                                          // or DiffUtil can't see that anything changed
+        changed.done = !item.done;
+        io.execute(() -> dao.update(changed));
+    }
+
+    public void clearDone() {
+        io.execute(dao::clearDone);
+    }
+
+    @Override
+    protected void onCleared() {                          // the screen is gone for good
+        io.shutdown();
+    }
+}
+```
+
+`toggle` saves a changed **copy**. Changing the item the list is showing would make the old and new lists look identical to DiffUtil, and the row's strike-through would never update: a bug this lesson's first draft had, caught while checking it.
+
+### The screen
+
+`res/layout/activity_main.xml`:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+
+        <EditText
+            android:id="@+id/input"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="@string/new_task"
+            android:imeOptions="actionDone"
+            android:inputType="text" />
+
+        <Button
+            android:id="@+id/add"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/add" />
+    </LinearLayout>
+
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/list"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/count"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1" />
+
+        <Button
+            android:id="@+id/clear"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/clear_done" />
+    </LinearLayout>
+</LinearLayout>
+```
+
+`res/layout/item_todo.xml`, one row:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<CheckBox xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/box"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:minHeight="48dp"
+    android:textSize="18sp" />
+```
+
+`res/values/strings.xml`:
+
+```xml
+<resources>
+    <string name="app_name">To-do</string>
+    <string name="new_task">New task</string>
+    <string name="add">Add</string>
+    <string name="clear_done">Clear done</string>
+    <string name="open_count">%1$d still to do</string>
+</resources>
+```
+
+`TodoAdapter.java`:
+
+```java
+package com.example.todo;
+
+import android.graphics.Paint;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.CheckBox;
+import androidx.annotation.NonNull;
+import androidx.recyclerview.widget.DiffUtil;
+import androidx.recyclerview.widget.ListAdapter;
+import androidx.recyclerview.widget.RecyclerView;
+import java.util.function.Consumer;
+
+public class TodoAdapter extends ListAdapter<TodoItem, TodoAdapter.Holder> {
+    private final Consumer<TodoItem> onToggle;
+
+    public TodoAdapter(Consumer<TodoItem> onToggle) {
+        super(DIFF);
+        this.onToggle = onToggle;
+    }
+
+    /** One row's views, created a few times and reused for many items as the list scrolls. */
+    static class Holder extends RecyclerView.ViewHolder {
+        final CheckBox box;
+        Holder(View row) {
+            super(row);
+            box = row.findViewById(R.id.box);
+        }
+    }
+
+    @NonNull @Override
+    public Holder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+        View row = LayoutInflater.from(parent.getContext()).inflate(R.layout.item_todo, parent, false);
+        return new Holder(row);
+    }
+
+    @Override
+    public void onBindViewHolder(@NonNull Holder h, int position) {
+        TodoItem item = getItem(position);
+        h.box.setOnCheckedChangeListener(null);               // a reused row may still have the old item's listener
+        h.box.setText(item.text);
+        h.box.setChecked(item.done);
+        int flags = h.box.getPaintFlags();
+        h.box.setPaintFlags(item.done ? flags | Paint.STRIKE_THRU_TEXT_FLAG : flags & ~Paint.STRIKE_THRU_TEXT_FLAG);
+        h.box.setOnCheckedChangeListener((b, checked) -> onToggle.accept(item));
+    }
+
+    static final DiffUtil.ItemCallback<TodoItem> DIFF = new DiffUtil.ItemCallback<>() {
+        @Override public boolean areItemsTheSame(@NonNull TodoItem a, @NonNull TodoItem b) { return a.id == b.id; }
+        @Override public boolean areContentsTheSame(@NonNull TodoItem a, @NonNull TodoItem b) {
+            return a.done == b.done && a.text.equals(b.text);
+        }
+    };
+}
+```
+
+`MainActivity.java`:
+
+```java
+package com.example.todo;
+
+import android.os.Bundle;
+import android.view.inputmethod.EditorInfo;
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.lifecycle.ViewModelProvider;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import com.example.todo.databinding.ActivityMainBinding;
+
+public class MainActivity extends AppCompatActivity {
+    private ActivityMainBinding binding;
+    private TodoViewModel model;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        binding = ActivityMainBinding.inflate(getLayoutInflater());
+        setContentView(binding.getRoot());
+
+        model = new ViewModelProvider(this).get(TodoViewModel.class);   // the same one after rotation
+
+        TodoAdapter adapter = new TodoAdapter(model::toggle);
+        binding.list.setLayoutManager(new LinearLayoutManager(this));
+        binding.list.setAdapter(adapter);
+
+        // whenever the table changes, Room delivers the new list here, on the main thread
+        model.items.observe(this, items -> {
+            adapter.submitList(items);                        // DiffUtil works out what changed and animates it
+            long open = items.stream().filter(i -> !i.done).count();
+            binding.count.setText(getString(R.string.open_count, open));
+        });
+
+        binding.add.setOnClickListener(v -> addFromField());
+        binding.input.setOnEditorActionListener((v, action, event) -> {
+            if (action == EditorInfo.IME_ACTION_DONE) { addFromField(); return true; }
+            return false;
+        });
+        binding.clear.setOnClickListener(v -> model.clearDone());
+    }
+
+    private void addFromField() {
+        model.add(binding.input.getText().toString());
+        binding.input.setText("");
+    }
+}
+```
+
+The activity never asks the database for anything: it observes `items`, and Room pushes each new version of the list. Add a task, and the chain runs by itself: ViewModel, background insert, table changed, query re-run, LiveData updated, adapter diffed, one new row animated in.
+
+### Dependencies
+
+The app module's `build.gradle.kts`. The versions were current when this was written; Android Studio offers newer ones as they appear:
+
+```kotlin
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.example.todo"
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "com.example.todo"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+    }
+    buildFeatures { viewBinding = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("androidx.recyclerview:recyclerview:1.4.0")
+    implementation("androidx.lifecycle:lifecycle-viewmodel:2.9.4")
+    implementation("androidx.lifecycle:lifecycle-livedata:2.9.4")
+    implementation("androidx.room:room-runtime:2.7.2")
+    annotationProcessor("androidx.room:room-compiler:2.7.2")   // writes the DAO and database code at build time
+}
+```
+
+<Callout kind="core">
+How this was checked: as in the previous lesson, Android's tools couldn't be installed where this course was built, so the app hasn't been built by Gradle or run on a device. The Java files were compiled against the Android 16 framework classes, with small stand-ins for the AndroidX classes they use (RecyclerView, ListAdapter, DiffUtil, ViewModel, LiveData and Room's annotations) written to match their documented methods. Room's annotation processor, which checks the SQL, wasn't run. The six programs on this page ran here.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A list of 1,000 tasks shows 8 at a time. Roughly how many row views does RecyclerView create?", o:["1,000","About 8, plus a few spare","1","It depends on the database"], a:1, w:"Rows that scroll off are reused for new items."},
+{q:"Why must onBindViewHolder set every property of a row?", o:["For speed","Because the row view may be recycled and still show the previous item's state","Android requires it","To save memory"], a:1, w:"A recycled checkbox may still be ticked from its last item."},
+{q:"What happens to the ViewModel when the phone is rotated?", o:["It's destroyed and recreated","The new activity gets the same ViewModel, with its data","Its data is saved to the database","Nothing is created"], a:1, w:"That's its whole purpose."},
+{q:"A LiveData observer's screen is in the background when the value changes three times. What does it receive when it returns?", o:["All three values","Only the latest value","Nothing","An error"], a:1, w:"Hidden observers are skipped and caught up with the newest value."},
+{q:"Why does Room refuse to run a query on the main thread?", o:["SQLite can't","A slow query would freeze the screen; work like that belongs on a background thread","It has no main thread","Queries need the network"], a:1, w:"Android watches for main-thread disk and network use for the same reason."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>What DiffUtil works out
+
+Write a `diff(old, new)` that lists the fewest removals and insertions that turn one list of task names into another, using the longest common subsequence. Try a list where one task was finished and another added.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A list diff">
+
+```java
+import java.util.*;
+
+public class Main {
+    // what DiffUtil works out: the fewest removals and insertions that turn the old list into the new one
+    static List<String> diff(List<String> a, List<String> b) {
+        int[][] lcs = new int[a.size() + 1][b.size() + 1];        // longest common subsequence, from the end
+        for (int i = a.size() - 1; i >= 0; i--)
+            for (int j = b.size() - 1; j >= 0; j--)
+                lcs[i][j] = a.get(i).equals(b.get(j)) ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+        List<String> ops = new ArrayList<>();
+        int i = 0, j = 0;
+        while (i < a.size() || j < b.size()) {
+            if (i < a.size() && j < b.size() && a.get(i).equals(b.get(j))) { i++; j++; }
+            else if (j < b.size() && (i == a.size() || lcs[i][j + 1] >= lcs[i + 1][j])) ops.add("insert \"" + b.get(j++) + "\" at " + (j - 1));
+            else ops.add("remove \"" + a.get(i++) + "\"");
+        }
+        return ops;
+    }
+
+    public static void main(String[] args) {
+        List<String> before = List.of("buy beans", "fix grinder", "call Mina", "order cups");
+        List<String> after = List.of("buy beans", "call Mina", "order cups", "clean machine");
+        System.out.println(diff(before, after));
+        System.out.println(diff(after, after));
+        System.out.println(diff(List.of(), List.of("first task")));
+    }
+}
+```
+
+```text
+[remove "fix grinder", insert "clean machine" at 3]
+[]
+[insert "first task" at 0]
+```
+
+</Run>
+
+Rows that are in both lists, in the same order, stay; everything else is a removal or an insertion. Android's DiffUtil uses Eugene Myers' algorithm, which finds the same answer faster on long lists, and also detects moves and changed contents. Equal lists give no operations at all, which is why `submitList` with an unchanged list costs nothing.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The rules without Android
+
+Write the to-do list's rules (add with blank tasks ignored, toggle, clear done, and the DAO's sort order) as plain Java over a list in memory, and check them.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="To-do rules">
+
+```java
+import java.util.*;
+
+public class Main {
+    // the to-do list's rules without Android: what the DAO and ViewModel do, over a list in memory
+    static class Todo { final long id; final String text; final boolean done; final long created;
+        Todo(long id, String text, boolean done, long created) { this.id = id; this.text = text; this.done = done; this.created = created; }
+        public String toString() { return (done ? "[x] " : "[ ] ") + text; } }
+
+    static final List<Todo> table = new ArrayList<>();
+    static long nextId = 1, clock = 0;
+
+    static void add(String text) {
+        String clean = text.trim();
+        if (!clean.isEmpty()) table.add(new Todo(nextId++, clean, false, ++clock));
+    }
+    static void toggle(long id) {
+        table.replaceAll(t -> t.id == id ? new Todo(t.id, t.text, !t.done, t.created) : t);
+    }
+    static int clearDone() {
+        int before = table.size();
+        table.removeIf(t -> t.done);
+        return before - table.size();
+    }
+    // SELECT * FROM todo ORDER BY done, createdAt DESC
+    static List<Todo> all() {
+        return table.stream().sorted(Comparator.comparing((Todo t) -> t.done).thenComparing(t -> -t.created)).toList();
+    }
+
+    public static void main(String[] args) {
+        add("buy beans"); add("fix grinder"); add("   "); add("call Mina");
+        System.out.println(all());
+        toggle(2);
+        System.out.println(all() + ", " + all().stream().filter(t -> !t.done).count() + " still to do");
+        System.out.println("cleared " + clearDone() + ": " + all());
+    }
+}
+```
+
+```text
+[[ ] call Mina, [ ] fix grinder, [ ] buy beans]
+[[ ] call Mina, [ ] buy beans, [x] fix grinder], 2 still to do
+cleared 1: [[ ] call Mina, [ ] buy beans]
+```
+
+</Run>
+
+Unfinished tasks come first, newest first, matching `ORDER BY done, createdAt DESC`. Code like this, with an in-memory stand-in for the DAO, is how you'd unit-test the ViewModel's logic on your computer in milliseconds; Room itself can also run an in-memory database in instrumented tests on a device.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Undo "Clear done"
+
+Clearing finished tasks by mistake is annoying. Keep the cleared items so an Undo button (Material's Snackbar has one) can put them back, and check it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Undo clear">
+
+```java
+import java.util.*;
+
+public class Main {
+    // the to-do list's rules without Android: what the DAO and ViewModel do, over a list in memory
+    static class Todo { final long id; final String text; final boolean done; final long created;
+        Todo(long id, String text, boolean done, long created) { this.id = id; this.text = text; this.done = done; this.created = created; }
+        public String toString() { return (done ? "[x] " : "[ ] ") + text; } }
+
+    static final List<Todo> table = new ArrayList<>();
+    static long nextId = 1, clock = 0;
+
+    static void add(String text) {
+        String clean = text.trim();
+        if (!clean.isEmpty()) table.add(new Todo(nextId++, clean, false, ++clock));
+    }
+    static void toggle(long id) {
+        table.replaceAll(t -> t.id == id ? new Todo(t.id, t.text, !t.done, t.created) : t);
+    }
+    static List<Todo> lastCleared = List.of();
+
+    static int clearDone() {
+        lastCleared = table.stream().filter(t -> t.done).toList();   // keep them for an Undo button
+        table.removeAll(lastCleared);
+        return lastCleared.size();
+    }
+
+    static void undoClear() {
+        table.addAll(lastCleared);                                    // same ids and dates: they go back in their places
+        lastCleared = List.of();
+    }
+    // SELECT * FROM todo ORDER BY done, createdAt DESC
+    static List<Todo> all() {
+        return table.stream().sorted(Comparator.comparing((Todo t) -> t.done).thenComparing(t -> -t.created)).toList();
+    }
+
+    public static void main(String[] args) {
+        add("buy beans"); add("fix grinder"); add("   "); add("call Mina");
+        System.out.println(all());
+        toggle(2);
+        System.out.println(all() + ", " + all().stream().filter(t -> !t.done).count() + " still to do");
+        toggle(3);
+        System.out.println("cleared " + clearDone() + ": " + all());
+        undoClear();
+        System.out.println("after Undo: " + all());
+    }
+}
+```
+
+```text
+[[ ] call Mina, [ ] fix grinder, [ ] buy beans]
+[[ ] call Mina, [ ] buy beans, [x] fix grinder], 2 still to do
+cleared 2: [[ ] buy beans]
+after Undo: [[ ] buy beans, [x] call Mina, [x] fix grinder]
+```
+
+</Run>
+
+Because the items keep their ids and dates, they slot back into the right places in the sorted list. In the app, `clearDone` would first query the done items, delete them, and keep the list in the ViewModel; the Snackbar's action calls a DAO `@Insert` method that takes a `List<TodoItem>`.
+
+</details>
+</div>
