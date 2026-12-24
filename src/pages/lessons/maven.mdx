@@ -5,6 +5,9 @@ track: t
 module: t1
 meta: about 55 minutes · 3 programs · a real Maven project · 5-question quiz · 3 exercises
 lede: "Real Java projects aren't compiled with javac by hand. Maven describes a project in one file, pom.xml: its name, the libraries it needs and how to build it. It downloads those libraries, compiles, runs the tests and packages a JAR with one command. You'll see what a JAR really is, how Maven picks one version when two libraries ask for different ones, and build a small tool with a library dependency into a runnable JAR."
+next:
+  href: lessons/gradle/
+  label: "Next: Building with Gradle"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
@@ -499,7 +502,7 @@ Settings in the parent, such as the Java release and encoding, apply to every mo
 
 #### <span>Ex 1</span>Add AssertJ for tests
 
-AssertJ (`org.assertj:assertj-core`, version 3.27.6) makes test assertions read like sentences. Write the `<dependency>` element that adds it only for tests, and say where in `pom.xml` it goes.
+AssertJ (`org.assertj:assertj-core`, version 3.27.7) makes test assertions read like sentences. Write the `<dependency>` element that adds it only for tests, and say where in `pom.xml` it goes.
 
 <details>
 <summary>Show a solution</summary>
@@ -510,7 +513,7 @@ Inside `<dependencies>`, next to JUnit:
 <dependency>
   <groupId>org.assertj</groupId>
   <artifactId>assertj-core</artifactId>
-  <version>3.27.6</version>
+  <version>3.27.7</version>
   <scope>test</scope>
 </dependency>
 ```
