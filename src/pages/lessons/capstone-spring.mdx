@@ -1,0 +1,1237 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Capstone 3: a full Spring Boot service"
+track: u
+module: u10
+meta: about 2 hours · a complete web service · 5-question quiz · 3 exercises
+lede: "The last capstone is a real backend: a booking service for a small cinema. Anyone can see what's on and which seats are free; signed-in customers book and cancel seats; an admin adds screenings. It's built step by step with Spring Boot, JPA, validation and Spring Security, tested end to end with MockMvc, including ten people racing for the same seat, and packed into a Docker image ready to deploy."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One request, five layers
+
+<Fig name="u10-cinema" wide caption="A booking request passes through security, the controller, the service, the repositories and finally the database. Each layer checks what it's best placed to check, and each kind of refusal comes back with its own HTTP status." />
+
+The Spring lessons each showed one layer. This capstone puts them together around a problem that every booking system has: **two people must never get the same seat**, even when they press the button in the same millisecond.
+
+## <span class="sec-tag">The theory</span>The design
+
+### The API
+
+| Request | Who | What it does |
+|---|---|---|
+| `GET /screenings?date=2026-12-25` | anyone | what's on that day, with free seats |
+| `GET /screenings/2/seats` | anyone | the seat map: `.` free, `#` booked |
+| `POST /bookings` | a customer | book 1 to 6 seats; answers 201 with the booking and the total |
+| `GET /bookings/mine` | a customer | the signed-in customer's bookings |
+| `DELETE /bookings/1` | the booking's owner, or an admin | cancel, if the screening hasn't started |
+| `POST /screenings` | an admin | add a screening |
+
+### The data
+
+`Film` and `Screening` are what's on: a screening is a film at a time in a hall of lettered rows and numbered seats, with a price per seat in taka. A `Booking` belongs to one customer and one screening and owns its `BookedSeat`s, one row per seat. That last table is the key to the design.
+
+### The double booking problem
+
+The service checks that every seat is free before it books. But checking and saving are two steps, and between them another request can check the same seat and also find it free. No amount of care in Java code closes that gap when the two requests run in different threads, or on different servers. The database can: `BookedSeat` has a **unique constraint** on screening and seat, so the database itself refuses a second row for the same seat, whoever writes it and however close together. The Java check stays, because it gives a clear message ("Already booked: C5."); the constraint is the guarantee.
+
+<Callout kind="core">
+This is the general rule for shared data: a rule that must hold under concurrency belongs where the data lives. Unique constraints, foreign keys and check constraints in the database; <code>putIfAbsent</code> and <code>compute</code> on a <code>ConcurrentMap</code>; an atomic compare-and-set on a counter. A check in your code followed by a separate write is only ever a friendly early warning.
+</Callout>
+
+### Who may do what
+
+Spring Security answers "who is this?" with HTTP Basic sign-in and "may they?" with rules per method and path. Reading the programme is open, bookings need the `CUSTOMER` role, adding screenings needs `ADMIN`. One rule depends on the data, not the role: only the owner may cancel a booking. That check is in the service, and a stranger's booking answers 404, not 403, so nobody can probe which booking numbers exist.
+
+### Time
+
+Every "now" comes from one `Clock` bean, as in the library capstone, so "has this screening started?" can be tested at any moment.
+
+## <span class="sec-tag">The code</span>The ideas without the framework
+
+The checks a booking goes through, in plain Java, in the order the service makes them:
+
+<Run title="1. Checking a booking">
+
+```java
+import java.util.*;
+import java.util.regex.Pattern;
+
+public class Main {
+    record Hall(int rows, int seatsPerRow) {
+        boolean hasSeat(String label) {
+            int row = label.charAt(0) - 'A' + 1, n = Integer.parseInt(label.substring(1));
+            return row >= 1 && row <= rows && n >= 1 && n <= seatsPerRow;
+        }
+        List<String> map(Set<String> taken) {
+            List<String> lines = new ArrayList<>();
+            for (int r = 0; r < rows; r++) {
+                char row = (char) ('A' + r);
+                StringBuilder line = new StringBuilder().append(row).append("  ");
+                for (int n = 1; n <= seatsPerRow; n++) line.append(taken.contains(row + "" + n) ? '#' : '.');
+                lines.add(line.toString());
+            }
+            return lines;
+        }
+    }
+
+    static final Pattern SEAT = Pattern.compile("[A-Z][1-9][0-9]?");
+
+    // the same checks the service makes, in the same order: shape, duplicates, in the hall, free
+    static String check(Hall hall, Set<String> taken, List<String> seats) {
+        if (seats.isEmpty() || seats.size() > 6) return "refused: choose 1 to 6 seats";
+        for (String s : seats) if (!SEAT.matcher(s).matches()) return "refused: " + s + " doesn't look like A1 or C12";
+        if (new HashSet<>(seats).size() < seats.size()) return "refused: the same seat is listed twice";
+        List<String> missing = seats.stream().filter(s -> !hall.hasSeat(s)).toList();
+        if (!missing.isEmpty()) return "refused: this hall has no seat " + String.join(", ", missing);
+        List<String> clash = seats.stream().filter(taken::contains).sorted().toList();
+        if (!clash.isEmpty()) return "refused: already booked " + String.join(", ", clash);
+        taken.addAll(seats);
+        return "booked " + seats.stream().sorted().toList();
+    }
+
+    public static void main(String[] args) {
+        Hall hall = new Hall(5, 8);
+        Set<String> taken = new HashSet<>();
+        List<List<String>> requests = List.of(List.of("C4", "C5"), List.of("C5", "C6"), List.of("c6"), List.of("C6", "C6"),
+                List.of("F1"), List.of("A9", "B2"), List.of("C7", "C6"), List.of());
+        for (List<String> r : requests) System.out.printf("%-12s %s%n", r, check(hall, taken, r));
+        hall.map(taken).forEach(System.out::println);
+    }
+}
+```
+
+```text
+[C4, C5]     booked [C4, C5]
+[C5, C6]     refused: already booked C5
+[c6]         refused: c6 doesn't look like A1 or C12
+[C6, C6]     refused: the same seat is listed twice
+[F1]         refused: this hall has no seat F1
+[A9, B2]     refused: this hall has no seat A9
+[C7, C6]     booked [C6, C7]
+[]           refused: choose 1 to 6 seats
+A  ........
+B  ........
+C  ...####.
+D  ........
+E  ........
+```
+
+</Run>
+
+And the reason for the unique constraint, in miniature: eight threads try to book seat D4 at the same instant, twenty times over. Checking first and then writing lets several of them "win"; `putIfAbsent`, which checks and writes in one atomic step the way the database constraint does, never does:
+
+<Run title="2. Check then act loses a race">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    // check, then act: two steps, with a gap between them
+    static String bookUnsafe(Map<String, String> seats, String seat, String who) throws InterruptedException {
+        if (seats.containsKey(seat)) return null;
+        Thread.sleep(1);                                  // the gap: a database round trip, say
+        seats.put(seat, who);
+        return who;
+    }
+
+    // one atomic step: like a database unique constraint, the map itself refuses the second
+    static String bookSafe(ConcurrentMap<String, String> seats, String seat, String who) {
+        return seats.putIfAbsent(seat, who) == null ? who : null;
+    }
+
+    static int race(boolean safe) throws Exception {
+        ConcurrentMap<String, String> seats = new ConcurrentHashMap<>();
+        List<Callable<String>> fans = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            String who = "fan" + i;
+            fans.add(() -> safe ? bookSafe(seats, "D4", who) : bookUnsafe(seats, "D4", who));
+        }
+        CountDownLatch start = new CountDownLatch(1);
+        int winners = 0;
+        try (var pool = Executors.newFixedThreadPool(8)) {
+            List<Future<String>> results = new ArrayList<>();
+            for (Callable<String> fan : fans) results.add(pool.submit(() -> { start.await(); return fan.call(); }));
+            start.countDown();                            // all eight go at once
+            for (Future<String> f : results) if (f.get() != null) winners++;
+        }
+        return winners;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int worst = 0;
+        for (int round = 0; round < 20; round++) worst = Math.max(worst, race(false));
+        System.out.println("check then act: more than one person told they got seat D4: " + (worst > 1));
+        int safeWorst = 0;
+        for (int round = 0; round < 20; round++) safeWorst = Math.max(safeWorst, race(true));
+        System.out.println("putIfAbsent: most people told they got seat D4 in 20 rounds: " + safeWorst);
+    }
+}
+```
+
+```text
+check then act: more than one person told they got seat D4: true
+putIfAbsent: most people told they got seat D4 in 20 rounds: 1
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>The cinema booking service, step by step
+
+### Step 1: the project
+
+A Spring Boot 4.2.1 project for Java 25, made the same way as in the Spring Boot lesson, with these starters:
+
+```xml
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-webmvc</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-validation</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.h2database</groupId>
+      <artifactId>h2</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-security</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-webmvc-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-security-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+```
+
+### Step 2: the entities
+
+```java
+package com.example.cinema;
+
+import jakarta.persistence.*;
+
+@Entity
+public class Film {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @Column(nullable = false, unique = true)
+    private String title;
+
+    private int minutes;
+
+    protected Film() {}
+
+    public Film(String title, int minutes) { this.title = title; this.minutes = minutes; }
+
+    public Long getId() { return id; }
+    public String getTitle() { return title; }
+    public int getMinutes() { return minutes; }
+}
+```
+
+```java
+package com.example.cinema;
+
+import jakarta.persistence.*;
+import java.time.LocalDateTime;
+
+@Entity
+public class Screening {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @ManyToOne(optional = false)
+    private Film film;
+
+    @Column(nullable = false)
+    private LocalDateTime startsAt;
+
+    private int rows;                 // rows are lettered A, B, C ...
+    private int seatsPerRow;          // seats are numbered 1, 2, 3 ...
+    private int priceTaka;            // per seat
+
+    protected Screening() {}
+
+    public Screening(Film film, LocalDateTime startsAt, int rows, int seatsPerRow, int priceTaka) {
+        this.film = film; this.startsAt = startsAt; this.rows = rows; this.seatsPerRow = seatsPerRow; this.priceTaka = priceTaka;
+    }
+
+    /** Whether a label such as "C5" names a seat in this hall. */
+    public boolean hasSeat(String label) {
+        int row = label.charAt(0) - 'A' + 1;
+        int number = Integer.parseInt(label.substring(1));
+        return row >= 1 && row <= rows && number >= 1 && number <= seatsPerRow;
+    }
+
+    public Long getId() { return id; }
+    public Film getFilm() { return film; }
+    public LocalDateTime getStartsAt() { return startsAt; }
+    public int getRows() { return rows; }
+    public int getSeatsPerRow() { return seatsPerRow; }
+    public int getPriceTaka() { return priceTaka; }
+}
+```
+
+```java
+package com.example.cinema;
+
+import jakarta.persistence.*;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+
+@Entity
+public class Booking {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @ManyToOne(optional = false)
+    private Screening screening;
+
+    @Column(nullable = false)
+    private String customer;          // the signed-in user's name
+
+    private Instant createdAt;
+
+    // the seats live in their own table, where the database itself refuses a seat booked twice
+    @OneToMany(mappedBy = "booking", cascade = CascadeType.ALL, orphanRemoval = true)
+    @OrderBy("label")
+    private List<BookedSeat> seats = new ArrayList<>();
+
+    protected Booking() {}
+
+    public Booking(Screening screening, String customer, List<String> labels, Instant createdAt) {
+        this.screening = screening;
+        this.customer = customer;
+        this.createdAt = createdAt;
+        labels.forEach(l -> seats.add(new BookedSeat(this, l)));
+    }
+
+    public int totalTaka() { return seats.size() * screening.getPriceTaka(); }
+
+    public Long getId() { return id; }
+    public Screening getScreening() { return screening; }
+    public String getCustomer() { return customer; }
+    public Instant getCreatedAt() { return createdAt; }
+    public List<BookedSeat> getSeats() { return seats; }
+}
+```
+
+```java
+package com.example.cinema;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(uniqueConstraints = @UniqueConstraint(name = "one_booking_per_seat", columnNames = {"screening_id", "label"}))
+public class BookedSeat {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @ManyToOne(optional = false)
+    private Booking booking;
+
+    @ManyToOne(optional = false)
+    private Screening screening;      // repeated here so the unique constraint can use it
+
+    @Column(nullable = false, length = 3)
+    private String label;
+
+    protected BookedSeat() {}
+
+    BookedSeat(Booking booking, String label) {
+        this.booking = booking;
+        this.screening = booking.getScreening();
+        this.label = label;
+    }
+
+    public String getLabel() { return label; }
+}
+```
+
+The booking's seats are saved with it (`cascade = CascadeType.ALL`) and removed with it (`orphanRemoval`). `@OrderBy` returns them sorted. The constraint has a name, `one_booking_per_seat`, so it's easy to recognise in a log.
+
+### Step 3: repositories
+
+All four in one file, since each is a line or two. The screening query fetches each film in the same query, so listing a day's screenings doesn't run one extra query per film:
+
+```java
+package com.example.cinema;
+
+import java.time.LocalDateTime;
+import java.util.List;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+interface FilmRepository extends JpaRepository<Film, Long> {}
+
+interface ScreeningRepository extends JpaRepository<Screening, Long> {
+    @Query("select s from Screening s join fetch s.film where s.startsAt >= :from and s.startsAt < :to order by s.startsAt")
+    List<Screening> between(LocalDateTime from, LocalDateTime to);
+}
+
+interface BookingRepository extends JpaRepository<Booking, Long> {
+    List<Booking> findByCustomerOrderByCreatedAt(String customer);
+}
+
+interface BookedSeatRepository extends JpaRepository<BookedSeat, Long> {
+    @Query("select b.label from BookedSeat b where b.screening.id = :screeningId")
+    List<String> labelsFor(long screeningId);
+}
+```
+
+### Step 4: what comes in and what goes out
+
+Requests are records with validation annotations; a constraint can even sit on the type inside a list, so each seat label is checked. Responses are records too, so the entities never leave the service, and the JSON shape can stay the same when the tables change:
+
+```java
+package com.example.cinema;
+
+import jakarta.validation.constraints.*;
+import java.time.LocalDateTime;
+import java.util.List;
+
+/** What a customer sends to book. */
+record BookingRequest(
+        @NotNull Long screeningId,
+        @NotEmpty @Size(max = 6, message = "at most 6 seats in one booking")
+        List<@Pattern(regexp = "[A-Z][1-9][0-9]?", message = "seats look like A1 or C12") String> seats) {}
+
+/** What an admin sends to add a screening. */
+record ScreeningRequest(
+        @NotNull Long filmId,
+        @NotNull @Future LocalDateTime startsAt,
+        @Min(1) @Max(26) int rows,
+        @Min(1) @Max(40) int seatsPerRow,
+        @Positive @Max(5000) int priceTaka) {}
+```
+
+```java
+package com.example.cinema;
+
+import java.time.LocalDateTime;
+import java.util.List;
+
+/** What the API sends back. Entities stay inside; these records are the public shape. */
+record ScreeningView(long id, String film, int minutes, LocalDateTime startsAt, int priceTaka, int seatsFree) {}
+
+record SeatMap(long screeningId, String film, LocalDateTime startsAt, List<String> rows, int seatsFree) {}
+
+record BookingView(long id, long screeningId, String film, LocalDateTime startsAt, List<String> seats, int totalTaka) {
+    static BookingView of(Booking b) {
+        Screening s = b.getScreening();
+        return new BookingView(b.getId(), s.getId(), s.getFilm().getTitle(), s.getStartsAt(),
+                b.getSeats().stream().map(BookedSeat::getLabel).toList(), b.totalTaka());
+    }
+}
+```
+
+### Step 5: the services
+
+```java
+package com.example.cinema;
+
+import java.time.Clock;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.*;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class ScreeningService {
+    private final FilmRepository films;
+    private final ScreeningRepository screenings;
+    private final BookedSeatRepository seats;
+    private final Clock clock;
+
+    public ScreeningService(FilmRepository films, ScreeningRepository screenings, BookedSeatRepository seats, Clock clock) {
+        this.films = films; this.screenings = screenings; this.seats = seats; this.clock = clock;
+    }
+
+    @Transactional(readOnly = true)
+    public List<ScreeningView> on(LocalDate day) {
+        return screenings.between(day.atStartOfDay(), day.plusDays(1).atStartOfDay()).stream()
+                .map(s -> new ScreeningView(s.getId(), s.getFilm().getTitle(), s.getFilm().getMinutes(), s.getStartsAt(),
+                        s.getPriceTaka(), s.getRows() * s.getSeatsPerRow() - seats.labelsFor(s.getId()).size()))
+                .toList();
+    }
+
+    /** One line per row, # for a booked seat and . for a free one: "C  ....##.." */
+    @Transactional(readOnly = true)
+    public SeatMap seatMap(long id) {
+        Screening s = find(id);
+        Set<String> taken = new HashSet<>(seats.labelsFor(id));
+        List<String> rows = new ArrayList<>();
+        for (int r = 0; r < s.getRows(); r++) {
+            char row = (char) ('A' + r);
+            StringBuilder line = new StringBuilder().append(row).append("  ");
+            for (int n = 1; n <= s.getSeatsPerRow(); n++) line.append(taken.contains(row + "" + n) ? '#' : '.');
+            rows.add(line.toString());
+        }
+        int free = s.getRows() * s.getSeatsPerRow() - taken.size();
+        return new SeatMap(id, s.getFilm().getTitle(), s.getStartsAt(), rows, free);
+    }
+
+    @Transactional
+    public ScreeningView add(ScreeningRequest r) {
+        Film film = films.findById(r.filmId()).orElseThrow(() -> ApiProblem.notFound("film", r.filmId()));
+        Screening s = screenings.save(new Screening(film, r.startsAt(), r.rows(), r.seatsPerRow(), r.priceTaka()));
+        return new ScreeningView(s.getId(), film.getTitle(), film.getMinutes(), s.getStartsAt(), s.getPriceTaka(), r.rows() * r.seatsPerRow());
+    }
+
+    Screening find(long id) {
+        return screenings.findById(id).orElseThrow(() -> ApiProblem.notFound("screening", id));
+    }
+
+    LocalDateTime now() { return LocalDateTime.now(clock); }
+
+    java.time.Instant instant() { return clock.instant(); }
+}
+```
+
+```java
+package com.example.cinema;
+
+import java.util.*;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class BookingService {
+    private final ScreeningService screenings;
+    private final BookingRepository bookings;
+    private final BookedSeatRepository seats;
+
+    public BookingService(ScreeningService screenings, BookingRepository bookings, BookedSeatRepository seats) {
+        this.screenings = screenings; this.bookings = bookings; this.seats = seats;
+    }
+
+    @Transactional
+    public BookingView book(String customer, BookingRequest request) {
+        Screening s = screenings.find(request.screeningId());
+        if (!s.getStartsAt().isAfter(screenings.now()))
+            throw ApiProblem.conflict("Too late", "That screening has already started.");
+        List<String> wanted = request.seats().stream().sorted().toList();
+        if (new HashSet<>(wanted).size() < wanted.size())
+            throw ApiProblem.badRequest("Invalid seats", "The same seat is listed twice.");
+        List<String> missing = wanted.stream().filter(l -> !s.hasSeat(l)).toList();
+        if (!missing.isEmpty())
+            throw ApiProblem.badRequest("Invalid seats", "This hall has no seat " + String.join(", ", missing) + ".");
+        Set<String> taken = new HashSet<>(seats.labelsFor(s.getId()));
+        List<String> clash = wanted.stream().filter(taken::contains).toList();
+        if (!clash.isEmpty())
+            throw ApiProblem.conflict("Seat taken", "Already booked: " + String.join(", ", clash) + ".");
+        // the checks above give a clear message; the unique constraint is what really guarantees it,
+        // even when two requests pass the checks at the same moment
+        Booking saved = bookings.saveAndFlush(new Booking(s, customer, wanted, screenings.instant()));
+        return BookingView.of(saved);
+    }
+
+    @Transactional(readOnly = true)
+    public List<BookingView> mine(String customer) {
+        return bookings.findByCustomerOrderByCreatedAt(customer).stream().map(BookingView::of).toList();
+    }
+
+    @Transactional
+    public void cancel(long id, String user, boolean admin) {
+        Booking b = bookings.findById(id).orElseThrow(() -> ApiProblem.notFound("booking", id));
+        if (!admin && !b.getCustomer().equals(user))
+            throw ApiProblem.notFound("booking", id);          // don't reveal other people's bookings exist
+        if (!b.getScreening().getStartsAt().isAfter(screenings.now()))
+            throw ApiProblem.conflict("Too late", "A booking can't be cancelled once the screening has started.");
+        bookings.delete(b);
+    }
+}
+```
+
+`book` is `@Transactional`: the booking and its seats are saved together or not at all. `saveAndFlush` sends the rows to the database straight away, inside the method, so a clash with the unique constraint fails right there. One small exception class carries each broken rule with its status:
+
+```java
+package com.example.cinema;
+
+import org.springframework.http.HttpStatus;
+
+/** A broken rule, with the HTTP status and title it should be reported with. */
+public class ApiProblem extends RuntimeException {
+    private final HttpStatus status;
+    private final String title;
+
+    private ApiProblem(HttpStatus status, String title, String detail) {
+        super(detail);
+        this.status = status;
+        this.title = title;
+    }
+
+    static ApiProblem notFound(String what, long id) {
+        return new ApiProblem(HttpStatus.NOT_FOUND, "Not found", "There is no " + what + " with id " + id + ".");
+    }
+    static ApiProblem badRequest(String title, String detail) { return new ApiProblem(HttpStatus.BAD_REQUEST, title, detail); }
+    static ApiProblem conflict(String title, String detail) { return new ApiProblem(HttpStatus.CONFLICT, title, detail); }
+
+    HttpStatus status() { return status; }
+    String title() { return title; }
+}
+```
+
+### Step 6: controllers and errors
+
+```java
+package com.example.cinema;
+
+import jakarta.validation.Valid;
+import java.net.URI;
+import java.security.Principal;
+import java.time.LocalDate;
+import java.util.List;
+import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/screenings")
+class ScreeningController {
+    private final ScreeningService service;
+
+    ScreeningController(ScreeningService service) { this.service = service; }
+
+    @GetMapping
+    List<ScreeningView> on(@RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate date) {
+        return service.on(date);
+    }
+
+    @GetMapping("/{id}/seats")
+    SeatMap seats(@PathVariable long id) { return service.seatMap(id); }
+
+    @PostMapping
+    ResponseEntity<ScreeningView> add(@Valid @RequestBody ScreeningRequest request) {
+        ScreeningView saved = service.add(request);
+        return ResponseEntity.created(URI.create("/screenings/" + saved.id() + "/seats")).body(saved);
+    }
+}
+
+@RestController
+@RequestMapping("/bookings")
+class BookingController {
+    private final BookingService service;
+
+    BookingController(BookingService service) { this.service = service; }
+
+    @PostMapping
+    ResponseEntity<BookingView> book(@Valid @RequestBody BookingRequest request, Principal user) {
+        BookingView saved = service.book(user.getName(), request);
+        return ResponseEntity.created(URI.create("/bookings/" + saved.id())).body(saved);
+    }
+
+    @GetMapping("/mine")
+    List<BookingView> mine(Principal user) { return service.mine(user.getName()); }
+
+    @DeleteMapping("/{id}")
+    ResponseEntity<Void> cancel(@PathVariable long id, Authentication auth) {
+        boolean admin = auth.getAuthorities().stream().anyMatch(a -> a.getAuthority().equals("ROLE_ADMIN"));
+        service.cancel(id, auth.getName(), admin);
+        return ResponseEntity.noContent().build();
+    }
+}
+```
+
+```java
+package com.example.cinema;
+
+import java.util.Map;
+import java.util.TreeMap;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice
+public class ApiErrors {
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ProblemDetail invalid(MethodArgumentNotValidException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "Some fields are invalid.");
+        problem.setTitle("Invalid request");
+        Map<String, String> fields = new TreeMap<>();
+        e.getBindingResult().getFieldErrors().forEach(f -> fields.put(f.getField(), f.getDefaultMessage()));
+        problem.setProperty("fields", fields);
+        return problem;
+    }
+
+    @ExceptionHandler(ApiProblem.class)
+    public ProblemDetail broken(ApiProblem e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(e.status(), e.getMessage());
+        problem.setTitle(e.title());
+        return problem;
+    }
+
+    // two people asked for the same seat at the same moment: the database's unique constraint stopped the second
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ProblemDetail race(DataIntegrityViolationException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, "One of those seats was booked a moment ago. Please choose again.");
+        problem.setTitle("Seat taken");
+        return problem;
+    }
+}
+```
+
+The third handler is the one the race test reaches: when two requests both pass the service's checks, the database refuses the second with a `DataIntegrityViolationException`, and the customer gets a clear 409 instead of a 500.
+
+### Step 7: security
+
+```java
+package com.example.cinema;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.provisioning.InMemoryUserDetailsManager;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        return http
+                .authorizeHttpRequests(rules -> rules
+                        .requestMatchers(HttpMethod.GET, "/screenings", "/screenings/*/seats").permitAll()
+                        .requestMatchers(HttpMethod.POST, "/screenings").hasRole("ADMIN")
+                        .requestMatchers("/bookings/**").hasRole("CUSTOMER")
+                        .anyRequest().denyAll())
+                .httpBasic(Customizer.withDefaults())
+                .csrf(csrf -> csrf.disable())
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return PasswordEncoderFactories.createDelegatingPasswordEncoder();
+    }
+
+    @Bean
+    UserDetailsService users(PasswordEncoder encoder) {   // for learning only: real apps keep users in a database
+        return new InMemoryUserDetailsManager(
+                User.withUsername("ana").password(encoder.encode("correct-horse-battery")).roles("CUSTOMER").build(),
+                User.withUsername("rafi").password(encoder.encode("river-paper-clock")).roles("CUSTOMER").build(),
+                User.withUsername("admin").password(encoder.encode("staple-moon-lamp")).roles("CUSTOMER", "ADMIN").build());
+    }
+}
+```
+
+### Step 8: settings and demo data
+
+```properties
+spring.application.name=cinema
+spring.datasource.url=jdbc:h2:file:./data/cinema
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.open-in-view=false
+```
+
+```java
+package com.example.cinema;
+
+import java.time.Clock;
+import java.time.LocalDate;
+import org.springframework.boot.CommandLineRunner;
+import org.springframework.stereotype.Component;
+
+/** Fills an empty database with two films and three screenings tomorrow, so there's something to book. */
+@Component
+class DemoData implements CommandLineRunner {
+    private final FilmRepository films;
+    private final ScreeningRepository screenings;
+    private final Clock clock;
+
+    DemoData(FilmRepository films, ScreeningRepository screenings, Clock clock) {
+        this.films = films; this.screenings = screenings; this.clock = clock;
+    }
+
+    @Override
+    public void run(String... args) {
+        if (films.count() > 0) return;
+        LocalDate tomorrow = LocalDate.now(clock).plusDays(1);
+        Film river = films.save(new Film("The River Line", 124));
+        Film moon = films.save(new Film("Moonlit Market", 98));
+        screenings.save(new Screening(river, tomorrow.atTime(15, 0), 5, 8, 350));
+        screenings.save(new Screening(moon, tomorrow.atTime(18, 30), 5, 8, 400));
+        screenings.save(new Screening(river, tomorrow.atTime(21, 0), 5, 8, 400));
+    }
+}
+```
+
+`CommandLineRunner` beans run once the application has started. This one adds two films and three screenings for tomorrow, only if the database is empty, so restarts don't add more.
+
+### Try it with curl
+
+`ddl-auto=update` creates the tables on the first start. Then, as an anonymous visitor, Ana and Rafi (response headers are cut down to the status line):
+
+```shell
+$ java -jar target/cinema-0.0.1-SNAPSHOT.jar     # in one terminal; the rest in another
+$ curl 'localhost:8080/screenings?date=2026-12-25'
+[{"id":1,"film":"The River Line","minutes":124,"startsAt":"2026-12-25T15:00:00","priceTaka":350,"seatsFree":40},{"id":2,"film":"Moonlit Market","minutes":98,"startsAt":"2026-12-25T18:30:00","priceTaka":400,"seatsFree":40},{"id":3,"film":"The River Line","minutes":124,"startsAt":"2026-12-25T21:00:00","priceTaka":400,"seatsFree":40}]
+$ curl localhost:8080/screenings/2/seats
+{"screeningId":2,"film":"Moonlit Market","startsAt":"2026-12-25T18:30:00","rows":["A  ........","B  ........","C  ........","D  ........","E  ........"],"seatsFree":40}
+$ curl -u ana:correct-horse-battery -H 'Content-Type: application/json' -d '{"screeningId":2,"seats":["C4","C5"]}' localhost:8080/bookings
+{"id":1,"screeningId":2,"film":"Moonlit Market","startsAt":"2026-12-25T18:30:00","seats":["C4","C5"],"totalTaka":800}
+$ curl -u rafi:river-paper-clock -H 'Content-Type: application/json' -d '{"screeningId":2,"seats":["C5","C6"]}' localhost:8080/bookings
+{"detail":"Already booked: C5.","status":409,"title":"Seat taken"}
+$ curl -u rafi:river-paper-clock -H 'Content-Type: application/json' -d '{"screeningId":2,"seats":["c6","C7","C7"]}' localhost:8080/bookings
+{"detail":"Some fields are invalid.","status":400,"title":"Invalid request","fields":{"seats[0]":"seats look like A1 or C12"}}
+$ curl -u rafi:river-paper-clock -H 'Content-Type: application/json' -d '{"screeningId":2,"seats":["C6","C7"]}' localhost:8080/bookings
+{"id":2,"screeningId":2,"film":"Moonlit Market","startsAt":"2026-12-25T18:30:00","seats":["C6","C7"],"totalTaka":800}
+$ curl localhost:8080/screenings/2/seats
+{"screeningId":2,"film":"Moonlit Market","startsAt":"2026-12-25T18:30:00","rows":["A  ........","B  ........","C  ...####.","D  ........","E  ........"],"seatsFree":36}
+$ curl -u ana:correct-horse-battery localhost:8080/bookings/mine
+[{"id":1,"screeningId":2,"film":"Moonlit Market","startsAt":"2026-12-25T18:30:00","seats":["C4","C5"],"totalTaka":800}]
+$ curl -i -u rafi:river-paper-clock -X DELETE localhost:8080/bookings/1
+HTTP/1.1 404
+{"detail":"There is no booking with id 1.","status":404,"title":"Not found"}
+$ curl -i -u ana:wrong -X DELETE localhost:8080/bookings/1
+HTTP/1.1 401
+
+$ curl -i -u ana:correct-horse-battery -X DELETE localhost:8080/bookings/1
+HTTP/1.1 204
+```
+
+Rafi's second request fails validation before anything else: `c6` isn't a seat label, so the service never sees it. Ana's booking is invisible to Rafi, who gets the same 404 as for a booking that doesn't exist. A wrong password is 401, before any rule is checked.
+
+### Tests for every rule
+
+The test settings use a fresh in-memory database for each run:
+
+```properties
+spring.datasource.url=jdbc:h2:mem:cinema-test;DB_CLOSE_DELAY=-1
+spring.jpa.hibernate.ddl-auto=create-drop
+spring.jpa.open-in-view=false
+```
+
+```java
+package com.example.cinema;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import java.time.LocalDate;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class CinemaApiTest {
+    @Autowired MockMvc mvc;
+    @Autowired ScreeningService screenings;
+    @Autowired BookingService bookings;
+
+    static final RequestPostProcessor ANA = httpBasic("ana", "correct-horse-battery");
+    static final RequestPostProcessor RAFI = httpBasic("rafi", "river-paper-clock");
+    static final RequestPostProcessor ADMIN = httpBasic("admin", "staple-moon-lamp");
+
+    long matinee, evening, late;                       // the three demo screenings, tomorrow
+
+    @BeforeEach
+    void findScreenings() {
+        List<ScreeningView> tomorrow = screenings.on(LocalDate.now().plusDays(1));
+        matinee = tomorrow.get(0).id(); evening = tomorrow.get(1).id(); late = tomorrow.get(2).id();
+    }
+
+    String booking(long screening, String... seats) {
+        return "{\"screeningId\":" + screening + ",\"seats\":[" + String.join(",", Arrays.stream(seats).map(s -> "\"" + s + "\"").toList()) + "]}";
+    }
+
+    @Test
+    void anyoneCanSeeTheScreeningsAndSeats() throws Exception {
+        mvc.perform(get("/screenings").param("date", LocalDate.now().plusDays(1).toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(3))
+                .andExpect(jsonPath("$[0].film").value("The River Line"));
+        mvc.perform(get("/screenings/" + matinee + "/seats"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.rows.length()").value(5));
+    }
+
+    @Test
+    void bookingNeedsASignedInCustomer() throws Exception {
+        mvc.perform(post("/bookings").contentType(MediaType.APPLICATION_JSON).content(booking(matinee, "A1")))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void aCustomerBooksSeatsAndPaysForEach() throws Exception {
+        mvc.perform(post("/bookings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(booking(matinee, "B4", "B3")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.seats[0]").value("B3"))
+                .andExpect(jsonPath("$.totalTaka").value(700));
+        mvc.perform(get("/screenings/" + matinee + "/seats"))
+                .andExpect(jsonPath("$.rows[1]").value("B  ..##...."));
+    }
+
+    @Test
+    void aTakenSeatIsAConflict() throws Exception {
+        mvc.perform(post("/bookings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(booking(evening, "C5")))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/bookings").with(RAFI).contentType(MediaType.APPLICATION_JSON).content(booking(evening, "C6", "C5")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail").value("Already booked: C5."));
+    }
+
+    @Test
+    void badSeatsAreRefused() throws Exception {
+        mvc.perform(post("/bookings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(booking(evening, "Z9")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.detail").value("This hall has no seat Z9."));
+        mvc.perform(post("/bookings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(booking(evening, "5C")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.fields['seats[0]']").value("seats look like A1 or C12"));
+    }
+
+    @Test
+    void onlyTheOwnerCanCancel() throws Exception {
+        String location = mvc.perform(post("/bookings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(booking(evening, "E1")))
+                .andReturn().getResponse().getHeader("Location");
+        mvc.perform(delete(location).with(RAFI)).andExpect(status().isNotFound());
+        mvc.perform(delete(location).with(ANA)).andExpect(status().isNoContent());
+        mvc.perform(delete(location).with(ANA)).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void onlyAnAdminCanAddScreenings() throws Exception {
+        String body = """
+                {"filmId":1,"startsAt":"2099-01-01T20:00:00","rows":4,"seatsPerRow":6,"priceTaka":300}""";
+        mvc.perform(post("/screenings").with(ANA).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+        mvc.perform(post("/screenings").with(ADMIN).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.seatsFree").value(24));
+    }
+
+    @Test
+    void tenPeopleTryForTheSameSeatAndOneGetsIt() throws Exception {
+        List<Callable<String>> attempts = new ArrayList<>();
+        for (int i = 0; i < 10; i++) {
+            String who = "fan" + i;
+            attempts.add(() -> {
+                try {
+                    bookings.book(who, new BookingRequest(late, List.of("D4")));
+                    return "booked";
+                } catch (Exception e) {
+                    return "refused";
+                }
+            });
+        }
+        List<String> results = new ArrayList<>();
+        try (var pool = Executors.newFixedThreadPool(10)) {
+            for (Future<String> f : pool.invokeAll(attempts)) results.add(f.get());
+        }
+        assertEquals(1, Collections.frequency(results, "booked"));
+        assertEquals(9, Collections.frequency(results, "refused"));
+        assertTrue(screenings.seatMap(late).rows().get(3).startsWith("D  ...#"));
+    }
+}
+```
+
+```shell
+$ mvn test
+...
+WARN 4079 --- [pool-3-thread-1] org.hibernate.orm.jdbc.error : Unique index or primary key violation: "PUBLIC.ONE_BOOKING_PER_SEAT INDEX ... VALUES ( /* key:2 */ CAST(3 AS BIGINT), 'D4')"; SQL statement: insert into booked_seat ...
+...
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+That warning is the race test doing its job: in this run, eight of the ten were stopped by the service's check, but one passed the check at the same moment as the winner, and the database's constraint caught it. The test passes either way, because it checks the result, not the path: exactly one booking, nine refusals, one `#` on the map.
+
+### A Docker image
+
+The Spring Boot JAR can split itself into layers: libraries, which rarely change, and your classes, which change with every release. Copying them in that order lets Docker reuse the library layer between builds. The Dockerfile copies a JAR already built by `mvn package`:
+
+```dockerfile
+# Build the JAR first, on your machine or in CI:  ./mvnw package
+# Stage 1: split the Spring Boot JAR into layers (libraries change rarely, your code changes often)
+FROM eclipse-temurin:25-jre-alpine AS layers
+WORKDIR /build
+COPY target/cinema-*.jar app.jar
+RUN java -Djarmode=tools -jar app.jar extract --layers --launcher --destination extracted
+
+# Stage 2: the image that ships
+FROM eclipse-temurin:25-jre-alpine
+RUN addgroup -S cinema && adduser -S cinema -G cinema
+WORKDIR /app
+COPY --from=layers /build/extracted/dependencies/ ./
+COPY --from=layers /build/extracted/spring-boot-loader/ ./
+COPY --from=layers /build/extracted/snapshot-dependencies/ ./
+COPY --from=layers /build/extracted/application/ ./
+RUN mkdir data && chown cinema:cinema data
+USER cinema
+EXPOSE 8080
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75"
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS org.springframework.boot.loader.launch.JarLauncher"]
+```
+
+```shell
+$ mvn package
+$ docker build -t cinema:1.0 .
+$ docker images cinema
+IMAGE        ID             DISK USAGE   CONTENT SIZE
+cinema:1.0   b65f3fae5f59        427MB          131MB
+$ docker run -d --name cinema -p 8080:8080 -v cinema-data:/app/data cinema:1.0
+$ curl -u ana:correct-horse-battery -H 'Content-Type: application/json' -d '{"screeningId":3,"seats":["E1"]}' localhost:8080/bookings
+{"id":1,"screeningId":3,"film":"The River Line","startsAt":"2026-12-25T21:00:00","seats":["E1"],"totalTaka":400}
+$ docker restart cinema
+cinema
+$ curl localhost:8080/screenings/3/seats
+{"screeningId":3,"film":"The River Line","startsAt":"2026-12-25T21:00:00","rows":["A  ........","B  ........","C  ........","D  ........","E  #......."],"seatsFree":39}
+$ docker exec cinema id
+uid=100(cinema) gid=101(cinema) groups=101(cinema)
+$ docker stats --no-stream --format "{{.MemUsage}}" cinema
+286.8MiB / 15.71GiB
+```
+
+The database file lives on a named volume, `cinema-data`, so Ana's booking survives the restart, and would survive replacing the container with a new version. The app runs as a user without root rights, and `MaxRAMPercentage` makes the JVM size its heap from the container's memory limit.
+
+<Callout kind="note">
+Everything above was built and run for real with JDK 25, Maven and Docker, and the outputs are copied from those runs. Your dates will differ, because the demo screenings are always tomorrow.
+</Callout>
+
+### Before real customers
+
+This service is complete, but a production version would change a few things, each covered earlier in the course:
+
+- **A real database** such as PostgreSQL, with the schema managed by Flyway migrations instead of `ddl-auto`.
+- **Users in the database**, signing in with tokens instead of a password on every request, and HTTPS in front.
+- **Health checks and metrics** with Spring Boot Actuator, so the platform running the container knows it's alive.
+- **Payment**, which would hold seats while the customer pays: exercise 3 sketches that.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"The service checks that a seat is free before saving. Why does it also need the unique constraint?", o:["The check is too slow","Two requests can both pass the check before either saves; only the database can refuse the second for certain","JPA requires it","To make the seat map"], a:1, w:"Check-then-act has a gap; the constraint has none."},
+{q:"Why does someone else's booking answer 404 rather than 403?", o:["It's a bug","So strangers can't find out which booking numbers exist","403 is only for admins","Spring always does that"], a:1, w:"Not revealing that something exists is safer."},
+{q:"What does @Transactional on book() guarantee?", o:["That the request is fast","The booking and all its seats are saved together, or none of them are","That only one person books at a time","That the seats are sorted"], a:1, w:"All or nothing."},
+{q:"Why return records like BookingView instead of the Booking entity?", o:["Entities can't be JSON","The API's shape stays stable when tables change, and nothing internal leaks out","Records are faster","Security requires it"], a:1, w:"Entities are inside; views are the contract."},
+{q:"Why copy the layers of the JAR into the image separately?", o:["Docker requires it","Libraries rarely change, so their layer is reused between builds and only your code is rebuilt and pushed","To make the image smaller than the JAR","To run faster"], a:1, w:"Layer caching makes rebuilds and pushes small."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Discounts
+
+Matinees before 17:00 are 100 taka off per seat; 4 or more seats get 10% off the total; members get a further 50 taka off the booking. Write `quote` and try it on a few bookings.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Prices">
+
+```java
+import java.time.*;
+import java.util.*;
+
+public class Main {
+    // prices in taka. Rules: matinees before 17:00 are 100 off per seat; 4 or more seats get 10% off the total;
+    // members get a further 50 off the booking. Round to whole taka.
+    static int quote(int basePerSeat, LocalTime starts, int seats, boolean member) {
+        int perSeat = starts.isBefore(LocalTime.of(17, 0)) ? basePerSeat - 100 : basePerSeat;
+        double total = perSeat * seats;
+        if (seats >= 4) total *= 0.9;
+        if (member) total -= 50;
+        return (int) Math.round(Math.max(total, 0));
+    }
+
+    public static void main(String[] args) {
+        record Case(int base, String time, int seats, boolean member) {}
+        List<Case> cases = List.of(new Case(400, "18:30", 2, false), new Case(350, "15:00", 2, false),
+                new Case(400, "21:00", 4, false), new Case(350, "15:00", 5, true), new Case(400, "16:59", 1, true));
+        for (Case c : cases)
+            System.out.printf("%d taka at %s, %d seat%s, member %-5s -> %d taka%n", c.base(), c.time(), c.seats(), c.seats() == 1 ? "" : "s", c.member(),
+                    quote(c.base(), LocalTime.parse(c.time()), c.seats(), c.member()));
+    }
+}
+```
+
+```text
+400 taka at 18:30, 2 seats, member false -> 800 taka
+350 taka at 15:00, 2 seats, member false -> 500 taka
+400 taka at 21:00, 4 seats, member false -> 1440 taka
+350 taka at 15:00, 5 seats, member true  -> 1075 taka
+400 taka at 16:59, 1 seat, member true  -> 250 taka
+```
+
+</Run>
+
+The order matters: the 10% applies to the matinee price, and the member's 50 comes off after. Write rules like these down as tests first, because "10% off, then 50 off" and "50 off, then 10% off" give different totals. In the service, `Booking.totalTaka()` would call `quote`, and the member flag would come from the user's roles.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Best available seats
+
+Customers often just want "two good seats". Find n free seats side by side, as close to the middle of the hall as possible, counting a row away from the middle as worse than a seat away.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Best seats">
+
+```java
+import java.util.*;
+
+public class Main {
+    // find n free seats side by side, as close to the middle of the hall as possible
+    static Optional<List<String>> bestSeats(int rows, int perRow, Set<String> taken, int n) {
+        double midRow = (rows - 1) / 2.0, midSeat = (perRow + 1) / 2.0;
+        List<String> best = null;
+        double bestScore = Double.MAX_VALUE;
+        for (int r = 0; r < rows; r++) {
+            char row = (char) ('A' + r);
+            for (int first = 1; first + n - 1 <= perRow; first++) {
+                boolean free = true;
+                for (int s = first; s < first + n; s++) free &= !taken.contains(row + "" + s);
+                if (!free) continue;
+                double centre = first + (n - 1) / 2.0;
+                double score = Math.abs(r - midRow) * 2 + Math.abs(centre - midSeat);   // a row off counts double
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = new ArrayList<>();
+                    for (int s = first; s < first + n; s++) best.add(row + "" + s);
+                }
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
+    public static void main(String[] args) {
+        Set<String> taken = new HashSet<>(List.of("C3", "C4", "C5", "C6", "B5", "D4"));
+        for (int n : new int[]{1, 2, 3, 4, 8, 9})
+            System.out.println(n + (n == 1 ? " seat:  " : " seats: ") + bestSeats(5, 8, taken, n).map(Object::toString).orElse("no block that size is free"));
+    }
+}
+```
+
+```text
+1 seat:  [B4]
+2 seats: [B3, B4]
+3 seats: [B2, B3, B4]
+4 seats: [A3, A4, A5, A6]
+8 seats: [A1, A2, A3, A4, A5, A6, A7, A8]
+9 seats: no block that size is free
+```
+
+</Run>
+
+Every block of n seats in every row gets a score, and the lowest wins; ties go to the first found, nearer the screen. With row C mostly taken, the best pairs move to row B. An endpoint like `GET /screenings/2/best?seats=2` would return this suggestion, and the customer still books it with `POST /bookings`, so the unique constraint still guards it.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Holding seats while someone pays
+
+Paying takes time. Hold the chosen seats for 5 minutes; if payment doesn't finish, the hold expires and the seats are free again. Write it with an injected `Clock` and test the expiry without waiting.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Seat holds">
+
+```java
+import java.time.*;
+import java.util.*;
+
+public class Main {
+    // while someone pays, their seats are held for 5 minutes; an expired hold frees the seats again
+    record Hold(String who, Set<String> seats, Instant until) {}
+
+    static class Holds {
+        private final Map<String, Hold> bySeat = new HashMap<>();
+        private final Duration length = Duration.ofMinutes(5);
+        private Clock clock;
+        Holds(Clock clock) { this.clock = clock; }
+        void setClock(Clock c) { clock = c; }
+
+        synchronized String hold(String who, Set<String> seats) {
+            Instant now = clock.instant();
+            bySeat.values().removeIf(h -> !h.until().isAfter(now));           // drop expired holds first
+            List<String> busy = seats.stream().filter(bySeat::containsKey).sorted().toList();
+            if (!busy.isEmpty()) return who + ": held by someone else " + busy;
+            Hold h = new Hold(who, seats, now.plus(length));
+            seats.forEach(s -> bySeat.put(s, h));
+            return who + ": holding " + new TreeSet<>(seats) + " until " + LocalTime.ofInstant(h.until(), ZoneOffset.UTC);
+        }
+    }
+
+    static Clock at(String time) { return Clock.fixed(Instant.parse("2026-12-25T" + time + ":00Z"), ZoneOffset.UTC); }
+
+    public static void main(String[] args) {
+        Holds holds = new Holds(at("18:00"));
+        System.out.println(holds.hold("ana", Set.of("C4", "C5")));
+        holds.setClock(at("18:03"));
+        System.out.println(holds.hold("rafi", Set.of("C5", "C6")));
+        holds.setClock(at("18:05"));
+        System.out.println(holds.hold("rafi", Set.of("C5", "C6")));
+    }
+}
+```
+
+```text
+ana: holding [C4, C5] until 18:05
+rafi: held by someone else [C5]
+rafi: holding [C5, C6] until 18:10
+```
+
+</Run>
+
+Expired holds are cleared before every new request, so nothing needs a background timer. At 18:05 the hold that ran until 18:05 counts as expired, because `isAfter` is false for an equal time. In the service, holds would be rows in a table with the same unique constraint as booked seats plus an expiry time, so the database still settles races, and a scheduled task could delete old holds.
+
+</details>
+</div>
