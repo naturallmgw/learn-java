@@ -193,20 +193,25 @@ public class Main {
         running = false;                      // the write is guaranteed to become visible
         spinner.join();
 
-        Thread[] ts = new Thread[4];
-        for (int t = 0; t < ts.length; t++) {
-            ts[t] = new Thread(() -> { for (int i = 0; i < 250_000; i++) volatileCount++; });
-            ts[t].start();
+        boolean lost = false;
+        for (int round = 0; round < 20 && !lost; round++) {   // races are luck: give it several chances
+            volatileCount = 0;
+            Thread[] ts = new Thread[4];
+            for (int t = 0; t < ts.length; t++) {
+                ts[t] = new Thread(() -> { for (int i = 0; i < 250_000; i++) volatileCount++; });
+                ts[t].start();
+            }
+            for (Thread t : ts) t.join();
+            lost = volatileCount != 1_000_000;
         }
-        for (Thread t : ts) t.join();
-        System.out.println("volatile counter is 1,000,000? " + (volatileCount == 1_000_000));
+        System.out.println("volatile counter lost updates (fewer than 1,000,000): " + lost);
     }
 }
 ```
 
 ```text
 spinner saw running = false and stopped
-volatile counter is 1,000,000? false
+volatile counter lost updates (fewer than 1,000,000): true
 ```
 
 </Run>
