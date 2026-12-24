@@ -1,0 +1,842 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "JDBC: talking to databases"
+track: a
+module: a7
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Almost every real application keeps its data in a database, and in Java every database is reached the same way: through JDBC. You'll connect with a JDBC URL, run queries and updates, use PreparedStatement and see the SQL injection it prevents, read a ResultSet into records, group changes into transactions with commit and rollback, insert in batches and get generated keys. The project is an order repository that never sells coffee it doesn't have. The programs use H2, a small database written in Java that runs inside your program."
+next:
+  href: lessons/what-the-jvm-is/
+  label: "Next: What the JVM actually is"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>One API, many databases
+
+<Fig name="a7-jdbc" wide caption="Your code uses the interfaces in <b>java.sql</b>. A <b>driver</b>, a jar for one particular database, implements them. Which driver is used depends on the <b>JDBC URL</b>, so switching from H2 to PostgreSQL is mostly a change of URL and SQL dialect." />
+
+Three ideas carry this lesson:
+
+1. **JDBC is an API, the driver does the work.** The JDK has the interfaces (`Connection`, `PreparedStatement`, `ResultSet`) but no database drivers at all. You add the driver for your database as a dependency, and `DriverManager` finds it from the URL.
+2. **Always bind values with `?` placeholders.** Building SQL by joining strings with user input is the cause of SQL injection, one of the most common security holes on the web. `PreparedStatement` sends the SQL and the values separately, so data can never become code.
+3. **Every resource gets closed, every change is a transaction.** Connections are expensive and limited; close them with try-with-resources. Changes that belong together (take the money, ship the order) go in one transaction, so they all happen or none do.
+
+## <span class="sec-tag">The theory</span>Connections, statements, results and transactions
+
+### Getting a connection
+
+```java
+String url = "jdbc:h2:mem:cafe";               // H2, in memory, database named cafe
+try (Connection conn = DriverManager.getConnection(url, "sa", "")) {
+    // use it
+}
+```
+
+The URL starts with `jdbc:`, then the driver's name, then whatever that driver needs: `jdbc:postgresql://db.example.com:5432/shop`, `jdbc:mysql://localhost:3306/shop`, `jdbc:sqlite:shop.db`, `jdbc:h2:./data/shop` (a file) or `jdbc:h2:mem:shop` (memory only, gone when the last connection closes). The user name and password should come from configuration or environment variables, never from the source code.
+
+### The three kinds of statement
+
+| | Use it for | Notes |
+|---|---|---|
+| `Statement` | fixed SQL with no values: `CREATE TABLE`, `DROP` | never build it from user input |
+| `PreparedStatement` | almost everything: any SQL with values | `?` placeholders, values bound with `setInt`, `setString`, ... |
+| `CallableStatement` | stored procedures | `{call name(?, ?)}` |
+
+Then:
+
+- **`executeQuery()`** runs a `SELECT` and returns a `ResultSet`.
+- **`executeUpdate()`** runs `INSERT`, `UPDATE` or `DELETE` and returns how many rows changed.
+- **`execute()`** runs anything and tells you whether it produced a result set.
+
+### Reading a ResultSet
+
+A `ResultSet` is a cursor that starts *before* the first row. `next()` moves to the next row and returns `false` when there are none left. Read columns by name (`rs.getString("name")`) or by position counting from 1 (`rs.getInt(2)`). For a nullable number column, `getInt` returns 0 for SQL `NULL`; call `rs.wasNull()` afterwards, or use `rs.getObject("col", Integer.class)`, which returns `null`.
+
+| SQL type | Java getter | Java type |
+|---|---|---|
+| `INT`, `INTEGER` | `getInt` | `int` |
+| `BIGINT` | `getLong` | `long` |
+| `VARCHAR`, `TEXT` | `getString` | `String` |
+| `DECIMAL(10,2)` | `getBigDecimal` | `BigDecimal` (never `double` for money) |
+| `BOOLEAN` | `getBoolean` | `boolean` |
+| `DATE`, `TIMESTAMP` | `getObject(col, LocalDate.class)` / `LocalDateTime.class` | `java.time` types |
+
+### Transactions
+
+By default a connection is in **auto-commit** mode: each statement is its own transaction, committed at once. To group statements:
+
+```java
+conn.setAutoCommit(false);
+try {
+    // several updates
+    conn.commit();          // all of them become permanent together
+} catch (SQLException e) {
+    conn.rollback();        // none of them happened
+    throw e;
+}
+```
+
+A transaction is **ACID**: atomic (all or nothing), consistent (constraints hold), isolated (other connections don't see half-done work, to a degree set by the isolation level) and durable (once committed, it survives a crash).
+
+### In real projects
+
+Opening a connection takes a network round trip, a login and memory on the server, so applications keep a **connection pool** (HikariCP is the usual one, and Spring Boot sets it up for you): `getConnection()` borrows one and `close()` gives it back. Most projects also put a layer above JDBC: Spring's `JdbcClient`, jOOQ, or JPA and Hibernate, which you'll meet in the Spring Data lesson. They all use JDBC underneath, so what you learn here explains what they do.
+
+<Callout kind="cs">
+JDBC plays the role of ADO.NET: <code>Connection</code>, <code>PreparedStatement</code> and <code>ResultSet</code> correspond to <code>DbConnection</code>, <code>DbCommand</code> with parameters, and <code>DbDataReader</code>. JPA and Hibernate play the role of Entity Framework.
+</Callout>
+
+## <span class="sec-tag">The code</span>From a connection to a transaction
+
+The JDK has the JDBC interfaces but no database driver. With no driver on the classpath, `DriverManager` can't handle any URL. This one runs on the site:
+
+<Run title="1. JDBC without a driver">
+
+```java
+import java.sql.*;
+import java.util.Collections;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println("drivers the JDK found: " + Collections.list(DriverManager.getDrivers()).size());
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe")) {
+            System.out.println("connected? " + !conn.isClosed());
+        } catch (SQLException e) {
+            System.out.println("SQLException: " + e.getMessage());
+            System.out.println("SQLState: " + e.getSQLState());
+        }
+        System.out.println("java.sql is part of the JDK: " + Connection.class.getModule().getName());
+    }
+}
+```
+
+```text
+drivers the JDK found: 0
+SQLException: No suitable driver found for jdbc:h2:mem:cafe
+SQLState: 08001
+java.sql is part of the JDK: java.sql
+```
+
+</Run>
+
+`SQLState` is a five-character code that means the same thing for every database: `08001` is "unable to connect". From here on the programs need the H2 driver. To run them yourself, download the H2 jar from Maven Central (the `com.h2database:h2` artifact) and run `java -cp h2.jar Main.java`. In the tools section you'll let Maven or Gradle download it for you.
+
+Create a table, insert rows, read them back:
+
+<Run title="2. Create, insert, select" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    public static void main(String[] args) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            DatabaseMetaData meta = conn.getMetaData();
+            System.out.println("connected to " + meta.getDatabaseProductName() + " via " + meta.getDriverName());
+
+            try (Statement st = conn.createStatement()) {
+                st.execute("""
+                    CREATE TABLE drink (
+                        id    INT PRIMARY KEY,
+                        name  VARCHAR(40) NOT NULL UNIQUE,
+                        price DECIMAL(6,2) NOT NULL,
+                        hot   BOOLEAN NOT NULL
+                    )""");
+                int added = st.executeUpdate("""
+                    INSERT INTO drink VALUES
+                        (1, 'latte', 3.20, TRUE),
+                        (2, 'iced tea', 2.50, FALSE),
+                        (3, 'mocha', 3.50, TRUE),
+                        (4, 'lemonade', 2.80, FALSE)""");
+                System.out.println("rows inserted: " + added);
+            }
+
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SELECT id, name, price, hot FROM drink ORDER BY price DESC")) {
+                while (rs.next()) {
+                    System.out.printf("%d  %-9s %5s  %s%n",
+                            rs.getInt("id"), rs.getString("name"), rs.getBigDecimal("price"), rs.getBoolean("hot") ? "hot" : "cold");
+                }
+            }
+            try (Statement st = conn.createStatement()) {
+                int changed = st.executeUpdate("UPDATE drink SET price = price + 0.10 WHERE hot");
+                System.out.println("hot drinks repriced: " + changed);
+            }
+        }
+    }
+}
+```
+
+```text
+connected to H2 via H2 JDBC Driver
+rows inserted: 4
+3  mocha      3.50  hot
+1  latte      3.20  hot
+4  lemonade   2.80  cold
+2  iced tea   2.50  cold
+hot drinks repriced: 2
+```
+
+</Run>
+
+`DECIMAL(6,2)` comes back as a `BigDecimal`, so 3.20 stays exactly 3.20. A text block (`"""`) keeps long SQL readable.
+
+Why `PreparedStatement` matters: here's a login check written the wrong way, and an attacker's input that gets in without a password. Then the same check with placeholders:
+
+<Run title="3. SQL injection, and the fix" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    static boolean unsafeLogin(Connection conn, String user, String pass) throws SQLException {
+        String sql = "SELECT COUNT(*) FROM staff WHERE name = '" + user + "' AND pin = '" + pass + "'";
+        System.out.println("  SQL sent: " + sql);
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            rs.next();
+            return rs.getInt(1) > 0;
+        }
+    }
+
+    static boolean safeLogin(Connection conn, String user, String pass) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT COUNT(*) FROM staff WHERE name = ? AND pin = ?")) {
+            ps.setString(1, user);
+            ps.setString(2, pass);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1) > 0;
+            }
+        }
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "");
+             Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE staff (name VARCHAR(20), pin VARCHAR(10))");
+            st.execute("INSERT INTO staff VALUES ('nadia', '4821'), ('rafi', '7734')");
+
+            System.out.println("unsafe, right pin:  " + unsafeLogin(conn, "nadia", "4821"));
+            System.out.println("unsafe, wrong pin:  " + unsafeLogin(conn, "nadia", "0000"));
+            String attack = "' OR '1'='1";
+            System.out.println("unsafe, attack:     " + unsafeLogin(conn, "nadia", attack));
+
+            System.out.println("safe, right pin:    " + safeLogin(conn, "nadia", "4821"));
+            System.out.println("safe, attack:       " + safeLogin(conn, "nadia", attack));
+        }
+    }
+}
+```
+
+```text
+  SQL sent: SELECT COUNT(*) FROM staff WHERE name = 'nadia' AND pin = '4821'
+unsafe, right pin:  true
+  SQL sent: SELECT COUNT(*) FROM staff WHERE name = 'nadia' AND pin = '0000'
+unsafe, wrong pin:  false
+  SQL sent: SELECT COUNT(*) FROM staff WHERE name = 'nadia' AND pin = '' OR '1'='1'
+unsafe, attack:     true
+safe, right pin:    true
+safe, attack:       false
+```
+
+</Run>
+
+The attacker's quote closes the string in the SQL, and `OR '1'='1'` makes the condition true for every row. With `?` placeholders, the database receives the SQL first and the values afterwards as plain data, so `' OR '1'='1` is just a strange PIN that matches nobody. (Real systems also never store PINs or passwords as plain text; they store a slow, salted hash.)
+
+Reading rows into records, handling `NULL`, and finding one row by key:
+
+<Run title="4. Rows into records" lib="h2">
+
+```java
+import java.math.BigDecimal;
+import java.sql.*;
+import java.util.*;
+
+public class Main {
+    record Customer(int id, String name, String email, Integer loyaltyPoints) {}
+
+    static Customer map(ResultSet rs) throws SQLException {
+        return new Customer(rs.getInt("id"), rs.getString("name"), rs.getString("email"),
+                rs.getObject("points", Integer.class));          // null stays null
+    }
+
+    static List<Customer> all(Connection conn) throws SQLException {
+        List<Customer> out = new ArrayList<>();
+        try (PreparedStatement ps = conn.prepareStatement("SELECT * FROM customer ORDER BY name");
+             ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) out.add(map(rs));
+        }
+        return out;
+    }
+
+    static Optional<Customer> byId(Connection conn, int id) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement("SELECT * FROM customer WHERE id = ?")) {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(map(rs)) : Optional.empty();
+            }
+        }
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(30), email VARCHAR(50), points INT)");
+                st.execute("INSERT INTO customer VALUES (1, 'Mahin', 'mahin@example.com', 120), (2, 'Ana', NULL, NULL), (3, 'Tom', 'tom@example.com', 0)");
+            }
+            all(conn).forEach(System.out::println);
+            System.out.println("id 2: " + byId(conn, 2).map(Customer::name).orElse("none"));
+            System.out.println("id 9: " + byId(conn, 9).map(Customer::name).orElse("none"));
+
+            try (PreparedStatement ps = conn.prepareStatement("SELECT points FROM customer WHERE id = ?")) {
+                ps.setInt(1, 2);
+                try (ResultSet rs = ps.executeQuery()) {
+                    rs.next();
+                    int p = rs.getInt(1);
+                    System.out.println("getInt on NULL gives " + p + ", wasNull() = " + rs.wasNull());
+                }
+            }
+            try (PreparedStatement ps = conn.prepareStatement("SELECT SUM(points), AVG(points) FROM customer");
+                 ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                System.out.println("sum " + rs.getInt(1) + ", average " + rs.getBigDecimal(2) + " (NULLs are skipped)");
+            }
+        }
+    }
+}
+```
+
+```text
+Customer[id=2, name=Ana, email=null, loyaltyPoints=null]
+Customer[id=1, name=Mahin, email=mahin@example.com, loyaltyPoints=120]
+Customer[id=3, name=Tom, email=tom@example.com, loyaltyPoints=0]
+id 2: Ana
+id 9: none
+getInt on NULL gives 0, wasNull() = true
+sum 120, average 60.0 (NULLs are skipped)
+```
+
+</Run>
+
+A mapping method like `map` keeps the column names in one place. `Optional` is the natural return type when a row may not exist. Notice the average is 60, not 40: SQL's aggregate functions ignore `NULL`s, so Ana isn't counted at all.
+
+Transactions: moving loyalty points between two customers must change both rows or neither. The second transfer breaks a rule halfway and is rolled back:
+
+<Run title="5. Commit and rollback" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    static void transfer(Connection conn, int from, int to, int points) throws SQLException {
+        conn.setAutoCommit(false);
+        try (PreparedStatement take = conn.prepareStatement("UPDATE customer SET points = points - ? WHERE id = ?");
+             PreparedStatement give = conn.prepareStatement("UPDATE customer SET points = points + ? WHERE id = ?")) {
+            take.setInt(1, points); take.setInt(2, from);
+            take.executeUpdate();
+            give.setInt(1, points); give.setInt(2, to);
+            give.executeUpdate();
+            conn.commit();
+            System.out.println("moved " + points + " points");
+        } catch (SQLException e) {
+            conn.rollback();
+            System.out.println("rolled back: constraint broken? " + (e instanceof SQLIntegrityConstraintViolationException)
+                    + ", SQLState " + e.getSQLState());
+        } finally {
+            conn.setAutoCommit(true);
+        }
+    }
+
+    static void show(Connection conn) throws SQLException {
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT name, points FROM customer ORDER BY id")) {
+            StringBuilder sb = new StringBuilder("  ");
+            while (rs.next()) sb.append(rs.getString(1)).append('=').append(rs.getInt(2)).append("  ");
+            System.out.println(sb.toString().stripTrailing());
+        }
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(30), points INT CHECK (points >= 0))");
+                st.execute("INSERT INTO customer VALUES (1, 'Mahin', 120), (2, 'Ana', 10)");
+            }
+            show(conn);
+            transfer(conn, 1, 2, 50);
+            show(conn);
+            transfer(conn, 2, 1, 500);          // Ana only has 60: the CHECK fails on the first update
+            show(conn);
+        }
+    }
+}
+```
+
+```text
+  Mahin=120  Ana=10
+moved 50 points
+  Mahin=70  Ana=60
+rolled back: constraint broken? true, SQLState 23513
+  Mahin=70  Ana=60
+```
+
+</Run>
+
+SQLState codes starting with 23 mean a constraint was broken (23513 is a failed `CHECK`), and JDBC throws the matching subclass, `SQLIntegrityConstraintViolationException`. The `CHECK (points >= 0)` constraint makes the database refuse the update that would take Ana below zero. Because both updates were inside one transaction, `rollback()` undoes everything since the last commit, and the totals are exactly as before. Without the transaction, a failure between the two updates would make points vanish.
+
+Inserting many rows: one round trip per row is slow, so send them as a **batch**, and ask for the keys the database generated:
+
+<Run title="6. Batches and generated keys" lib="h2">
+
+```java
+import java.sql.*;
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) throws SQLException {
+        try (Connection conn = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            try (Statement st = conn.createStatement()) {
+                st.execute("CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, drink VARCHAR(20), qty INT)");
+            }
+
+            try (PreparedStatement ps = conn.prepareStatement(
+                    "INSERT INTO orders (drink, qty) VALUES (?, ?)", Statement.RETURN_GENERATED_KEYS)) {
+                ps.setString(1, "latte"); ps.setInt(2, 2);
+                ps.executeUpdate();
+                try (ResultSet keys = ps.getGeneratedKeys()) {
+                    keys.next();
+                    System.out.println("first order got id " + keys.getInt(1));
+                }
+            }
+
+            String[] drinks = {"tea", "mocha", "latte", "tea", "lemonade"};
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps = conn.prepareStatement("INSERT INTO orders (drink, qty) VALUES (?, ?)")) {
+                for (int i = 0; i < 1_000; i++) {
+                    ps.setString(1, drinks[i % drinks.length]);
+                    ps.setInt(2, 1 + i % 3);
+                    ps.addBatch();
+                    if (i % 250 == 249) ps.executeBatch();      // send in chunks of 250
+                }
+                ps.executeBatch();
+                conn.commit();
+            }
+            conn.setAutoCommit(true);
+
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("""
+                     SELECT drink, COUNT(*) AS orders, SUM(qty) AS cups
+                     FROM orders GROUP BY drink ORDER BY cups DESC""")) {
+                while (rs.next()) System.out.printf("%-9s %4d orders %5d cups%n", rs.getString("drink"), rs.getInt("orders"), rs.getInt("cups"));
+            }
+        }
+    }
+}
+```
+
+```text
+first order got id 1
+tea        400 orders   800 cups
+latte      201 orders   403 cups
+lemonade   200 orders   399 cups
+mocha      200 orders   399 cups
+```
+
+</Run>
+
+Batching plus one transaction turns a thousand separate commits into a handful of round trips and one commit. On a real database across a network, that can be a hundred times faster.
+
+The habits that make JDBC code safe, in one helper: borrow a connection, run a function in a transaction, commit or roll back, always close.
+
+<Run title="7. A transaction helper" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    @FunctionalInterface
+    interface SqlWork<T> { T run(Connection conn) throws SQLException; }
+
+    static final String URL = "jdbc:h2:mem:cafe;DB_CLOSE_DELAY=-1";     // keep the database while the JVM runs
+
+    static <T> T inTransaction(SqlWork<T> work) throws SQLException {
+        try (Connection conn = DriverManager.getConnection(URL, "sa", "")) {
+            conn.setAutoCommit(false);
+            try {
+                T result = work.run(conn);
+                conn.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                conn.rollback();
+                throw e;
+            }
+        }
+    }
+
+    static int count() throws SQLException {
+        return inTransaction(c -> {
+            try (ResultSet rs = c.createStatement().executeQuery("SELECT COUNT(*) FROM note")) { rs.next(); return rs.getInt(1); }
+        });
+    }
+
+    public static void main(String[] args) throws SQLException {
+        inTransaction(c -> c.createStatement().executeUpdate("CREATE TABLE note (txt VARCHAR(50))"));
+        inTransaction(c -> {
+            try (PreparedStatement ps = c.prepareStatement("INSERT INTO note VALUES (?)")) {
+                for (String s : new String[] {"order more oat milk", "fix the grinder"}) { ps.setString(1, s); ps.executeUpdate(); }
+            }
+            return null;
+        });
+        System.out.println("notes after first transaction: " + count());
+        try {
+            inTransaction(c -> {
+                try (PreparedStatement ps = c.prepareStatement("INSERT INTO note VALUES (?)")) {
+                    ps.setString(1, "this one is rolled back"); ps.executeUpdate();
+                }
+                throw new IllegalStateException("something went wrong halfway");
+            });
+        } catch (IllegalStateException e) {
+            System.out.println("caught: " + e.getMessage());
+        }
+        System.out.println("notes after failed transaction: " + count());
+    }
+}
+```
+
+```text
+notes after first transaction: 2
+caught: something went wrong halfway
+notes after failed transaction: 2
+```
+
+</Run>
+
+Any exception, checked or not, rolls the work back, and the connection is closed whatever happens. Frameworks give you exactly this: in Spring it's `@Transactional`. `DB_CLOSE_DELAY=-1` tells H2 to keep an in-memory database alive between connections; without it the data would vanish when each connection closed.
+
+<Callout kind="core">
+A <code>PreparedStatement</code> isn't only safer, it can be faster: the database parses and plans the SQL once, and later executions with new values reuse the plan. Drivers and pools can also cache prepared statements per connection. That's why "prepare once, execute many times with different values", as in the batch example, is the normal shape of JDBC code.
+</Callout>
+
+## <span class="sec-tag">The project</span>An order repository that never oversells
+
+A café keeps its stock in a database. Placing an order must check the stock, take it, and record the order and its lines, all in one transaction, so two orders can never sell the same last bag of beans and a failed order leaves no trace. The repository hides the SQL behind plain Java methods.
+
+<Run title="8. Order repository" lib="h2">
+
+```java
+import java.math.BigDecimal;
+import java.sql.*;
+import java.util.*;
+
+public class Main {
+    record Line(String sku, int qty) {}
+    record Receipt(int orderId, BigDecimal total) {}
+    static class OutOfStock extends Exception {
+        OutOfStock(String sku, int wanted, int left) { super(sku + ": wanted " + wanted + ", only " + left + " left"); }
+    }
+
+    static class Shop {
+        private final String url;
+        Shop(String url) { this.url = url; }
+
+        Connection connect() throws SQLException { return DriverManager.getConnection(url, "sa", ""); }
+
+        void setUp() throws SQLException {
+            try (Connection c = connect(); Statement st = c.createStatement()) {
+                st.execute("CREATE TABLE product (sku VARCHAR(10) PRIMARY KEY, name VARCHAR(40), price DECIMAL(6,2), stock INT CHECK (stock >= 0))");
+                st.execute("CREATE TABLE orders (id INT AUTO_INCREMENT PRIMARY KEY, customer VARCHAR(30), total DECIMAL(8,2))");
+                st.execute("CREATE TABLE order_line (order_id INT REFERENCES orders(id), sku VARCHAR(10) REFERENCES product(sku), qty INT, PRIMARY KEY (order_id, sku))");
+                st.execute("""
+                    INSERT INTO product VALUES
+                        ('BEAN-ETH', 'Ethiopian beans 250 g', 9.50, 5),
+                        ('BEAN-COL', 'Colombian beans 250 g', 8.00, 12),
+                        ('MUG', 'Café mug', 6.25, 2)""");
+            }
+        }
+
+        Receipt placeOrder(String customer, List<Line> lines) throws SQLException, OutOfStock {
+            try (Connection c = connect()) {
+                c.setAutoCommit(false);
+                try {
+                    BigDecimal total = BigDecimal.ZERO;
+                    try (PreparedStatement find = c.prepareStatement("SELECT price, stock FROM product WHERE sku = ? FOR UPDATE");
+                         PreparedStatement take = c.prepareStatement("UPDATE product SET stock = stock - ? WHERE sku = ?")) {
+                        for (Line l : lines) {
+                            find.setString(1, l.sku());
+                            try (ResultSet rs = find.executeQuery()) {
+                                if (!rs.next()) throw new SQLException("no product " + l.sku());
+                                int left = rs.getInt("stock");
+                                if (left < l.qty()) throw new OutOfStock(l.sku(), l.qty(), left);
+                                total = total.add(rs.getBigDecimal("price").multiply(BigDecimal.valueOf(l.qty())));
+                            }
+                            take.setInt(1, l.qty()); take.setString(2, l.sku());
+                            take.executeUpdate();
+                        }
+                    }
+                    int orderId;
+                    try (PreparedStatement ins = c.prepareStatement("INSERT INTO orders (customer, total) VALUES (?, ?)", Statement.RETURN_GENERATED_KEYS)) {
+                        ins.setString(1, customer); ins.setBigDecimal(2, total);
+                        ins.executeUpdate();
+                        try (ResultSet k = ins.getGeneratedKeys()) { k.next(); orderId = k.getInt(1); }
+                    }
+                    try (PreparedStatement line = c.prepareStatement("INSERT INTO order_line VALUES (?, ?, ?)")) {
+                        for (Line l : lines) {
+                            line.setInt(1, orderId); line.setString(2, l.sku()); line.setInt(3, l.qty());
+                            line.addBatch();
+                        }
+                        line.executeBatch();
+                    }
+                    c.commit();
+                    return new Receipt(orderId, total);
+                } catch (SQLException | OutOfStock | RuntimeException e) {
+                    c.rollback();
+                    throw e;
+                }
+            }
+        }
+
+        Map<String, Integer> stock() throws SQLException {
+            Map<String, Integer> m = new LinkedHashMap<>();
+            try (Connection c = connect(); ResultSet rs = c.createStatement().executeQuery("SELECT sku, stock FROM product ORDER BY sku")) {
+                while (rs.next()) m.put(rs.getString(1), rs.getInt(2));
+            }
+            return m;
+        }
+
+        List<String> report() throws SQLException {
+            List<String> out = new ArrayList<>();
+            String sql = """
+                SELECT o.id, o.customer, o.total, COUNT(l.sku) AS items, SUM(l.qty) AS units
+                FROM orders o JOIN order_line l ON l.order_id = o.id
+                GROUP BY o.id, o.customer, o.total ORDER BY o.id""";
+            try (Connection c = connect(); ResultSet rs = c.createStatement().executeQuery(sql)) {
+                while (rs.next()) out.add(String.format("order %d  %-6s %2d lines %3d units  total %s",
+                        rs.getInt("id"), rs.getString("customer"), rs.getInt("items"), rs.getInt("units"), rs.getBigDecimal("total")));
+            }
+            return out;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Shop shop = new Shop("jdbc:h2:mem:shop;DB_CLOSE_DELAY=-1");
+        shop.setUp();
+        System.out.println("stock at opening: " + shop.stock());
+
+        List<List<Line>> baskets = List.of(
+                List.of(new Line("BEAN-ETH", 2), new Line("MUG", 1)),
+                List.of(new Line("BEAN-COL", 3), new Line("BEAN-ETH", 4)),     // only 3 Ethiopian left
+                List.of(new Line("BEAN-COL", 3), new Line("BEAN-ETH", 3)),
+                List.of(new Line("MUG", 2)));                                   // only 1 mug left
+        String[] who = {"Mahin", "Ana", "Ana", "Tom"};
+        for (int i = 0; i < baskets.size(); i++) {
+            try {
+                Receipt r = shop.placeOrder(who[i], baskets.get(i));
+                System.out.println(who[i] + ": order " + r.orderId() + " placed, total " + r.total());
+            } catch (OutOfStock e) {
+                System.out.println(who[i] + ": refused, " + e.getMessage());
+            }
+        }
+        System.out.println("stock at closing: " + shop.stock());
+        shop.report().forEach(System.out::println);
+    }
+}
+```
+
+```text
+stock at opening: {BEAN-COL=12, BEAN-ETH=5, MUG=2}
+Mahin: order 1 placed, total 25.25
+Ana: refused, BEAN-ETH: wanted 4, only 3 left
+Ana: order 2 placed, total 52.50
+Tom: refused, MUG: wanted 2, only 1 left
+stock at closing: {BEAN-COL=9, BEAN-ETH=0, MUG=1}
+order 1  Mahin   2 lines   3 units  total 25.25
+order 2  Ana     2 lines   6 units  total 52.50
+```
+
+</Run>
+
+What makes it trustworthy:
+
+- **Everything for one order happens in one transaction.** Ana's first basket fails on its second line, after the Colombian beans were already taken; the rollback puts them back, and no order row is left behind.
+- **`SELECT ... FOR UPDATE` locks the product rows** being bought until the transaction ends, so a second order for the same product waits instead of reading stock that's about to change. Together with the `CHECK (stock >= 0)` constraint, the shop can't oversell even with many cashiers at once.
+- **Money is `DECIMAL` in the database and `BigDecimal` in Java**, so 9.50 × 2 + 6.25 is exactly 25.25.
+- **Foreign keys** (`REFERENCES`) make it impossible to record a line for an order or product that doesn't exist.
+- **The rest of the program sees `placeOrder`, `stock` and `report`**, never SQL. Swapping H2 for PostgreSQL would change the URL and little else.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why does DriverManager.getConnection(\"jdbc:h2:mem:x\") fail with \"No suitable driver\" in a plain JDK?", o:["H2 URLs are invalid","The JDK has the JDBC interfaces but no H2 driver; the driver jar must be on the classpath","You must call Class.forName first in modern Java","In-memory databases need a password"], a:1, w:"Drivers are separate jars. Since JDBC 4, a driver on the classpath registers itself automatically; no Class.forName needed."},
+{q:"Which code is safe from SQL injection?", o:["\"SELECT * FROM t WHERE name = '\" + name + \"'\"","A PreparedStatement with WHERE name = ? and ps.setString(1, name)","Escaping quotes by hand with replace","Using Statement instead of PreparedStatement"], a:1, w:"Placeholders send values separately from the SQL, so input can never change the query's structure."},
+{q:"A ResultSet has just been returned. What must you call before reading the first row?", o:["rs.first()","rs.next()","rs.open()","Nothing: it starts on the first row"], a:1, w:"The cursor starts before the first row; next() moves to it and returns false if there is none."},
+{q:"With auto-commit off, an exception happens after the first of two updates. What should the code do?", o:["Call commit() to keep the first update","Call rollback() so neither update happens","Nothing: the database undoes it immediately","Call close() and hope"], a:1, w:"rollback() undoes everything since the last commit, keeping the data consistent."},
+{q:"Which Java type should hold a DECIMAL(8,2) price read from a database?", o:["double","float","BigDecimal","int"], a:2, w:"getBigDecimal keeps the exact decimal value; double can't represent most cent amounts exactly."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A search with optional filters
+
+Write `search(Connection c, String nameContains, Integer maxPrice)` against the `drink` table from program 2 (prices in cents this time) that builds a query with only the filters that aren't `null`, still using `?` placeholders for every value. Print the results for (null, null), ("te", null) and (null, 300).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Optional filters" lib="h2">
+
+```java
+import java.sql.*;
+import java.util.*;
+
+public class Main {
+    static List<String> search(Connection c, String nameContains, Integer maxPrice) throws SQLException {
+        StringBuilder sql = new StringBuilder("SELECT name, price FROM drink WHERE 1=1");
+        List<Object> values = new ArrayList<>();
+        if (nameContains != null) { sql.append(" AND LOWER(name) LIKE ?"); values.add("%" + nameContains.toLowerCase() + "%"); }
+        if (maxPrice != null) { sql.append(" AND price <= ?"); values.add(maxPrice); }
+        sql.append(" ORDER BY price");
+        List<String> out = new ArrayList<>();
+        try (PreparedStatement ps = c.prepareStatement(sql.toString())) {
+            for (int i = 0; i < values.size(); i++) ps.setObject(i + 1, values.get(i));
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) out.add(rs.getString(1) + " " + rs.getInt(2));
+            }
+        }
+        return out;
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            try (Statement st = c.createStatement()) {
+                st.execute("CREATE TABLE drink (name VARCHAR(40), price INT)");
+                st.execute("INSERT INTO drink VALUES ('latte', 320), ('iced tea', 250), ('mocha', 350), ('green tea', 230)");
+            }
+            System.out.println("all:        " + search(c, null, null));
+            System.out.println("'te':       " + search(c, "te", null));
+            System.out.println("<= 300:     " + search(c, null, 300));
+        }
+    }
+}
+```
+
+```text
+all:        [green tea 230, iced tea 250, latte 320, mocha 350]
+'te':       [green tea 230, iced tea 250, latte 320]
+<= 300:     [green tea 230, iced tea 250]
+```
+
+</Run>
+
+The SQL text is built from fixed pieces you wrote; only the values come from outside, and they always go through placeholders. `WHERE 1=1` lets every filter start with `AND`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Top customers
+
+Given tables `customer(id, name)` and `orders(id, customer_id, total DECIMAL(8,2))`, write a query that lists each customer's name, number of orders and total spent, including customers with no orders (shown with 0), sorted by total spent, highest first. Read it into a list of records and print them.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Top customers" lib="h2">
+
+```java
+import java.math.BigDecimal;
+import java.sql.*;
+import java.util.*;
+
+public class Main {
+    record Spend(String name, int orders, BigDecimal total) {}
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            try (Statement st = c.createStatement()) {
+                st.execute("CREATE TABLE customer (id INT PRIMARY KEY, name VARCHAR(30))");
+                st.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT REFERENCES customer(id), total DECIMAL(8,2))");
+                st.execute("INSERT INTO customer VALUES (1, 'Mahin'), (2, 'Ana'), (3, 'Tom')");
+                st.execute("INSERT INTO orders VALUES (1, 1, 6.40), (2, 2, 12.00), (3, 1, 9.50), (4, 2, 3.20)");
+            }
+            String sql = """
+                SELECT c.name, COUNT(o.id) AS n, COALESCE(SUM(o.total), 0) AS spent
+                FROM customer c LEFT JOIN orders o ON o.customer_id = c.id
+                GROUP BY c.id, c.name
+                ORDER BY spent DESC, c.name""";
+            List<Spend> list = new ArrayList<>();
+            try (PreparedStatement ps = c.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) list.add(new Spend(rs.getString("name"), rs.getInt("n"), rs.getBigDecimal("spent")));
+            }
+            list.forEach(System.out::println);
+        }
+    }
+}
+```
+
+```text
+Spend[name=Mahin, orders=2, total=15.90]
+Spend[name=Ana, orders=2, total=15.20]
+Spend[name=Tom, orders=0, total=0]
+```
+
+</Run>
+
+`LEFT JOIN` keeps customers with no matching orders; `COUNT(o.id)` counts only real orders, and `COALESCE` turns the `NULL` sum into 0.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Savepoints
+
+A `Savepoint` lets you roll back part of a transaction. Insert three notes in one transaction, setting a savepoint after the first; roll back to the savepoint after inserting the other two, insert a fourth, then commit. Print which notes were kept.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Savepoints" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    static void add(Connection c, String txt) throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement("INSERT INTO note VALUES (?)")) { ps.setString(1, txt); ps.executeUpdate(); }
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection c = DriverManager.getConnection("jdbc:h2:mem:cafe", "sa", "")) {
+            c.createStatement().execute("CREATE TABLE note (txt VARCHAR(30))");
+            c.setAutoCommit(false);
+            add(c, "one");
+            Savepoint afterOne = c.setSavepoint("after-one");
+            add(c, "two");
+            add(c, "three");
+            c.rollback(afterOne);              // undo two and three only
+            add(c, "four");
+            c.commit();
+            try (ResultSet rs = c.createStatement().executeQuery("SELECT txt FROM note")) {
+                StringBuilder kept = new StringBuilder();
+                while (rs.next()) kept.append(rs.getString(1)).append(' ');
+                System.out.println("kept: " + kept.toString().trim());
+            }
+        }
+    }
+}
+```
+
+```text
+kept: one four
+```
+
+</Run>
+
+Savepoints are useful for "try this optional step; if it fails, carry on without it" inside a larger transaction.
+
+</details>
+</div>
