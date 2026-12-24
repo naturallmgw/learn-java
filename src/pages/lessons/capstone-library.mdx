@@ -1,0 +1,843 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Capstone 1: a library manager"
+track: u
+module: u8
+meta: about 75 minutes · a complete program with tests · 5-question quiz · 3 exercises
+lede: "The first capstone puts the core of the course into one complete command-line program: a manager for a small lending library. Records model books, members and loans; maps and lists hold them; streams answer questions; java.time handles due dates; a checked exception carries every rule that can be broken; a text file keeps the data between runs; and JUnit tests prove the rules. You'll read it part by part, run it, test it, and extend it."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Everything you've learned, in one program
+
+<Fig name="u8-library" wide caption="The library manager uses the main tools of the first sections. The design idea that holds it together: one class, <code>Library</code>, owns every rule; the command loop around it only reads commands and prints results." />
+
+Three ideas carry this capstone:
+
+1. **Separate the rules from the input and output.** `Library` knows nothing about the keyboard or the screen: it takes values and returns values or throws. The command loop translates between text and those calls. That's what makes the rules testable, and what would let the same `Library` sit behind a web service or a JavaFX window.
+2. **Make illegal states hard to reach.** Every rule (13-digit ISBNs, one copy per book, at most three loans, no new loans while one is overdue) is checked in one place, and breaking it throws a `LibraryException` with a message a person can read.
+3. **Data outlives the program.** The whole library can be written as text and read back, and the loader says which line is damaged if the file was edited by hand.
+
+## <span class="sec-tag">The theory</span>The design, piece by piece
+
+### The data
+
+Three records: `Book(isbn, title, author, year)`, `Member(id, name)` and `Loan(isbn, memberId, borrowed, due)`. Records fit because these are plain values: two books with the same fields are the same book, and nothing changes them after they're made. A loan knows whether it's overdue on a given day.
+
+### The state
+
+`Library` keeps three `TreeMap`s: books by ISBN, members by number, and loans by ISBN (the library has one copy of each book, so a book is on loan at most once). Tree maps keep keys sorted, so listings and saved files come out in a stable order, which makes the output and the tests predictable.
+
+### The rules
+
+| Method | Refuses when |
+|---|---|
+| `addBook` | the ISBN isn't 13 digits, or the book is already there |
+| `borrow` | the book or member doesn't exist, the book is on loan, the member has 3 books, or has an overdue book |
+| `giveBack` | the book isn't on loan; otherwise returns the number of days late |
+
+### Time
+
+The library asks a `Clock` for today's date instead of calling `LocalDate.now()` directly, as the testing lessons recommended. In normal use it's the system clock; the `date` command and the tests use a fixed clock, so "14 days later" can be tried without waiting two weeks.
+
+### Saving
+
+Each record becomes one line of comma-separated values: `book,isbn,title,author,year`, `member,id,name`, `loan,isbn,member,borrowed,due`. A field with a comma or quote in it is wrapped in quotes, with inner quotes doubled, the usual CSV rule. Loading reads the lines back through the same constructors; a bad line stops the load with its line number.
+
+<Callout kind="core">
+Why a checked exception? Every caller of <code>borrow</code> must decide what to do when a rule is broken, and the compiler makes sure they do. The command loop catches it once and prints "sorry: ..." with the message; a web version would turn it into a 400 or 409 response instead. Runtime exceptions, such as a mistyped number, are caught separately as "couldn't read that".
+</Callout>
+
+## <span class="sec-tag">The project</span>The library manager
+
+The whole program. On the website, the Run button feeds it a script of commands through standard input: set the date, add three books (and one with a bad ISBN), add two members, lend, search, move the date forward, check what's overdue, return a book, and print the saved form:
+
+<Run title="1. The library manager" stdin="date 2026-12-01\nadd 9780134685991 | Effective Java | Joshua Bloch | 2018\nadd 9780596009205 | Head First Java | Kathy Sierra, Bert Bates | 2005\nadd 9781617294945 | Java Concurrency in Practice | Brian Goetz | 2006\nadd 12345 | Bad Book | Nobody | 2020\njoin Ana\njoin Rafi\nborrow 9780134685991 1\nborrow 9780134685991 2\nborrow 9780596009205 2\nsearch java\ndate 2026-12-20\noverdue\nborrow 9781617294945 1\nreturn 9780134685991\ndecades\nsave\nfly">
+
+```java
+import java.io.*;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    // ---------- the data ----------
+    record Book(String isbn, String title, String author, int year) {}
+    record Member(int id, String name) {}
+    record Loan(String isbn, int memberId, LocalDate borrowed, LocalDate due) {
+        boolean overdue(LocalDate today) { return today.isAfter(due); }
+    }
+
+    // ---------- what can go wrong, as exceptions with useful messages ----------
+    static class LibraryException extends Exception {
+        private static final long serialVersionUID = 1L;
+        LibraryException(String message) { super(message); }
+    }
+
+    // ---------- the rules ----------
+    static class Library {
+        static final int MAX_LOANS = 3;
+        static final Period LOAN_PERIOD = Period.ofDays(14);
+
+        private final Map<String, Book> books = new TreeMap<>();
+        private final Map<Integer, Member> members = new TreeMap<>();
+        private final Map<String, Loan> loans = new TreeMap<>();      // by isbn: one copy of each book
+        private Clock clock;
+
+        Library(Clock clock) { this.clock = clock; }
+        void setClock(Clock clock) { this.clock = clock; }
+        LocalDate today() { return LocalDate.now(clock); }
+
+        void addBook(Book b) throws LibraryException {
+            if (!b.isbn().matches("\\d{13}")) throw new LibraryException("an ISBN has 13 digits: " + b.isbn());
+            if (books.putIfAbsent(b.isbn(), b) != null) throw new LibraryException("already have " + b.isbn());
+        }
+
+        Member join(String name) {
+            int id = members.isEmpty() ? 1 : Collections.max(members.keySet()) + 1;
+            Member m = new Member(id, name);
+            members.put(id, m);
+            return m;
+        }
+
+        Loan borrow(String isbn, int memberId) throws LibraryException {
+            Book b = book(isbn);
+            Member m = member(memberId);
+            if (loans.containsKey(isbn)) throw new LibraryException("\"" + b.title() + "\" is already on loan");
+            long has = loans.values().stream().filter(l -> l.memberId() == memberId).count();
+            if (has >= MAX_LOANS) throw new LibraryException(m.name() + " already has " + MAX_LOANS + " books");
+            boolean late = loans.values().stream().anyMatch(l -> l.memberId() == memberId && l.overdue(today()));
+            if (late) throw new LibraryException(m.name() + " has an overdue book");
+            Loan loan = new Loan(isbn, memberId, today(), today().plus(LOAN_PERIOD));
+            loans.put(isbn, loan);
+            return loan;
+        }
+
+        long giveBack(String isbn) throws LibraryException {
+            Loan loan = loans.remove(isbn);
+            if (loan == null) throw new LibraryException("that book isn't on loan: " + isbn);
+            return Math.max(0, java.time.temporal.ChronoUnit.DAYS.between(loan.due(), today()));   // days late
+        }
+
+        Book book(String isbn) throws LibraryException {
+            Book b = books.get(isbn);
+            if (b == null) throw new LibraryException("no book with ISBN " + isbn);
+            return b;
+        }
+
+        Member member(int id) throws LibraryException {
+            Member m = members.get(id);
+            if (m == null) throw new LibraryException("no member number " + id);
+            return m;
+        }
+
+        // ---------- reports, with streams ----------
+        List<Book> search(String words) {
+            String w = words.toLowerCase();
+            return books.values().stream()
+                    .filter(b -> (b.title() + " " + b.author()).toLowerCase().contains(w))
+                    .sorted(Comparator.comparing(Book::title)).toList();
+        }
+
+        List<String> overdue() {
+            return loans.values().stream().filter(l -> l.overdue(today()))
+                    .sorted(Comparator.comparing(Loan::due))
+                    .map(l -> books.get(l.isbn()).title() + " (" + members.get(l.memberId()).name() + ", due " + l.due() + ")")
+                    .toList();
+        }
+
+        Map<String, Long> booksPerDecade() {
+            return books.values().stream().collect(Collectors.groupingBy(
+                    b -> (b.year() / 10 * 10) + "s", TreeMap::new, Collectors.counting()));
+        }
+
+        // ---------- saving and loading, as text ----------
+        String export() {
+            StringBuilder out = new StringBuilder();
+            books.values().forEach(b -> out.append(csv("book", b.isbn(), b.title(), b.author(), String.valueOf(b.year()))));
+            members.values().forEach(m -> out.append(csv("member", String.valueOf(m.id()), m.name())));
+            loans.values().forEach(l -> out.append(csv("loan", l.isbn(), String.valueOf(l.memberId()), l.borrowed().toString(), l.due().toString())));
+            return out.toString();
+        }
+
+        static Library load(String text, Clock clock) throws LibraryException {
+            Library lib = new Library(clock);
+            int lineNo = 0;
+            for (String line : text.lines().toList()) {
+                lineNo++;
+                if (line.isBlank()) continue;
+                List<String> f = parseCsv(line);
+                try {
+                    switch (f.get(0)) {
+                        case "book" -> lib.addBook(new Book(f.get(1), f.get(2), f.get(3), Integer.parseInt(f.get(4))));
+                        case "member" -> lib.members.put(Integer.parseInt(f.get(1)), new Member(Integer.parseInt(f.get(1)), f.get(2)));
+                        case "loan" -> lib.loans.put(f.get(1), new Loan(f.get(1), Integer.parseInt(f.get(2)), LocalDate.parse(f.get(3)), LocalDate.parse(f.get(4))));
+                        default -> throw new LibraryException("unknown record type " + f.get(0));
+                    }
+                } catch (RuntimeException e) {
+                    throw new LibraryException("line " + lineNo + " is damaged: " + e.getMessage());
+                }
+            }
+            return lib;
+        }
+
+        static String csv(String... fields) {
+            return Arrays.stream(fields)
+                    .map(f -> f.contains(",") || f.contains("\"") ? "\"" + f.replace("\"", "\"\"") + "\"" : f)
+                    .collect(Collectors.joining(",")) + "\n";
+        }
+
+        static List<String> parseCsv(String line) {
+            List<String> fields = new ArrayList<>();
+            StringBuilder f = new StringBuilder();
+            boolean quoted = false;
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (quoted && c == '"' && i + 1 < line.length() && line.charAt(i + 1) == '"') { f.append('"'); i++; }
+                else if (c == '"') quoted = !quoted;
+                else if (c == ',' && !quoted) { fields.add(f.toString()); f.setLength(0); }
+                else f.append(c);
+            }
+            fields.add(f.toString());
+            return fields;
+        }
+    }
+
+    // ---------- the command line ----------
+    static void run(Library lib, BufferedReader in, PrintStream out, Path file) throws IOException {
+        for (String line; (line = in.readLine()) != null; ) {
+            String[] w = line.trim().split("\\s+", 2);
+            String rest = w.length > 1 ? w[1] : "";
+            if (w[0].isEmpty()) continue;
+            out.println("> " + line.trim());
+            try {
+                switch (w[0]) {
+                    case "add" -> {                                    // add isbn | title | author | year
+                        String[] p = rest.split("\\s*\\|\\s*");
+                        lib.addBook(new Book(p[0], p[1], p[2], Integer.parseInt(p[3])));
+                        out.println("added \"" + p[1] + "\"");
+                    }
+                    case "join" -> out.println("member " + lib.join(rest).id() + ": " + rest);
+                    case "borrow" -> {                                 // borrow isbn member
+                        String[] p = rest.split("\\s+");
+                        Loan l = lib.borrow(p[0], Integer.parseInt(p[1]));
+                        out.println(lib.member(l.memberId()).name() + " borrows \"" + lib.book(l.isbn()).title() + "\", due " + l.due());
+                    }
+                    case "return" -> {
+                        long late = lib.giveBack(rest);
+                        out.println("returned" + (late > 0 ? ", " + late + " days late" : ", on time"));
+                    }
+                    case "search" -> lib.search(rest).forEach(b -> out.println("  " + b.title() + " by " + b.author() + " (" + b.year() + ") " + b.isbn()));
+                    case "overdue" -> { var list = lib.overdue(); out.println(list.isEmpty() ? "nothing overdue" : String.join("\n", list)); }
+                    case "decades" -> out.println(lib.booksPerDecade());
+                    case "date" -> {                                   // set today's date, for trying things out
+                        lib.setClock(Clock.fixed(LocalDate.parse(rest).atStartOfDay(ZoneOffset.UTC).toInstant(), ZoneOffset.UTC));
+                        out.println("today is " + lib.today());
+                    }
+                    case "save" -> {
+                        if (file == null) out.print(lib.export());
+                        else { Files.writeString(file, lib.export()); out.println("saved to " + file.getFileName()); }
+                    }
+                    default -> out.println("commands: add, join, borrow, return, search, overdue, decades, date, save");
+                }
+            } catch (LibraryException e) {
+                out.println("sorry: " + e.getMessage());
+            } catch (RuntimeException e) {
+                out.println("couldn't read that: " + e.getMessage());
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path file = args.length > 0 ? Path.of(args[0]) : null;
+        Clock clock = Clock.systemDefaultZone();
+        Library lib = file != null && Files.exists(file) ? Library.load(Files.readString(file), clock) : new Library(clock);
+        run(lib, new BufferedReader(new InputStreamReader(System.in)), System.out, file);
+    }
+}
+```
+
+```text
+> date 2026-12-01
+today is 2026-12-01
+> add 9780134685991 | Effective Java | Joshua Bloch | 2018
+added "Effective Java"
+> add 9780596009205 | Head First Java | Kathy Sierra, Bert Bates | 2005
+added "Head First Java"
+> add 9781617294945 | Java Concurrency in Practice | Brian Goetz | 2006
+added "Java Concurrency in Practice"
+> add 12345 | Bad Book | Nobody | 2020
+sorry: an ISBN has 13 digits: 12345
+> join Ana
+member 1: Ana
+> join Rafi
+member 2: Rafi
+> borrow 9780134685991 1
+Ana borrows "Effective Java", due 2026-12-15
+> borrow 9780134685991 2
+sorry: "Effective Java" is already on loan
+> borrow 9780596009205 2
+Rafi borrows "Head First Java", due 2026-12-15
+> search java
+  Effective Java by Joshua Bloch (2018) 9780134685991
+  Head First Java by Kathy Sierra, Bert Bates (2005) 9780596009205
+  Java Concurrency in Practice by Brian Goetz (2006) 9781617294945
+> date 2026-12-20
+today is 2026-12-20
+> overdue
+Effective Java (Ana, due 2026-12-15)
+Head First Java (Rafi, due 2026-12-15)
+> borrow 9781617294945 1
+sorry: Ana has an overdue book
+> return 9780134685991
+returned, 5 days late
+> decades
+{2000s=2, 2010s=1}
+> save
+book,9780134685991,Effective Java,Joshua Bloch,2018
+book,9780596009205,Head First Java,"Kathy Sierra, Bert Bates",2005
+book,9781617294945,Java Concurrency in Practice,Brian Goetz,2006
+member,1,Ana
+member,2,Rafi
+loan,9780596009205,2,2026-12-01,2026-12-15
+> fly
+commands: add, join, borrow, return, search, overdue, decades, date, save
+```
+
+</Run>
+
+Follow the story in the output: Rafi can't borrow the book Ana has; on the 20th both loans are overdue, so Ana can't borrow more until she returns hers, five days late. The author `Kathy Sierra, Bert Bates` has a comma, so its saved field is quoted. The unknown command `fly` gets the list of commands instead of a crash.
+
+### Keeping the data between runs
+
+Given a file name, the program loads the file at start and `save` writes it. Two runs in a terminal, one after the other, with today's real date:
+
+```shell
+$ javac Main.java
+$ printf 'add 9780134685991 | Effective Java | Joshua Bloch | 2018\njoin Ana\nborrow 9780134685991 1\nsave\n' | java Main library.csv
+> add 9780134685991 | Effective Java | Joshua Bloch | 2018
+added "Effective Java"
+> join Ana
+member 1: Ana
+> borrow 9780134685991 1
+Ana borrows "Effective Java", due 2027-01-07
+> save
+saved to library.csv
+$ cat library.csv
+book,9780134685991,Effective Java,Joshua Bloch,2018
+member,1,Ana
+loan,9780134685991,1,2026-12-24,2027-01-07
+$ printf 'search effective\nreturn 9780134685991\nsave\n' | java Main library.csv
+> search effective
+  Effective Java by Joshua Bloch (2018) 9780134685991
+> return 9780134685991
+returned, on time
+> save
+saved to library.csv
+$ cat library.csv
+book,9780134685991,Effective Java,Joshua Bloch,2018
+member,1,Ana
+```
+
+Typed interactively (`java Main library.csv` with no `printf`), the same loop reads commands from the keyboard until you press Ctrl+D (Ctrl+Z then Enter on Windows).
+
+### The tests
+
+Seven JUnit tests call `Library` directly, with fixed clocks, so each rule is checked in milliseconds without typing a command. They're in their own class in the same project; here the program is pasted below them so the file is complete:
+
+<Run title="2. Tests for the rules" lib="junit">
+
+```java
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.io.*;
+import java.nio.file.*;
+import java.time.*;
+import java.util.*;
+import java.util.stream.*;
+import org.junit.jupiter.api.*;
+
+class LibraryTest {
+    static final ZoneOffset UTC = ZoneOffset.UTC;
+    Main.Library lib;
+    int ana;
+
+    static Clock on(String date) { return Clock.fixed(LocalDate.parse(date).atStartOfDay(UTC).toInstant(), UTC); }
+
+    @BeforeEach
+    void setUp() throws Exception {
+        lib = new Main.Library(on("2026-12-01"));
+        lib.addBook(new Main.Book("9780134685991", "Effective Java", "Joshua Bloch", 2018));
+        lib.addBook(new Main.Book("9780596009205", "Head First Java", "Kathy Sierra, Bert Bates", 2005));
+        ana = lib.join("Ana").id();
+    }
+
+    @Test
+    void aLoanIsDueInFourteenDays() throws Exception {
+        assertEquals(LocalDate.parse("2026-12-15"), lib.borrow("9780134685991", ana).due());
+    }
+
+    @Test
+    void aBookOnLoanCannotBeBorrowedAgain() throws Exception {
+        lib.borrow("9780134685991", ana);
+        int rafi = lib.join("Rafi").id();
+        var e = assertThrows(Main.LibraryException.class, () -> lib.borrow("9780134685991", rafi));
+        assertEquals("\"Effective Java\" is already on loan", e.getMessage());
+    }
+
+    @Test
+    void anOverdueBookBlocksNewLoans() throws Exception {
+        lib.borrow("9780134685991", ana);
+        lib.setClock(on("2026-12-16"));
+        assertThrows(Main.LibraryException.class, () -> lib.borrow("9780596009205", ana));
+    }
+
+    @Test
+    void returningLateCountsTheDays() throws Exception {
+        lib.borrow("9780134685991", ana);
+        lib.setClock(on("2026-12-20"));
+        assertEquals(5, lib.giveBack("9780134685991"));
+    }
+
+    @Test
+    void monthsLateCountsEveryDay() throws Exception {
+        lib.borrow("9780134685991", ana);                     // due 2026-12-15
+        lib.setClock(on("2027-01-20"));                       // 1 month and 5 days later
+        assertEquals(36, lib.giveBack("9780134685991"));
+    }
+
+    @Test
+    void exportAndLoadGiveTheSameLibrary() throws Exception {
+        lib.borrow("9780596009205", ana);
+        String saved = lib.export();
+        assertEquals(saved, Main.Library.load(saved, on("2026-12-01")).export());
+    }
+
+    @Test
+    void aDamagedFileSaysWhichLine() {
+        var e = assertThrows(Main.LibraryException.class,
+                () -> Main.Library.load("member,1,Ana\nbook,123,No year\n", on("2026-12-01")));
+        assertTrue(e.getMessage().startsWith("line 2 is damaged"), e.getMessage());
+    }
+}
+
+// ----- the program being tested: Main.java from program 1, unchanged -----
+
+public class Main {
+    // ---------- the data ----------
+    record Book(String isbn, String title, String author, int year) {}
+    record Member(int id, String name) {}
+    record Loan(String isbn, int memberId, LocalDate borrowed, LocalDate due) {
+        boolean overdue(LocalDate today) { return today.isAfter(due); }
+    }
+
+    // ---------- what can go wrong, as exceptions with useful messages ----------
+    static class LibraryException extends Exception {
+        private static final long serialVersionUID = 1L;
+        LibraryException(String message) { super(message); }
+    }
+
+    // ---------- the rules ----------
+    static class Library {
+        static final int MAX_LOANS = 3;
+        static final Period LOAN_PERIOD = Period.ofDays(14);
+
+        private final Map<String, Book> books = new TreeMap<>();
+        private final Map<Integer, Member> members = new TreeMap<>();
+        private final Map<String, Loan> loans = new TreeMap<>();      // by isbn: one copy of each book
+        private Clock clock;
+
+        Library(Clock clock) { this.clock = clock; }
+        void setClock(Clock clock) { this.clock = clock; }
+        LocalDate today() { return LocalDate.now(clock); }
+
+        void addBook(Book b) throws LibraryException {
+            if (!b.isbn().matches("\\d{13}")) throw new LibraryException("an ISBN has 13 digits: " + b.isbn());
+            if (books.putIfAbsent(b.isbn(), b) != null) throw new LibraryException("already have " + b.isbn());
+        }
+
+        Member join(String name) {
+            int id = members.isEmpty() ? 1 : Collections.max(members.keySet()) + 1;
+            Member m = new Member(id, name);
+            members.put(id, m);
+            return m;
+        }
+
+        Loan borrow(String isbn, int memberId) throws LibraryException {
+            Book b = book(isbn);
+            Member m = member(memberId);
+            if (loans.containsKey(isbn)) throw new LibraryException("\"" + b.title() + "\" is already on loan");
+            long has = loans.values().stream().filter(l -> l.memberId() == memberId).count();
+            if (has >= MAX_LOANS) throw new LibraryException(m.name() + " already has " + MAX_LOANS + " books");
+            boolean late = loans.values().stream().anyMatch(l -> l.memberId() == memberId && l.overdue(today()));
+            if (late) throw new LibraryException(m.name() + " has an overdue book");
+            Loan loan = new Loan(isbn, memberId, today(), today().plus(LOAN_PERIOD));
+            loans.put(isbn, loan);
+            return loan;
+        }
+
+        long giveBack(String isbn) throws LibraryException {
+            Loan loan = loans.remove(isbn);
+            if (loan == null) throw new LibraryException("that book isn't on loan: " + isbn);
+            return Math.max(0, java.time.temporal.ChronoUnit.DAYS.between(loan.due(), today()));   // days late
+        }
+
+        Book book(String isbn) throws LibraryException {
+            Book b = books.get(isbn);
+            if (b == null) throw new LibraryException("no book with ISBN " + isbn);
+            return b;
+        }
+
+        Member member(int id) throws LibraryException {
+            Member m = members.get(id);
+            if (m == null) throw new LibraryException("no member number " + id);
+            return m;
+        }
+
+        // ---------- reports, with streams ----------
+        List<Book> search(String words) {
+            String w = words.toLowerCase();
+            return books.values().stream()
+                    .filter(b -> (b.title() + " " + b.author()).toLowerCase().contains(w))
+                    .sorted(Comparator.comparing(Book::title)).toList();
+        }
+
+        List<String> overdue() {
+            return loans.values().stream().filter(l -> l.overdue(today()))
+                    .sorted(Comparator.comparing(Loan::due))
+                    .map(l -> books.get(l.isbn()).title() + " (" + members.get(l.memberId()).name() + ", due " + l.due() + ")")
+                    .toList();
+        }
+
+        Map<String, Long> booksPerDecade() {
+            return books.values().stream().collect(Collectors.groupingBy(
+                    b -> (b.year() / 10 * 10) + "s", TreeMap::new, Collectors.counting()));
+        }
+
+        // ---------- saving and loading, as text ----------
+        String export() {
+            StringBuilder out = new StringBuilder();
+            books.values().forEach(b -> out.append(csv("book", b.isbn(), b.title(), b.author(), String.valueOf(b.year()))));
+            members.values().forEach(m -> out.append(csv("member", String.valueOf(m.id()), m.name())));
+            loans.values().forEach(l -> out.append(csv("loan", l.isbn(), String.valueOf(l.memberId()), l.borrowed().toString(), l.due().toString())));
+            return out.toString();
+        }
+
+        static Library load(String text, Clock clock) throws LibraryException {
+            Library lib = new Library(clock);
+            int lineNo = 0;
+            for (String line : text.lines().toList()) {
+                lineNo++;
+                if (line.isBlank()) continue;
+                List<String> f = parseCsv(line);
+                try {
+                    switch (f.get(0)) {
+                        case "book" -> lib.addBook(new Book(f.get(1), f.get(2), f.get(3), Integer.parseInt(f.get(4))));
+                        case "member" -> lib.members.put(Integer.parseInt(f.get(1)), new Member(Integer.parseInt(f.get(1)), f.get(2)));
+                        case "loan" -> lib.loans.put(f.get(1), new Loan(f.get(1), Integer.parseInt(f.get(2)), LocalDate.parse(f.get(3)), LocalDate.parse(f.get(4))));
+                        default -> throw new LibraryException("unknown record type " + f.get(0));
+                    }
+                } catch (RuntimeException e) {
+                    throw new LibraryException("line " + lineNo + " is damaged: " + e.getMessage());
+                }
+            }
+            return lib;
+        }
+
+        static String csv(String... fields) {
+            return Arrays.stream(fields)
+                    .map(f -> f.contains(",") || f.contains("\"") ? "\"" + f.replace("\"", "\"\"") + "\"" : f)
+                    .collect(Collectors.joining(",")) + "\n";
+        }
+
+        static List<String> parseCsv(String line) {
+            List<String> fields = new ArrayList<>();
+            StringBuilder f = new StringBuilder();
+            boolean quoted = false;
+            for (int i = 0; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (quoted && c == '"' && i + 1 < line.length() && line.charAt(i + 1) == '"') { f.append('"'); i++; }
+                else if (c == '"') quoted = !quoted;
+                else if (c == ',' && !quoted) { fields.add(f.toString()); f.setLength(0); }
+                else f.append(c);
+            }
+            fields.add(f.toString());
+            return fields;
+        }
+    }
+
+    // ---------- the command line ----------
+    static void run(Library lib, BufferedReader in, PrintStream out, Path file) throws IOException {
+        for (String line; (line = in.readLine()) != null; ) {
+            String[] w = line.trim().split("\\s+", 2);
+            String rest = w.length > 1 ? w[1] : "";
+            if (w[0].isEmpty()) continue;
+            out.println("> " + line.trim());
+            try {
+                switch (w[0]) {
+                    case "add" -> {                                    // add isbn | title | author | year
+                        String[] p = rest.split("\\s*\\|\\s*");
+                        lib.addBook(new Book(p[0], p[1], p[2], Integer.parseInt(p[3])));
+                        out.println("added \"" + p[1] + "\"");
+                    }
+                    case "join" -> out.println("member " + lib.join(rest).id() + ": " + rest);
+                    case "borrow" -> {                                 // borrow isbn member
+                        String[] p = rest.split("\\s+");
+                        Loan l = lib.borrow(p[0], Integer.parseInt(p[1]));
+                        out.println(lib.member(l.memberId()).name() + " borrows \"" + lib.book(l.isbn()).title() + "\", due " + l.due());
+                    }
+                    case "return" -> {
+                        long late = lib.giveBack(rest);
+                        out.println("returned" + (late > 0 ? ", " + late + " days late" : ", on time"));
+                    }
+                    case "search" -> lib.search(rest).forEach(b -> out.println("  " + b.title() + " by " + b.author() + " (" + b.year() + ") " + b.isbn()));
+                    case "overdue" -> { var list = lib.overdue(); out.println(list.isEmpty() ? "nothing overdue" : String.join("\n", list)); }
+                    case "decades" -> out.println(lib.booksPerDecade());
+                    case "date" -> {                                   // set today's date, for trying things out
+                        lib.setClock(Clock.fixed(LocalDate.parse(rest).atStartOfDay(ZoneOffset.UTC).toInstant(), ZoneOffset.UTC));
+                        out.println("today is " + lib.today());
+                    }
+                    case "save" -> {
+                        if (file == null) out.print(lib.export());
+                        else { Files.writeString(file, lib.export()); out.println("saved to " + file.getFileName()); }
+                    }
+                    default -> out.println("commands: add, join, borrow, return, search, overdue, decades, date, save");
+                }
+            } catch (LibraryException e) {
+                out.println("sorry: " + e.getMessage());
+            } catch (RuntimeException e) {
+                out.println("couldn't read that: " + e.getMessage());
+            }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path file = args.length > 0 ? Path.of(args[0]) : null;
+        Clock clock = Clock.systemDefaultZone();
+        Library lib = file != null && Files.exists(file) ? Library.load(Files.readString(file), clock) : new Library(clock);
+        run(lib, new BufferedReader(new InputStreamReader(System.in)), System.out, file);
+    }
+}
+```
+
+```text
+╷
+└─ JUnit Jupiter ✔
+   └─ LibraryTest ✔
+      ├─ returningLateCountsTheDays() ✔
+      ├─ aLoanIsDueInFourteenDays() ✔
+      ├─ aBookOnLoanCannotBeBorrowedAgain() ✔
+      ├─ exportAndLoadGiveTheSameLibrary() ✔
+      ├─ aDamagedFileSaysWhichLine() ✔
+      ├─ anOverdueBookBlocksNewLoans() ✔
+      └─ monthsLateCountsEveryDay() ✔
+
+[         7 tests successful      ]
+[         0 tests failed          ]
+```
+
+</Run>
+
+The round-trip test is the most valuable: whatever the library holds, saving and loading must give back exactly the same text, which catches any field the CSV code forgets to quote. Checking the date code found a real bug in the first draft: days late were counted with `Period.between(...).getDays()`, which gives only the days part of a period, so a book returned one month and five days late counted as five days late. The program now uses `ChronoUnit.DAYS.between`, which counts every day, and `monthsLateCountsEveryDay` makes sure it stays that way.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why does Library throw exceptions rather than print error messages?", o:["Printing is slow","So the rules don't depend on a console: each caller decides how to show the problem, and tests can check it","Exceptions are required in records","To stop the program"], a:1, w:"The same Library could sit behind a web API or a window."},
+{q:"Why does the program use TreeMap rather than HashMap?", o:["It's faster","Keys stay sorted, so listings and saved files come out in a stable order","HashMap can't hold records","TreeMap uses less memory"], a:1, w:"Stable order makes output, files and tests predictable."},
+{q:"How do the tests check behaviour 14 days in the future?", o:["They wait","They give the Library a fixed Clock and change it","They edit the system date","They can't"], a:1, w:"Injected time makes time testable."},
+{q:"A title contains a comma. What does the CSV writer do?", o:["Removes the comma","Wraps the field in double quotes","Replaces it with a semicolon","Fails"], a:1, w:"Inner quotes are doubled too."},
+{q:"Period.between(due, today).getDays() was wrong for counting days late because...", o:["It counts hours","It returns only the days part of a period of months and days, not the total","It's negative","It needs a Clock"], a:1, w:"ChronoUnit.DAYS.between counts every day."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Test the CSV code on its own
+
+Take `csv` and `parseCsv` out of the library and check that a few awkward fields (a comma, quotes, an empty field, both together) survive a round trip. Is there a value they still can't handle?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="CSV round trips">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    static String csv(String... fields) {
+        return Arrays.stream(fields)
+                .map(f -> f.contains(",") || f.contains("\"") ? "\"" + f.replace("\"", "\"\"") + "\"" : f)
+                .collect(Collectors.joining(","));
+    }
+
+    static List<String> parseCsv(String line) {
+        List<String> fields = new ArrayList<>();
+        StringBuilder f = new StringBuilder();
+        boolean quoted = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (quoted && c == '"' && i + 1 < line.length() && line.charAt(i + 1) == '"') { f.append('"'); i++; }
+            else if (c == '"') quoted = !quoted;
+            else if (c == ',' && !quoted) { fields.add(f.toString()); f.setLength(0); }
+            else f.append(c);
+        }
+        fields.add(f.toString());
+        return fields;
+    }
+
+    public static void main(String[] args) {
+        String[][] cases = {
+                {"book", "123", "Plain title"},
+                {"book", "456", "Sierra, Bates"},
+                {"book", "789", "The \"Java\" Way"},
+                {"book", "", "empty middle field"},
+                {"quote", "a \"quoted, comma\" inside"}};
+        for (String[] fields : cases) {
+            String line = csv(fields);
+            List<String> back = parseCsv(line);
+            System.out.printf("%-40s round trip ok: %s%n", line, back.equals(List.of(fields)));
+        }
+        System.out.println("a field with a line break would still break a line-based file: " + csv("two\nlines").contains("\n"));
+    }
+}
+```
+
+```text
+book,123,Plain title                     round trip ok: true
+book,456,"Sierra, Bates"                 round trip ok: true
+book,789,"The ""Java"" Way"              round trip ok: true
+book,,empty middle field                 round trip ok: true
+quote,"a ""quoted, comma"" inside"       round trip ok: true
+a field with a line break would still break a line-based file: true
+```
+
+</Run>
+
+All five survive. A line break inside a field still breaks the file, because the loader reads one line per record. Real CSV allows line breaks inside quoted fields, so a full parser reads character by character across lines; for anything beyond a small project, a library such as Apache Commons CSV or Jackson's CSV module handles every corner. Or refuse line breaks when a title is added, which is often the better rule anyway.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fines
+
+The library charges 5 taka per day late, after one day's grace, and never more than 200 taka. Write `fine(due, returned)` and try it on early, on-time, one-day-late, two-days-late and very late returns, and across the end of a month.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Fines">
+
+```java
+import java.time.*;
+import java.time.temporal.ChronoUnit;
+
+public class Main {
+    static final int GRACE_DAYS = 1, TAKA_PER_DAY = 5, MAX_FINE = 200;
+
+    // the fine for returning a book on 'returned' when it was due on 'due'
+    static int fine(LocalDate due, LocalDate returned) {
+        long late = ChronoUnit.DAYS.between(due, returned);
+        if (late <= GRACE_DAYS) return 0;
+        return (int) Math.min(MAX_FINE, late * TAKA_PER_DAY);
+    }
+
+    public static void main(String[] args) {
+        LocalDate due = LocalDate.of(2026, 12, 15);
+        for (String r : new String[]{"2026-12-10", "2026-12-15", "2026-12-16", "2026-12-17", "2026-12-20", "2027-03-01"})
+            System.out.println("returned " + r + ": fine " + fine(due, LocalDate.parse(r)) + " taka");
+        System.out.println("across a month end: " + fine(LocalDate.of(2027, 1, 30), LocalDate.of(2027, 2, 3)) + " taka");
+    }
+}
+```
+
+```text
+returned 2026-12-10: fine 0 taka
+returned 2026-12-15: fine 0 taka
+returned 2026-12-16: fine 0 taka
+returned 2026-12-17: fine 10 taka
+returned 2026-12-20: fine 25 taka
+returned 2027-03-01: fine 200 taka
+across a month end: 20 taka
+```
+
+</Run>
+
+Constants with names make the rule readable and easy to change. `ChronoUnit.DAYS.between` handles month ends correctly: 30 January to 3 February is 4 days. In the library, `giveBack` already returns the days late, so the command loop would print `fine(...)` next to it, and a member with unpaid fines could be refused new loans, one more `LibraryException`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Reservations
+
+When a book is on loan, let members join a queue for it; when it's returned, it goes straight to the first person in the queue. Model it with a map of queues and test it with three members.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Reservations">
+
+```java
+import java.util.*;
+
+public class Main {
+    // reservations: members queue for a book that's on loan; a returned book goes to the first in line
+    static final Map<String, String> onLoanTo = new HashMap<>();
+    static final Map<String, Deque<String>> waiting = new HashMap<>();
+
+    static String borrow(String book, String member) {
+        if (!onLoanTo.containsKey(book)) { onLoanTo.put(book, member); return member + " borrows " + book; }
+        Deque<String> line = waiting.computeIfAbsent(book, k -> new ArrayDeque<>());
+        if (line.contains(member) || member.equals(onLoanTo.get(book))) return member + " is already waiting for or holding " + book;
+        line.addLast(member);
+        return member + " reserves " + book + ", number " + line.size() + " in line";
+    }
+
+    static String giveBack(String book) {
+        String from = onLoanTo.remove(book);
+        Deque<String> line = waiting.getOrDefault(book, new ArrayDeque<>());
+        if (line.isEmpty()) return from + " returns " + book + "; it goes back on the shelf";
+        String next = line.pollFirst();
+        onLoanTo.put(book, next);
+        return from + " returns " + book + "; it goes straight to " + next;
+    }
+
+    public static void main(String[] args) {
+        System.out.println(borrow("Effective Java", "Ana"));
+        System.out.println(borrow("Effective Java", "Rafi"));
+        System.out.println(borrow("Effective Java", "Mina"));
+        System.out.println(borrow("Effective Java", "Rafi"));
+        System.out.println(giveBack("Effective Java"));
+        System.out.println(giveBack("Effective Java"));
+        System.out.println(giveBack("Effective Java"));
+    }
+}
+```
+
+```text
+Ana borrows Effective Java
+Rafi reserves Effective Java, number 1 in line
+Mina reserves Effective Java, number 2 in line
+Rafi is already waiting for or holding Effective Java
+Ana returns Effective Java; it goes straight to Rafi
+Rafi returns Effective Java; it goes straight to Mina
+Mina returns Effective Java; it goes back on the shelf
+```
+
+</Run>
+
+An `ArrayDeque` per book is a first-in, first-out queue: `addLast` to join, `pollFirst` to serve. The same member can't queue twice or queue for a book they're holding. To add this to the library, the queues go in `Library`, `giveBack` creates the next loan itself (with a fresh due date), and the save file gains a `reservation,isbn,member` record type, plus a test that the queue order survives a save and load.
+
+</details>
+</div>

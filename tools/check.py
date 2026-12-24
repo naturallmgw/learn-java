@@ -83,7 +83,7 @@ def run_one(code, props):
             return ('warnings\n' + msgs[-2000:], None, 0)
         if chk.startswith('skip'):
             return (None, None, 0)
-        if 'junit' in props.get('lib', '') and not has_main(d):
+        if 'junit' in props.get('lib', '') and (not has_main(d) or re.search(r'@(Test|ParameterizedTest)\b', code)):
             return run_tests(d, cp)
         try:
             p = subprocess.run([f'{JDK}/java', '-Xshare:auto', '-cp', cp, main_class(d)] + props.get('args', '').split(),
