@@ -1,0 +1,702 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Logging, configuration and clean code"
+track: t
+module: t5
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "A program in production can't be watched with a debugger. Its logs are how you find out what it did, and its settings are how you change what it does without rebuilding it. You'll use Java's System.Logger and SLF4J with Logback, choose log levels, keep disabled log lines from costing anything, read settings from defaults, files, environment variables and the command line, and clean up code so the next person can read it. The project turns a program full of println calls into one with proper logs and settings."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Logs and settings, kept out of the code
+
+<Fig name="t5-logging" wide caption="Code writes to a logging API at a chosen level. A separate implementation, set up by configuration, decides which levels to keep and where each line goes. Changing what's logged in production is a configuration change, not a new release." />
+
+Three ideas carry this lesson:
+
+1. **Log for the reader who comes later.** A good log line says what happened, to what, and why it matters, with the values that matter (an order id, an amount), at a level that says how much anyone should care. It's written for someone investigating a problem at 3 a.m. who has nothing else to go on.
+2. **Separate the API from the implementation.** Libraries and your code log through an API (SLF4J, or Java's own `System.Logger`); the application chooses one implementation (Logback, Log4j 2, `java.util.logging`) and configures it once.
+3. **Settings come from outside the code.** Ports, limits, file paths and passwords differ between your laptop, a test server and production. Read them in layers, check them at start-up, and fail at once with a clear message if one is wrong.
+
+## <span class="sec-tag">The theory</span>Levels, loggers and settings
+
+### Levels
+
+| Level | For | Example |
+|---|---|---|
+| `ERROR` | something failed and someone should look | an order couldn't be charged |
+| `WARN` | something unusual that the program handled | a retry was needed; a value was out of range and skipped |
+| `INFO` | the main events of normal work, a few per request or job | "imported 2 of 4 lines" |
+| `DEBUG` | details for developers hunting a problem | each line as it's read |
+| `TRACE` | very fine detail | each method entered |
+
+Production usually runs at `INFO`. Turning one package up to `DEBUG` for an hour is the normal way to investigate. `java.util.logging` uses older names: `SEVERE`, `WARNING`, `INFO`, `FINE`, `FINER`, `FINEST`.
+
+### The APIs
+
+| API | Comes with | Notes |
+|---|---|---|
+| `System.Logger` | the JDK, since Java 9 | small interface; uses `java.util.logging` unless a library plugs in |
+| `java.util.logging` | the JDK | full logging system, rather old-fashioned to configure |
+| SLF4J | a library | the most common API in libraries and Spring; `{}` placeholders; fluent API with key-value pairs |
+| Logback, Log4j 2 | libraries | the usual implementations behind SLF4J |
+
+Get one logger per class, in a `private static final` field named after the class. Loggers form a tree by name (`cafe`, `cafe.orders`), so a level set on `cafe` applies to everything under it.
+
+### What not to log
+
+Never log passwords, card numbers, tokens or personal details you don't need: logs are copied to many places and kept a long time. Don't log and rethrow the same exception (it then appears twice); log it where it's handled. And log the exception object itself, not just its message, so the stack trace isn't lost.
+
+### Configuration in layers
+
+A common order, each layer overriding the one before: **defaults in code**, then a **file** (`cafe.properties`), then **environment variables** (how containers and cloud platforms pass settings), then **command-line arguments**. Secrets come from environment variables or a secrets manager, never from a file in version control. Validate everything at start-up: a typo in a port number should stop the program with a clear message, not cause a strange failure an hour later.
+
+### Clean code habits
+
+- **Names that explain:** `discountedCents` instead of `p`; a method named for what it returns or does.
+- **Small methods with one job**, short enough to read without scrolling.
+- **Constants for rules** (`TAX_PERCENT = 15`), so a rule is written once and named.
+- **Guard clauses:** handle bad cases first and return, so the normal path isn't buried in nested `if`s.
+- **Comments for why, not what:** the code says what it does; a comment says why it does it that way.
+- In **code review**, read for correctness and clarity first, ask questions rather than give orders, and keep changes small enough to review well.
+
+<Callout kind="cs">
+SLF4J is Java's equivalent of <code>Microsoft.Extensions.Logging</code>'s <code>ILogger</code>, and its <code>&#123;&#125;</code> placeholders are like <code>&#123;Name&#125;</code> message templates. Layered settings are what <code>IConfiguration</code> does with appsettings.json, environment variables and command-line arguments.
+</Callout>
+
+## <span class="sec-tag">The code</span>Logging properly
+
+Java's own `System.Logger` needs no library. By default `java.util.logging` prints its records to the error stream with a date; this program sends them to standard output in a short format, then shows how the threshold level decides what appears:
+
+<Run title="1. Levels with System.Logger">
+
+```java
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.util.logging.*;
+
+public class Main {
+    private static final Logger log = System.getLogger("cafe.orders");
+
+    // System.Logger is an interface; by default java.util.logging implements it.
+    // Here its output is sent to System.out in a short, fixed format.
+    static void configure(java.util.logging.Level threshold) {
+        java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+        for (Handler h : root.getHandlers()) root.removeHandler(h);
+        Handler out = new StreamHandler(System.out, new Formatter() {
+            public String format(LogRecord r) {
+                return String.format("%-7s %s: %s%n", r.getLevel(), r.getLoggerName(), formatMessage(r));
+            }
+        }) {
+            public synchronized void publish(LogRecord r) { super.publish(r); flush(); }
+        };
+        out.setLevel(java.util.logging.Level.ALL);
+        root.addHandler(out);
+        root.setLevel(threshold);
+    }
+
+    static void takeOrder(String drink, int cups) {
+        log.log(Level.DEBUG, "checking stock for {0}", drink);
+        if (cups > 10) {
+            log.log(Level.WARNING, "large order: {0} cups of {1}", cups, drink);
+        }
+        log.log(Level.INFO, "order taken: {0} x {1}", cups, drink);
+    }
+
+    public static void main(String[] args) {
+        configure(java.util.logging.Level.INFO);
+        System.out.println("-- at INFO, as in production");
+        takeOrder("latte", 2);
+        takeOrder("chai", 12);
+
+        configure(java.util.logging.Level.FINE);
+        System.out.println("-- at DEBUG (FINE in java.util.logging), while hunting a bug");
+        takeOrder("mocha", 1);
+    }
+}
+```
+
+```text
+-- at INFO, as in production
+INFO    cafe.orders: order taken: 2 x latte
+WARNING cafe.orders: large order: 12 cups of chai
+INFO    cafe.orders: order taken: 12 x chai
+-- at DEBUG (FINE in java.util.logging), while hunting a bug
+FINE    cafe.orders: checking stock for mocha
+INFO    cafe.orders: order taken: 1 x mocha
+```
+
+</Run>
+
+The code didn't change between the two runs; only the configured level did. In production you'd see the warning and the info lines; while debugging, you'd turn the level down and see every step. The `{0}` placeholders are filled in only for lines that are actually logged.
+
+A disabled log line should cost nothing. String concatenation in the call happens before the logger can check its level; a lambda delays the work until the logger knows it's needed:
+
+<Run title="2. Disabled lines should be free">
+
+```java
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.util.*;
+
+public class Main {
+    private static final Logger log = System.getLogger("cafe.report");
+    static int summariesBuilt = 0;
+
+    static String expensiveSummary(List<Integer> orders) {
+        summariesBuilt++;
+        return orders.stream().mapToInt(Integer::intValue).summaryStatistics().toString();
+    }
+
+    public static void main(String[] args) {
+        java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.WARNING);   // DEBUG and INFO are off
+        List<Integer> orders = List.of(380, 290, 410, 340);
+
+        for (int i = 0; i < 1_000; i++) {
+            log.log(Level.DEBUG, "summary: " + expensiveSummary(orders));        // built every time, then thrown away
+        }
+        System.out.println("string built eagerly: " + summariesBuilt + " summaries built");
+
+        summariesBuilt = 0;
+        for (int i = 0; i < 1_000; i++) {
+            log.log(Level.DEBUG, () -> "summary: " + expensiveSummary(orders));  // a Supplier: called only if DEBUG is on
+        }
+        System.out.println("message as a lambda: " + summariesBuilt + " summaries built");
+
+        summariesBuilt = 0;
+        for (int i = 0; i < 1_000; i++) {
+            if (log.isLoggable(Level.DEBUG)) log.log(Level.DEBUG, "summary: " + expensiveSummary(orders));
+        }
+        System.out.println("guarded by isLoggable: " + summariesBuilt + " summaries built");
+    }
+}
+```
+
+```text
+string built eagerly: 1000 summaries built
+message as a lambda: 0 summaries built
+guarded by isLoggable: 0 summaries built
+```
+
+</Run>
+
+A thousand expensive summaries were built and thrown away in the first loop. Pass a lambda (`System.Logger` and `java.util.logging` accept a `Supplier<String>`) or use placeholders, and the work is skipped when the level is off. With SLF4J, `log.debug("summary: {}", value)` does the same for cheap values, since the message is only formatted if the line is logged.
+
+**SLF4J with Logback** is what most projects use. The class asks SLF4J for a logger; Logback, found on the class path, does the work, configured by a `logback.xml` in `src/main/resources`:
+
+```xml
+<configuration>
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <pattern>%d{HH:mm:ss.SSS} %-5level [%X{order:--}] %logger{0} - %msg %kvp%n</pattern>
+    </encoder>
+  </appender>
+  <logger name="Main" level="DEBUG"/>
+  <root level="INFO">
+    <appender-ref ref="CONSOLE"/>
+  </root>
+</configuration>
+```
+
+<Run title="3. SLF4J and Logback" lib="slf4j" check="skip">
+
+```java
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+
+public class Main {
+    private static final Logger log = LoggerFactory.getLogger(Main.class);
+
+    record Order(int id, String drink, long cents) {}
+
+    static void brew(Order order) {
+        MDC.put("order", String.valueOf(order.id()));          // added to every line until removed
+        try {
+            log.debug("grinding beans for {}", order.drink());
+            log.info("brewing {} for {} cents", order.drink(), order.cents());
+            if (order.drink().equals("mocha")) throw new IllegalStateException("out of chocolate");
+            log.atInfo().setMessage("served").addKeyValue("drink", order.drink()).addKeyValue("cents", order.cents()).log();
+        } catch (IllegalStateException e) {
+            log.error("could not brew order {}", order.id(), e);  // the exception goes last, without a {}
+        } finally {
+            MDC.remove("order");
+        }
+    }
+
+    public static void main(String[] args) {
+        log.info("café opening");
+        brew(new Order(1, "latte", 380));
+        brew(new Order(2, "mocha", 410));
+        log.warn("only {} cups left", 3);
+    }
+}
+```
+
+```text
+08:37:07.659 INFO  [-] Main - café opening
+08:37:07.661 DEBUG [1] Main - grinding beans for latte
+08:37:07.662 INFO  [1] Main - brewing latte for 380 cents
+08:37:07.662 INFO  [1] Main - served drink="latte" cents="380"
+08:37:07.663 DEBUG [2] Main - grinding beans for mocha
+08:37:07.663 INFO  [2] Main - brewing mocha for 410 cents
+08:37:07.663 ERROR [2] Main - could not brew order 2
+java.lang.IllegalStateException: out of chocolate
+	at Main.brew(Main.java:15)
+	at Main.main(Main.java:27)
+08:37:07.664 WARN  [-] Main - only 3 cups left
+```
+
+</Run>
+
+Four features in one program. `{}` placeholders fill in values only when the line is logged. The **MDC** (mapped diagnostic context) attaches the order number to every line logged while that order is being brewed, so the `%X{order}` part of the pattern shows which order each line belongs to, even with many orders in progress at once. The **fluent API** adds key-value pairs that a log service can search on. And an exception passed as the last argument, with no `{}` for it, is printed with its stack trace. The dependencies are `org.slf4j:slf4j-api` and `ch.qos.logback:logback-classic`.
+
+### Settings from outside the code
+
+Defaults, a properties file, environment variables and command-line arguments, each overriding the one before. This run was given `--port=9090` on the command line:
+
+<Run title="4. Settings in layers" args="--port=9090">
+
+```java
+import java.io.StringReader;
+import java.util.*;
+
+public class Main {
+    // each layer overrides the one before it: defaults < file < environment < command line
+    static Map<String, String> settings(String fileText, Map<String, String> env, String[] args) throws Exception {
+        Map<String, String> s = new TreeMap<>(Map.of("port", "8080", "log.level", "INFO", "menu.currency", "BDT"));
+
+        Properties file = new Properties();
+        file.load(new StringReader(fileText));
+        for (String key : file.stringPropertyNames()) s.put(key, file.getProperty(key));
+
+        for (String key : new ArrayList<>(s.keySet())) {                    // CAFE_LOG_LEVEL -> log.level
+            String envName = "CAFE_" + key.toUpperCase().replace('.', '_');
+            if (env.containsKey(envName)) s.put(key, env.get(envName));
+        }
+
+        for (String arg : args)                                             // --port=9090
+            if (arg.startsWith("--") && arg.contains("="))
+                s.put(arg.substring(2, arg.indexOf('=')), arg.substring(arg.indexOf('=') + 1));
+        return s;
+    }
+
+    static int port(Map<String, String> s) {
+        int p;
+        try { p = Integer.parseInt(s.get("port")); }
+        catch (NumberFormatException e) { throw new IllegalArgumentException("port must be a number, got: " + s.get("port")); }
+        if (p < 1 || p > 65_535) throw new IllegalArgumentException("port must be 1 to 65535, got: " + p);
+        return p;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String file = """
+                # cafe.properties
+                port = 8000
+                menu.currency = USD
+                """;
+        Map<String, String> env = Map.of("CAFE_LOG_LEVEL", "DEBUG");        // in real code: System.getenv()
+
+        Map<String, String> s = settings(file, env, args);
+        System.out.println("settings: " + s);
+        System.out.println("listening on port " + port(s));
+
+        try {
+            port(settings(file, env, new String[]{"--port=eighty"}));
+        } catch (IllegalArgumentException e) {
+            System.out.println("refused at start-up: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+settings: {log.level=DEBUG, menu.currency=USD, port=9090}
+listening on port 9090
+refused at start-up: port must be a number, got: eighty
+```
+
+</Run>
+
+The file changed the port and currency, the environment turned on debug logging, and the command line had the last word on the port. A bad value is refused at start-up with a message that names the setting and what was wrong. In a real program, read the file with `Files.newBufferedReader` and the environment with `System.getenv()`; frameworks such as Spring Boot do all of this for you, in exactly this order.
+
+### Cleaning up code
+
+The same receipt calculation written twice. Both give exactly the same output, but only one can be read, reviewed and changed safely:
+
+<Run title="5. The same logic, readable">
+
+```java
+import java.util.*;
+
+public class Main {
+    // BEFORE: one method, vague names, magic numbers, three jobs at once
+    static String proc(List<String[]> l, boolean f) {
+        int t = 0; StringBuilder sb = new StringBuilder();
+        for (String[] x : l) {
+            int p = Integer.parseInt(x[1]) * Integer.parseInt(x[2]);
+            if (f && p > 1000) p = p - p / 10;
+            t += p;
+            sb.append(x[0]).append(" ").append(p).append("\n");
+        }
+        sb.append("TOTAL ").append(t + t * 15 / 100);
+        return sb.toString();
+    }
+
+    // AFTER: named things, one job per method, the rules written down once
+    record Line(String drink, int unitCents, int quantity) {
+        int cents() { return unitCents * quantity; }
+    }
+
+    static final int BULK_THRESHOLD_CENTS = 1_000;
+    static final int BULK_DISCOUNT_PERCENT = 10;
+    static final int TAX_PERCENT = 15;
+
+    static int discounted(int cents, boolean memberDiscount) {
+        boolean qualifies = memberDiscount && cents > BULK_THRESHOLD_CENTS;
+        return qualifies ? cents - cents * BULK_DISCOUNT_PERCENT / 100 : cents;
+    }
+
+    static int withTax(int cents) { return cents + cents * TAX_PERCENT / 100; }
+
+    static String receipt(List<Line> lines, boolean memberDiscount) {
+        StringBuilder text = new StringBuilder();
+        int subtotal = 0;
+        for (Line line : lines) {
+            int cents = discounted(line.cents(), memberDiscount);
+            subtotal += cents;
+            text.append(line.drink()).append(" ").append(cents).append("\n");
+        }
+        return text.append("TOTAL ").append(withTax(subtotal)).toString();
+    }
+
+    public static void main(String[] args) {
+        List<String[]> raw = List.of(new String[]{"latte", "380", "3"}, new String[]{"chai", "340", "2"});
+        List<Line> lines = List.of(new Line("latte", 380, 3), new Line("chai", 340, 2));
+        String before = proc(raw, true), after = receipt(lines, true);
+        System.out.println(after);
+        System.out.println("same output as before the clean-up: " + before.equals(after));
+    }
+}
+```
+
+```text
+latte 1026
+chai 680
+TOTAL 1961
+same output as before the clean-up: true
+```
+
+</Run>
+
+In the "before" version, the discount rule, the tax rule and the output format are tangled in one loop with names like `p` and `t`, and the numbers 1000, 10 and 15 have no names. The "after" version names each rule once, gives each method one job, and uses a record instead of an array of strings. The last line is the important habit: when you clean up code, prove the behaviour hasn't changed. Tests do this in a real project.
+
+## <span class="sec-tag">The project</span>Proper logging and settings for an existing app
+
+An order importer that used to print every step with `System.out.println`, now with a logger per class, levels chosen for each message, an exception logged with its cause, and its limits and log level taken from settings. The same program is run twice, as it would be started from a terminal:
+
+<Run title="6. An app with logs and settings">
+
+```java
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+import java.util.*;
+import java.util.logging.*;
+
+public class Main {
+    // ---- settings: defaults, overridden by --key=value arguments ----
+    static Map<String, String> settings(String[] args) {
+        Map<String, String> s = new TreeMap<>(Map.of("log.level", "INFO", "max.cups", "10"));
+        for (String a : args)
+            if (a.startsWith("--") && a.contains("=")) s.put(a.substring(2, a.indexOf('=')), a.substring(a.indexOf('=') + 1));
+        return s;
+    }
+
+    // ---- logging set-up: one place, driven by the settings ----
+    static void configureLogging(String level) {
+        Map<String, java.util.logging.Level> levels = Map.of("DEBUG", java.util.logging.Level.FINE,
+                "INFO", java.util.logging.Level.INFO, "WARN", java.util.logging.Level.WARNING);
+        java.util.logging.Logger root = java.util.logging.Logger.getLogger("");
+        for (Handler h : root.getHandlers()) root.removeHandler(h);
+        Handler out = new StreamHandler(System.out, new java.util.logging.Formatter() {
+            public String format(LogRecord r) {
+                String line = String.format("%-7s %s - %s%n", r.getLevel(), r.getLoggerName(), formatMessage(r));
+                return r.getThrown() == null ? line : line + "        caused by " + r.getThrown() + System.lineSeparator();
+            }
+        }) {
+            public synchronized void publish(LogRecord r) { super.publish(r); flush(); }
+        };
+        out.setLevel(java.util.logging.Level.ALL);
+        root.addHandler(out);
+        root.setLevel(levels.getOrDefault(level, java.util.logging.Level.INFO));
+    }
+
+    // ---- the app: before, every step was a System.out.println ----
+    static class OrderImporter {
+        private static final Logger log = System.getLogger("cafe.import");
+        private final int maxCups;
+        OrderImporter(int maxCups) { this.maxCups = maxCups; }
+
+        int importLines(List<String> lines) {
+            log.log(Level.INFO, "importing {0} order lines", lines.size());
+            int imported = 0;
+            for (int i = 0; i < lines.size(); i++) {
+                String line = lines.get(i);
+                log.log(Level.DEBUG, () -> "line " + line);
+                try {
+                    String[] parts = line.split(",");
+                    int cups = Integer.parseInt(parts[1].trim());
+                    if (cups > maxCups) {
+                        log.log(Level.WARNING, "line {0}: {1} cups is over the limit of {2}, skipped", i + 1, cups, maxCups);
+                        continue;
+                    }
+                    imported++;
+                } catch (RuntimeException e) {
+                    log.log(Level.ERROR, "line " + (i + 1) + " could not be read: \"" + line + "\"", e);
+                }
+            }
+            log.log(Level.INFO, "imported {0} of {1} lines", imported, lines.size());
+            return imported;
+        }
+    }
+
+    static void run(String[] args) {
+        Map<String, String> s = settings(args);
+        configureLogging(s.get("log.level"));
+        new OrderImporter(Integer.parseInt(s.get("max.cups")))
+                .importLines(List.of("latte, 2", "chai, 12", "mocha, two", "tea, 1"));
+    }
+
+    public static void main(String[] args) {
+        System.out.println("== java Main");
+        run(new String[0]);
+        System.out.println("== java Main --log.level=DEBUG --max.cups=20");
+        run(new String[]{"--log.level=DEBUG", "--max.cups=20"});
+    }
+}
+```
+
+```text
+== java Main
+INFO    cafe.import - importing 4 order lines
+WARNING cafe.import - line 2: 12 cups is over the limit of 10, skipped
+SEVERE  cafe.import - line 3 could not be read: "mocha, two"
+        caused by java.lang.NumberFormatException: For input string: "two"
+INFO    cafe.import - imported 2 of 4 lines
+== java Main --log.level=DEBUG --max.cups=20
+INFO    cafe.import - importing 4 order lines
+FINE    cafe.import - line latte, 2
+FINE    cafe.import - line chai, 12
+FINE    cafe.import - line mocha, two
+SEVERE  cafe.import - line 3 could not be read: "mocha, two"
+        caused by java.lang.NumberFormatException: For input string: "two"
+FINE    cafe.import - line tea, 1
+INFO    cafe.import - imported 3 of 4 lines
+```
+
+</Run>
+
+With default settings, the log tells the story of the import in four lines: how many lines came in, which one was skipped and why, which one couldn't be read (with the exception), and the result. Started with `--log.level=DEBUG --max.cups=20`, the limit no longer skips the chai order, and every line read is shown too, with nothing changed in the code. The `DEBUG` message is a lambda, so in production it costs nothing.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A payment retry succeeded after a timeout. Which level fits best?", o:["ERROR","WARN","DEBUG","No log at all"], a:1, w:"Something unusual happened but was handled: worth noticing if it happens a lot."},
+{q:"Why is log.debug(\"total: \" + expensive()) wasteful when DEBUG is off?", o:["It isn't","The string, and expensive(), are built before the logger can check its level","DEBUG lines are always printed","It throws"], a:1, w:"Use placeholders or a lambda so the work only happens when the line is logged."},
+{q:"How should you log a caught exception with SLF4J?", o:["log.error(e.getMessage())","log.error(\"could not brew order {}\", id, e), with the exception last","System.out.println(e)","Don't log exceptions"], a:1, w:"Passing the exception keeps the stack trace."},
+{q:"Where should a database password come from?", o:["A constant in the code","cafe.properties in the Git repository","An environment variable or a secrets manager","The log"], a:2, w:"Secrets stay out of code, version control and logs."},
+{q:"What's the main point of a guard clause?", o:["Speed","Deal with bad cases first and return, so the normal path isn't buried in nested ifs","Security","Fewer lines of tests"], a:1, w:"Flat code is easier to read and change."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Collect log records in memory
+
+Write a `java.util.logging.Handler` that keeps every record it receives in a list, attach it to a logger that doesn't pass records to its parent, log a few lines at different levels including one with an exception, and print how many records arrived at each level.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Collecting handler">
+
+```java
+import java.util.*;
+import java.util.logging.*;
+
+public class Main {
+    // a handler that keeps records in memory: handy for tests that check what was logged
+    static class Collecting extends Handler {
+        final List<LogRecord> records = new ArrayList<>();
+        public void publish(LogRecord r) { if (isLoggable(r)) records.add(r); }
+        public void flush() {}
+        public void close() {}
+    }
+
+    public static void main(String[] args) {
+        Logger log = Logger.getLogger("cafe.till");
+        log.setUseParentHandlers(false);                  // don't also print to the console
+        Collecting collected = new Collecting();
+        log.addHandler(collected);
+        log.setLevel(Level.FINE);
+
+        log.fine("drawer opened");
+        log.info("sale 380");
+        log.info("sale 290");
+        log.warning("drawer left open");
+        log.log(Level.SEVERE, "printer failed", new IllegalStateException("out of paper"));
+
+        Map<Level, Integer> perLevel = new TreeMap<>(Comparator.comparingInt(Level::intValue));
+        for (LogRecord r : collected.records) perLevel.merge(r.getLevel(), 1, Integer::sum);
+        System.out.println(perLevel);
+        LogRecord last = collected.records.getLast();
+        System.out.println("last: " + last.getMessage() + ", thrown: " + last.getThrown().getMessage());
+    }
+}
+```
+
+```text
+{FINE=1, INFO=2, WARNING=1, SEVERE=1}
+last: printer failed, thrown: out of paper
+```
+
+</Run>
+
+This is also how you test logging: give the code a logger with a collecting handler, run it, and assert on the records. Logback has `ListAppender` for the same purpose.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Required settings
+
+Write a small `Settings` class over a `Map<String, String>` with `required(key)`, which fails with a message saying how to set a missing key, and `number(key, fallback)`, which fails clearly on a value that isn't a number. Show one good configuration and two bad ones.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Required settings">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class Settings {
+        private final Map<String, String> values;
+        Settings(Map<String, String> values) { this.values = values; }
+
+        String required(String key) {
+            String v = values.get(key);
+            if (v == null || v.isBlank())
+                throw new IllegalStateException("missing setting '" + key + "': set it in cafe.properties or as CAFE_"
+                        + key.toUpperCase().replace('.', '_'));
+            return v;
+        }
+
+        int number(String key, int fallback) {
+            String v = values.get(key);
+            if (v == null) return fallback;
+            try { return Integer.parseInt(v.trim()); }
+            catch (NumberFormatException e) { throw new IllegalStateException("setting '" + key + "' must be a number, got '" + v + "'"); }
+        }
+    }
+
+    public static void main(String[] args) {
+        Settings good = new Settings(Map.of("shop.name", "Bean There", "max.cups", "12"));
+        System.out.println(good.required("shop.name") + ", up to " + good.number("max.cups", 10) + " cups");
+        System.out.println("no max.cups given: " + new Settings(Map.of("shop.name", "X")).number("max.cups", 10));
+
+        for (Settings bad : List.of(new Settings(Map.of()), new Settings(Map.of("shop.name", "X", "max.cups", "lots")))) {
+            try {
+                bad.required("shop.name");
+                bad.number("max.cups", 10);
+            } catch (IllegalStateException e) {
+                System.out.println("start-up stopped: " + e.getMessage());
+            }
+        }
+    }
+}
+```
+
+```text
+Bean There, up to 12 cups
+no max.cups given: 10
+start-up stopped: missing setting 'shop.name': set it in cafe.properties or as CAFE_SHOP_NAME
+start-up stopped: setting 'max.cups' must be a number, got 'lots'
+```
+
+</Run>
+
+The error messages name the setting and tell the person running the program how to fix it, which is worth more than any stack trace. Failing at start-up means a bad configuration is noticed by whoever deploys it, not by a customer later.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Flatten nested ifs
+
+Rewrite a method with four levels of nested `if` as guard clauses, and check that the old and new versions agree on every combination of a few drink names, cup counts from -1 to 12, open or closed, member or not.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Guard clauses">
+
+```java
+public class Main {
+    // before: four levels of nesting
+    static String before(String drink, int cups, boolean open, boolean member) {
+        String result;
+        if (open) {
+            if (drink != null && !drink.isBlank()) {
+                if (cups > 0 && cups <= 10) {
+                    if (member) result = "ok, " + cups + " " + drink + " with member price";
+                    else result = "ok, " + cups + " " + drink;
+                } else result = "refused: 1 to 10 cups";
+            } else result = "refused: no drink";
+        } else result = "refused: closed";
+        return result;
+    }
+
+    // after: guard clauses deal with each problem first, then the normal case reads straight down
+    static String after(String drink, int cups, boolean open, boolean member) {
+        if (!open) return "refused: closed";
+        if (drink == null || drink.isBlank()) return "refused: no drink";
+        if (cups < 1 || cups > 10) return "refused: 1 to 10 cups";
+        String order = "ok, " + cups + " " + drink;
+        return member ? order + " with member price" : order;
+    }
+
+    public static void main(String[] args) {
+        String[] drinks = {null, "", " ", "latte"};
+        int checked = 0, same = 0;
+        for (String d : drinks)
+            for (int cups = -1; cups <= 12; cups++)
+                for (boolean open : new boolean[]{true, false})
+                    for (boolean member : new boolean[]{true, false}) {
+                        checked++;
+                        if (before(d, cups, open, member).equals(after(d, cups, open, member))) same++;
+                    }
+        System.out.println(checked + " combinations checked, " + same + " gave the same answer");
+        System.out.println(after("latte", 3, true, true));
+    }
+}
+```
+
+```text
+224 combinations checked, 224 gave the same answer
+ok, 3 latte with member price
+```
+
+</Run>
+
+Checking every combination of a few representative inputs is a quick way to show a refactoring kept the behaviour, when the inputs are small enough to enumerate. Notice how the "after" version lists the reasons for refusal in the order they're checked, which is also the order a reviewer would read them.
+
+</details>
+</div>
