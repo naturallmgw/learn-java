@@ -1,0 +1,543 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Packaging and shipping"
+track: t
+module: t6
+meta: about 55 minutes · 3 programs · a tool shipped four ways · 5-question quiz · 3 exercises
+lede: "Working code on your laptop isn't a product until other people can install and run it. You'll package a command-line tool as a JAR, find the JDK modules it needs with jdeps, build a 42 MB Java runtime of just those with jlink, wrap it as a Linux installer with jpackage, put it in a small container image, and set up GitHub Actions to build and test every change. Along the way: version numbers that mean something, and exit codes that scripts can rely on."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From a JAR to an installer
+
+<Fig name="t6-shipping" wide caption="A JAR is tiny but needs the right Java already installed. jlink builds a private Java runtime that contains only the modules the program uses. jpackage turns that runtime into a native installer, and a container image carries it to any server that runs containers." />
+
+Three ideas carry this lesson:
+
+1. **Ship the runtime with the program.** Asking users to install the right Java version is a support problem waiting to happen. Since Java 9, `jlink` builds a trimmed runtime for your program, and since Java 14 `jpackage` turns it into a normal installer: `.deb` and `.rpm` on Linux, `.msi` and `.exe` on Windows, `.dmg` and `.pkg` on macOS.
+2. **Builds happen on a machine you don't touch.** Continuous integration (CI) builds and tests every push on a clean machine, so "it works on my laptop" stops being the test. The same pipeline can then publish the release.
+3. **Versions and exit codes are promises.** Semantic versioning tells users whether an upgrade can break them. A command-line tool's exit code tells the scripts that call it whether it worked.
+
+## <span class="sec-tag">The theory</span>The JDK's packaging tools
+
+### Ways to ship
+
+| Form | Contains | Good for | Catch |
+|---|---|---|---|
+| plain JAR | your classes | libraries; users who have Java | needs the right Java and every dependency on the class path |
+| fat JAR | your classes and all libraries | servers, simple tools | still needs Java installed; duplicate files must be merged |
+| jlink image | a trimmed runtime plus your modules | tools and desktop apps | one per operating system and CPU |
+| jpackage installer | a jlink image plus a native launcher and installer | end users | built on the operating system it targets |
+| container image | a runtime, your app and a small Linux | servers, cloud platforms | someone has to run containers |
+| native image | machine code, no JVM | fast start-up (start-up lesson) | build time; reflection needs metadata |
+
+### Modules make trimming possible
+
+The JDK is made of about 70 modules: `java.base` (always), `java.sql`, `java.net.http`, `java.desktop` and so on. `jdeps --print-module-deps app.jar` lists the ones a JAR uses. `jlink` copies just those, plus your own modules, into a new runtime folder with its own `bin/java`. A program that uses only `java.base` needs about an eighth of a full JDK. Libraries that aren't modules yet can still be shipped next to a jlink runtime on its class path.
+
+### Containers
+
+A **multi-stage** Dockerfile builds in one image (with the full JDK and build tools) and copies only the result into a small final image, so the compiler and source code never ship. Run as a non-root user, and remember that the JVM sizes its heap from the container's memory limit, not the machine's (the GC lesson showed `-XX:MaxRAMPercentage`).
+
+### Continuous integration
+
+A CI service (GitHub Actions, GitLab CI, Jenkins) runs a **workflow** on each push or pull request: check out the code, install a JDK, build, run the tests, and keep the results. A failed test marks the commit red before it can be merged. Release workflows run on a version tag and publish the installers.
+
+### Semantic versioning
+
+**MAJOR.MINOR.PATCH**: increase PATCH for bug fixes, MINOR for new features that don't break anything, MAJOR for changes that can break users. `1.4.2` to `1.5.0` should be a safe upgrade; `1.5.0` to `2.0.0` might need work. A **pre-release** such as `2.0.0-rc.1` comes before `2.0.0`. Versions below `1.0.0` make no promises.
+
+### Exit codes
+
+A program's exit code is how scripts and CI know what happened: **0** means success, anything else failure. A common convention is **1** for a failure while working and **2** for wrong usage. Errors and usage messages go to standard error, so standard output carries only results that another program can read.
+
+<Callout kind="cs">
+jlink plus jpackage is Java's version of a self-contained .NET publish: <code>dotnet publish --self-contained</code> with trimming is close to a jlink image, and an installer project wraps it like jpackage does. Semantic versioning works the same way for NuGet packages.
+</Callout>
+
+## <span class="sec-tag">The code</span>What a program knows about how it was shipped
+
+A program can find out what runtime it's on, how many modules that runtime has, and whether it was started from a JAR. Run on the website, it's a full JDK and not a JAR:
+
+<Run title="1. Where am I running?">
+
+```java
+import java.nio.file.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        Runtime.Version v = Runtime.version();
+        System.out.println("Java feature version: " + v.feature());
+        long modules = ModuleLayer.boot().modules().size();
+        System.out.println("modules in this runtime: " + (modules > 50 ? "more than 50, a full JDK" : modules + ", a trimmed runtime"));
+        System.out.println("has the compiler module: " + ModuleLayer.boot().findModule("java.compiler").isPresent());
+
+        var source = Main.class.getProtectionDomain().getCodeSource();
+        String where = source == null ? "unknown" : Path.of(source.getLocation().toURI()).getFileName().toString();
+        System.out.println("running from a JAR: " + where.endsWith(".jar"));
+        System.out.println("a version in the manifest: " + (Main.class.getPackage().getImplementationVersion() != null));
+    }
+}
+```
+
+```text
+Java feature version: 25
+modules in this runtime: more than 50, a full JDK
+has the compiler module: true
+running from a JAR: false
+a version in the manifest: false
+```
+
+</Run>
+
+Inside the jlink image built below, the same checks would show a trimmed runtime without the compiler module. A program can use this to print a helpful `--version`, or to fail early when a feature it needs is missing.
+
+Version numbers ordered by the rules of semantic versioning, and the bump for each kind of change:
+
+<Run title="2. Semantic versions">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Version(int major, int minor, int patch, String pre) implements Comparable<Version> {
+        static Version parse(String s) {
+            String[] mainAndPre = s.split("-", 2);
+            String[] n = mainAndPre[0].split("\\.");
+            if (n.length != 3) throw new IllegalArgumentException("not MAJOR.MINOR.PATCH: " + s);
+            return new Version(Integer.parseInt(n[0]), Integer.parseInt(n[1]), Integer.parseInt(n[2]),
+                    mainAndPre.length > 1 ? mainAndPre[1] : "");
+        }
+
+        public int compareTo(Version o) {
+            int c = Comparator.comparingInt(Version::major).thenComparingInt(Version::minor)
+                    .thenComparingInt(Version::patch).compare(this, o);
+            if (c != 0) return c;
+            if (pre.isEmpty() != o.pre.isEmpty()) return pre.isEmpty() ? 1 : -1;   // 2.0.0-rc.1 < 2.0.0
+            return pre.compareTo(o.pre);
+        }
+
+        Version bump(String kind) {
+            return switch (kind) {
+                case "major" -> new Version(major + 1, 0, 0, "");     // breaking change
+                case "minor" -> new Version(major, minor + 1, 0, "");  // new feature, still compatible
+                case "patch" -> new Version(major, minor, patch + 1, "");  // bug fix only
+                default -> throw new IllegalArgumentException(kind);
+            };
+        }
+
+        public String toString() { return major + "." + minor + "." + patch + (pre.isEmpty() ? "" : "-" + pre); }
+    }
+
+    public static void main(String[] args) {
+        Version v = Version.parse("1.2.0");
+        System.out.println(v + " -> fix a bug: " + v.bump("patch") + ", add an option: " + v.bump("minor")
+                + ", remove an option: " + v.bump("major"));
+
+        List<Version> all = new ArrayList<>();
+        for (String s : List.of("1.10.0", "1.2.0", "2.0.0", "2.0.0-rc.1", "1.9.3", "2.0.0-beta.2"))
+            all.add(Version.parse(s));
+        Collections.sort(all);
+        System.out.println("in order: " + all);
+        System.out.println("newest release: " + all.getLast());
+    }
+}
+```
+
+```text
+1.2.0 -> fix a bug: 1.2.1, add an option: 1.3.0, remove an option: 2.0.0
+in order: [1.2.0, 1.9.3, 1.10.0, 2.0.0-beta.2, 2.0.0-rc.1, 2.0.0]
+newest release: 2.0.0
+```
+
+</Run>
+
+As with Maven's version order, `1.10.0` is newer than `1.9.3`, and both release candidates come before `2.0.0` itself. (Pre-release labels are really compared part by part, so `rc.10` comes after `rc.2`; this program compares them as text, which is fine for these examples.)
+
+The tool shipped in this lesson, `tipcalc`, splits a bill and tip. It prints results to standard output, errors to standard error, and exits with 0, 1 or 2. Here it's run with the arguments `2400 10 4`:
+
+<Run title="3. A command-line tool with exit codes" args="2400 10 4">
+
+```java
+import java.util.Locale;
+
+public class Main {
+    static String version() {
+        String v = Main.class.getPackage().getImplementationVersion();          // from the JAR's manifest
+        if (v == null && Main.class.getModule().getDescriptor() != null)       // or from module-info, in a jlink image
+            v = Main.class.getModule().getDescriptor().rawVersion().orElse(null);
+        return v != null ? v : "dev";
+    }
+
+    public static void main(String[] args) {
+        if (args.length == 1 && args[0].equals("--version")) {
+            System.out.println("tipcalc " + version() + " on Java " + Runtime.version().feature());
+            return;
+        }
+        if (args.length != 3) {
+            System.err.println("usage: tipcalc <bill> <tip-percent> <people>");
+            System.exit(2);
+        }
+        try {
+            double bill = Double.parseDouble(args[0]);
+            int tip = Integer.parseInt(args[1]);
+            int people = Integer.parseInt(args[2]);
+            if (bill < 0 || tip < 0 || people < 1) throw new IllegalArgumentException("values must be positive");
+            double total = bill * (100 + tip) / 100;
+            System.out.printf(Locale.ROOT, "total %.2f, each of %d pays %.2f%n", total, people, total / people);
+        } catch (IllegalArgumentException e) {
+            System.err.println("tipcalc: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+}
+```
+
+```text
+total 2640.00, each of 4 pays 660.00
+```
+
+</Run>
+
+`Locale.ROOT` makes the decimal point a dot whatever the user's language settings, so scripts can read the output. The version comes from the JAR's manifest, or from the module descriptor when the program runs from a jlink image, and is "dev" when run straight from source as here.
+
+## <span class="sec-tag">The project</span>Ship a command-line tool as an installer and a container
+
+The project is the tool above in a module named `cafe.tips`, with this layout:
+
+```text
+tipcalc/
+  src/cafe.tips/module-info.java          module cafe.tips { }
+  src/cafe.tips/cafe/tips/Main.java       program 3, in package cafe.tips
+  manifest.txt                            Implementation-Version: 1.2.0
+```
+
+### 1. A JAR
+
+```shell
+$ javac -d out/cafe.tips $(find src -name "*.java")
+$ jar --create --file dist/tipcalc-1.2.0.jar --manifest manifest.txt \
+      --main-class cafe.tips.Main --module-version 1.2.0 -C out/cafe.tips .
+$ java -jar dist/tipcalc-1.2.0.jar 2400 10 4
+total 2640.00, each of 4 pays 660.00
+$ java -jar dist/tipcalc-1.2.0.jar --version
+tipcalc 1.2.0 on Java 25
+$ java -jar dist/tipcalc-1.2.0.jar 24 x 4; echo "exit $?"
+tipcalc: For input string: "x"
+exit 1
+$ java -jar dist/tipcalc-1.2.0.jar; echo "exit $?"
+usage: tipcalc <bill> <tip-percent> <people>
+exit 2
+```
+
+The JAR is 2.4 KB, and it runs anywhere Java 25 is installed.
+
+### 2. A runtime of its own
+
+```shell
+$ jdeps --print-module-deps dist/tipcalc-1.2.0.jar
+java.base
+$ jlink --module-path dist --add-modules cafe.tips \
+        --launcher tipcalc=cafe.tips/cafe.tips.Main \
+        --strip-debug --no-man-pages --no-header-files --compress zip-6 --output runtime
+$ du -sh runtime
+42M
+$ runtime/bin/tipcalc 2400 10 4
+total 2640.00, each of 4 pays 660.00
+$ runtime/bin/java --list-modules
+cafe.tips@1.2.0
+java.base@25.0.5.1
+```
+
+The JDK it was built from takes 330 MB on this machine; the runtime is 42 MB and holds exactly two modules, the tool's and `java.base`. The `--launcher` option made a `bin/tipcalc` script, so nobody has to type `java -m`. Copy the `runtime` folder to another Linux x64 machine without Java and it runs.
+
+### 3. A Linux installer
+
+`jpackage` turns the runtime into a `.deb` (it needs `fakeroot` and `dpkg-deb`, standard on Debian and Ubuntu):
+
+```shell
+$ jpackage --type deb --name tipcalc --app-version 1.2.0 --vendor "Bean to Bytecode" \
+           --runtime-image runtime --module cafe.tips/cafe.tips.Main --dest deb
+$ ls deb
+tipcalc_1.2.0_amd64.deb
+$ dpkg-deb --info deb/tipcalc_1.2.0_amd64.deb
+ Package: tipcalc
+ Version: 1.2.0
+ Section: misc
+ Maintainer: Bean to Bytecode <Unknown>
+ Priority: optional
+ Architecture: amd64
+ Provides: tipcalc
+ Description: tipcalc
+ Depends: libc6, libgcc-s1, libstdc++6, zlib1g
+ Installed-Size: 42452
+$ sudo dpkg -i deb/tipcalc_1.2.0_amd64.deb
+Unpacking tipcalc (1.2.0) ...
+Setting up tipcalc (1.2.0) ...
+$ /opt/tipcalc/bin/tipcalc 2400 10 4
+total 2640.00, each of 4 pays 660.00
+```
+
+The 20 MB package installs into `/opt/tipcalc` and can be removed with `dpkg -r tipcalc` like any other program. The same command with `--type msi` on Windows or `--type dmg` on macOS makes those installers; jpackage can only build for the operating system it runs on, which is one reason to build releases in CI on all three. Options such as `--icon`, `--description`, `--linux-shortcut` and `--win-menu` finish the job for desktop apps.
+
+### 4. A container image
+
+A multi-stage `Dockerfile` that compiles and links inside the build image and ships only the runtime:
+
+```dockerfile
+# stage 1: compile, package and build a small runtime, using a full JDK
+FROM eclipse-temurin:25-jdk-alpine AS build
+WORKDIR /src
+COPY src src
+COPY manifest.txt .
+RUN javac -d out/cafe.tips $(find src -name "*.java") \
+ && mkdir dist \
+ && jar --create --file dist/tipcalc.jar --manifest manifest.txt \
+        --main-class cafe.tips.Main --module-version 1.2.0 -C out/cafe.tips . \
+ && jlink --module-path dist --add-modules cafe.tips \
+        --launcher tipcalc=cafe.tips/cafe.tips.Main \
+        --strip-debug --no-man-pages --no-header-files --compress zip-6 --output /runtime
+
+# stage 2: only the runtime, on a tiny base image
+FROM alpine:3.22
+COPY --from=build /runtime /opt/tipcalc
+RUN adduser -D -H app
+USER app
+ENTRYPOINT ["/opt/tipcalc/bin/tipcalc"]
+```
+
+```shell
+$ docker build -t tipcalc:1.2.0 .
+...
+$ docker images
+tipcalc:jre    314MB
+tipcalc:1.2.0  78.7MB
+$ docker run --rm tipcalc:1.2.0 2400 10 4
+total 2640.00, each of 4 pays 660.00
+$ docker run --rm tipcalc:1.2.0; echo "exit $?"
+usage: tipcalc <bill> <tip-percent> <people>
+exit 2
+```
+
+For comparison, `tipcalc:jre` is the same JAR copied onto the official `eclipse-temurin:25-jre-alpine` image: four times the size, because it carries every JDK module. The exit code passes straight through `docker run`, so scripts and CI can use the container like any command. The JDK's Alpine images use musl instead of glibc, so the runtime is built on Alpine too; a runtime built on Ubuntu wouldn't run there.
+
+### 5. Build every change with GitHub Actions
+
+A workflow file at `.github/workflows/build.yml` makes GitHub build and test every push and pull request on Linux, Windows and macOS, and keep each installer:
+
+```yaml
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+      - name: Build and test
+        run: ./mvnw --batch-mode verify
+      - name: Make the installer
+        run: ./mvnw --batch-mode package -Pinstaller
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tipcalc-${{ matrix.os }}
+          path: target/installer/
+```
+
+This file wasn't run for this lesson, since it needs a GitHub repository; it assumes a Maven project whose `installer` profile runs jlink and jpackage (plugins such as `jpackage-maven-plugin` do this), and the action versions shown were current when it was written. A red cross on a pull request means a test failed on at least one system, before anyone merged it. A second workflow, triggered by pushing a tag such as `v1.2.0`, would attach the installers to a GitHub release.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does jlink produce?", o:["An installer","A trimmed Java runtime containing only the modules the program needs, plus the program","A fat JAR","A native executable without a JVM"], a:1, w:"jpackage wraps that runtime into an installer; native-image is GraalVM's tool for machine code."},
+{q:"How do you find which JDK modules a JAR uses?", o:["java --list-modules","jdeps --print-module-deps app.jar","jar --describe-module","Read the source"], a:1, w:"jdeps analyses the class files."},
+{q:"Your library goes from 1.4.2 to a version that removes a public method. Which version number?", o:["1.4.3","1.5.0","2.0.0","1.4.2-final"], a:2, w:"A breaking change needs a new major version."},
+{q:"Why use a multi-stage Dockerfile for a Java app?", o:["Docker requires it","To build with a full JDK and ship only the result, so the image is small and has no compiler or sources","To run faster","To use more CPUs"], a:1, w:"The build image is thrown away; only what you copy out ships."},
+{q:"A command-line tool was given a wrong argument. What should it do?", o:["Print the error to standard output and exit 0","Print a usage message to standard error and exit with a non-zero code, such as 2","Crash with a stack trace","Ask the user what they meant"], a:1, w:"Scripts check the exit code; standard output stays for real results."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Is the upgrade safe?
+
+Write a method that, given two versions `MAJOR.MINOR.PATCH`, says whether an upgrade is safe under semantic versioning, may break, or is a downgrade. Treat versions before 1.0.0 carefully: there, a new minor version may break.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Safe upgrades">
+
+```java
+import java.util.*;
+
+public class Main {
+    // under semantic versioning, an upgrade is safe when the major version stays the same and nothing goes backwards;
+    // before 1.0.0 anything may change, so only patch upgrades are treated as safe there
+    static String check(String from, String to) {
+        int[] a = Arrays.stream(from.split("\\.")).mapToInt(Integer::parseInt).toArray();
+        int[] b = Arrays.stream(to.split("\\.")).mapToInt(Integer::parseInt).toArray();
+        if (Arrays.compare(b, a) < 0) return "a downgrade";
+        if (a[0] != b[0]) return "may break: new major version";
+        if (a[0] == 0 && a[1] != b[1]) return "may break: 0.x minor versions can break";
+        return "safe";
+    }
+
+    public static void main(String[] args) {
+        String[][] upgrades = {{"1.2.0", "1.2.7"}, {"1.2.0", "1.9.0"}, {"1.9.0", "2.0.0"}, {"0.3.1", "0.3.4"}, {"0.3.1", "0.4.0"}, {"2.1.0", "2.0.5"}};
+        for (String[] u : upgrades) System.out.println(u[0] + " -> " + u[1] + ": " + check(u[0], u[1]));
+    }
+}
+```
+
+```text
+1.2.0 -> 1.2.7: safe
+1.2.0 -> 1.9.0: safe
+1.9.0 -> 2.0.0: may break: new major version
+0.3.1 -> 0.3.4: safe
+0.3.1 -> 0.4.0: may break: 0.x minor versions can break
+2.1.0 -> 2.0.5: a downgrade
+```
+
+</Run>
+
+`Arrays.compare` compares two int arrays element by element, exactly the order version numbers need. Tools such as Dependabot and Renovate use these rules to decide which dependency updates they can propose with confidence.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The next version from commit messages
+
+The Conventional Commits style starts each commit message with a type: `fix:` for bug fixes, `feat:` for features, and a `!` after the type for a breaking change. Write `nextVersion(current, commits)` that returns the version the next release should have.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Next version">
+
+```java
+import java.util.*;
+
+public class Main {
+    // Conventional Commits: "fix: ..." is a patch, "feat: ..." a minor change, a "!" or "BREAKING CHANGE" a major one
+    static String nextVersion(String current, List<String> commits) {
+        int[] v = Arrays.stream(current.split("\\.")).mapToInt(Integer::parseInt).toArray();
+        int level = 0;                                     // 0 nothing, 1 patch, 2 minor, 3 major
+        for (String c : commits) {
+            String type = c.contains(":") ? c.substring(0, c.indexOf(':')) : "";
+            if (type.endsWith("!") || c.contains("BREAKING CHANGE")) level = Math.max(level, 3);
+            else if (type.startsWith("feat")) level = Math.max(level, 2);
+            else if (type.startsWith("fix")) level = Math.max(level, 1);
+        }
+        return switch (level) {
+            case 3 -> (v[0] + 1) + ".0.0";
+            case 2 -> v[0] + "." + (v[1] + 1) + ".0";
+            case 1 -> v[0] + "." + v[1] + "." + (v[2] + 1);
+            default -> current + " (no release needed)";
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(nextVersion("1.2.0", List.of("fix: round the tip down", "docs: explain arguments")));
+        System.out.println(nextVersion("1.2.0", List.of("feat: add --currency", "fix: typo in usage")));
+        System.out.println(nextVersion("1.2.0", List.of("feat!: people is now the first argument")));
+        System.out.println(nextVersion("1.2.0", List.of("chore: update the build", "test: more cases")));
+    }
+}
+```
+
+```text
+1.2.1
+1.3.0
+2.0.0
+1.2.0 (no release needed)
+```
+
+</Run>
+
+The largest change wins: one feature among many fixes makes a minor release. Release tools such as semantic-release read commit messages exactly like this to choose the version and write the changelog, which is why teams that adopt them are strict about commit message format.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A --help option
+
+Add `--help` (and `-h`) to `tipcalc`. Help that the user asked for is not an error: print it to standard output and exit with 0. Run it with `--help`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="tipcalc --help" args="--help">
+
+```java
+import java.util.Locale;
+
+public class Main {
+    static String version() {
+        String v = Main.class.getPackage().getImplementationVersion();          // from the JAR's manifest
+        if (v == null && Main.class.getModule().getDescriptor() != null)       // or from module-info, in a jlink image
+            v = Main.class.getModule().getDescriptor().rawVersion().orElse(null);
+        return v != null ? v : "dev";
+    }
+
+    public static void main(String[] args) {
+        if (args.length == 1 && (args[0].equals("--help") || args[0].equals("-h"))) {
+            System.out.println("usage: tipcalc <bill> <tip-percent> <people>");
+            System.out.println("  splits a bill and tip between people, for example: tipcalc 2400 10 4");
+            System.out.println("  --version   print the version and exit");
+            return;                                          // asked for help: success, exit code 0
+        }
+        if (args.length == 1 && args[0].equals("--version")) {
+            System.out.println("tipcalc " + version() + " on Java " + Runtime.version().feature());
+            return;
+        }
+        if (args.length != 3) {
+            System.err.println("usage: tipcalc <bill> <tip-percent> <people>");
+            System.exit(2);
+        }
+        try {
+            double bill = Double.parseDouble(args[0]);
+            int tip = Integer.parseInt(args[1]);
+            int people = Integer.parseInt(args[2]);
+            if (bill < 0 || tip < 0 || people < 1) throw new IllegalArgumentException("values must be positive");
+            double total = bill * (100 + tip) / 100;
+            System.out.printf(Locale.ROOT, "total %.2f, each of %d pays %.2f%n", total, people, total / people);
+        } catch (IllegalArgumentException e) {
+            System.err.println("tipcalc: " + e.getMessage());
+            System.exit(1);
+        }
+    }
+}
+```
+
+```text
+usage: tipcalc <bill> <tip-percent> <people>
+  splits a bill and tip between people, for example: tipcalc 2400 10 4
+  --version   print the version and exit
+```
+
+</Run>
+
+The difference from the usage message on a bad call is deliberate: there the user made a mistake, so the message goes to standard error with exit code 2. Here they asked, so it's a normal result. Libraries such as picocli generate help, version and error handling for larger tools.
+
+</details>
+</div>
