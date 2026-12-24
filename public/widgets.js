@@ -36,7 +36,7 @@ function runner(el){
   let out=blocks[1];
   if(out){out.classList.add('out');$('.copy',out)?.remove();const lg=$('.lang',out);if(lg)lg.textContent='Output';else{const t=document.createElement('span');t.className='lang';t.textContent='Output';out.appendChild(t)}}
   else{out=document.createElement('div');out.className='cb out';out.innerHTML='<pre class="astro-code"><code></code></pre><span class="lang">Output</span>';blocks[0].after(out)}
-  if(el.dataset.norun){const n=document.createElement('p');n.className='run-b rs';n.textContent='Run this one on your own computer: it uses files, the network or the machine in ways a shared online runner doesn\'t allow. The output shown is from a real run.';blocks[0].after(n);return}
+  if(el.dataset.norun){const n=document.createElement('p');n.className='run-b rs';n.textContent=el.dataset.lib?'Run this one on your own computer: it needs '+el.dataset.lib+', which the online runner doesn\'t have. The output shown is from a real run with it on the classpath.':'Run this one on your own computer: it uses files, the network or the machine in ways a shared online runner doesn\'t allow. The output shown is from a real run.';blocks[0].after(n);return}
   const outCode=$('code',out)||$('pre',out);
   const bar=document.createElement('div');bar.className='run-b';
   bar.innerHTML='<button type="button" class="btn pri rb">Run it</button><button type="button" class="btn eb">Edit</button><button type="button" class="btn xb" hidden>Reset</button><a class="ce" target="_blank" rel="noopener">Open in Compiler Explorer ↗</a><span class="rs" aria-live="polite"></span>';

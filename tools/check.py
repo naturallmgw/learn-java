@@ -11,7 +11,7 @@ the word public is dropped from top-level types, the file is saved as example.ja
 the class with public static void main(String[]) is found with javap and run. "example.java" in the output
 becomes "Main.java", as on the site.
 Props read here: stdin ("\\n" between lines), args (space separated), check ("skip" to only compile,
-"local" to run here although the site shows no Run button, "nowarn" to allow javac warnings, "error" for a program that must fail to compile: its output fence holds javac's messages).
+"local" to run here although the site shows no Run button, lib="h2,junit" adds tools/lib/<name>/*.jar to the classpath (the site then shows no Run button), "nowarn" to allow javac warnings, "error" for a program that must fail to compile: its output fence holds javac's messages).
 Also checks figures, quiz answers, braces in callouts and captions, and counts exercises and solutions.
 """
 import json, os, re, subprocess, sys, tempfile, pathlib, concurrent.futures as cf
@@ -41,10 +41,12 @@ def main_class(d):
 def run_one(code, props):
     """Returns (error or None, output text or None, exit code)."""
     chk = props.get('check', '')
+    libs = [str(j) for n in props.get('lib', '').split(',') if n for j in sorted((ROOT / 'tools/lib' / n.strip()).glob('*.jar'))]
     with tempfile.TemporaryDirectory() as d:
+        cp = os.pathsep.join([d] + libs)
         src = os.path.join(d, 'example.java')
         open(src, 'w').write(PUB.sub(r'\1', code) + '\n')
-        r = subprocess.run([f'{JDK}/javac', '-Xlint:all', '-Xlint:-serial', '-d', d, src], capture_output=True, text=True, cwd=d, env=ENV)
+        r = subprocess.run([f'{JDK}/javac', '-Xlint:all', '-Xlint:-serial', '-cp', cp, '-d', d, src], capture_output=True, text=True, cwd=d, env=ENV)
         msgs = (r.stdout + r.stderr).replace(src, 'Main.java').strip()
         if r.returncode:
             if 'error' in chk: return (None, msgs, 1)
@@ -56,7 +58,7 @@ def run_one(code, props):
         if chk.startswith('skip'):
             return (None, None, 0)
         try:
-            p = subprocess.run([f'{JDK}/java', '-Xshare:auto', '-cp', d, main_class(d)] + props.get('args', '').split(),
+            p = subprocess.run([f'{JDK}/java', '-Xshare:auto', '-cp', cp, main_class(d)] + props.get('args', '').split(),
                                input=props.get('stdin', '').replace('\\n', '\n'), capture_output=True, text=True, timeout=120, cwd=d, env=ENV)
         except subprocess.TimeoutExpired:
             return ('timed out', None, 0)

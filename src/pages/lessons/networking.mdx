@@ -4,7 +4,7 @@ title: "Networking: sockets and HTTP"
 track: a
 module: a6
 meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
-lede: "Every web request, chat message and database query is two programs exchanging bytes over a network. You'll learn what addresses, ports and connections are, parse URIs, write a TCP echo server and client with ServerSocket and Socket, send a UDP datagram, speak raw HTTP by hand, then use the JDK's HttpServer and HttpClient. The project is a small JSON menu API with a client that tests it. Every program talks to itself over the loopback address, so it runs anywhere."
+lede: "Every web request, chat message and database query is two programs exchanging bytes over a network. You'll learn what addresses, ports and connections are, parse URIs, write a TCP echo server and client with ServerSocket and Socket, send a UDP datagram, speak raw HTTP by hand, then use the JDK's HttpServer and HttpClient. The project is a small JSON menu API with a client that tests it. Every program talks to itself over the loopback address. The online runner doesn't allow programs to open sockets, so apart from the first one these run on your own computer; the outputs shown are from real runs."
 next:
   href: lessons/what-the-jvm-is/
   label: "Next: What the JVM actually is"
@@ -143,9 +143,9 @@ invalid  Illegal character in authority at index 11: https://bad host/
 
 </Run>
 
-A TCP echo server and client in one program. The server listens on port 0 (any free port), handles each connection on a virtual thread, and sends every line back in capitals. The protocol is "one message per line":
+From here on the programs open sockets, which the online runner doesn't allow, so run them on your own computer with <code>java Main.java</code>. A TCP echo server and client in one program. The server listens on port 0 (any free port), handles each connection on a virtual thread, and sends every line back in capitals. The protocol is "one message per line":
 
-<Run title="2. TCP echo server and client">
+<Run title="2. TCP echo server and client" check="local">
 
 ```java
 import java.io.*;
@@ -213,7 +213,7 @@ after bye, readLine() gives null
 
 TCP has no message boundaries. Two writes can arrive as one read, or one write as two reads. Here a sender writes three tiny messages with no separator, and the receiver can't tell where they end:
 
-<Run title="3. A stream, not messages">
+<Run title="3. A stream, not messages" check="local">
 
 ```java
 import java.io.*;
@@ -266,7 +266,7 @@ Every protocol frames its messages somehow: a newline (chat, SMTP), a length pre
 
 UDP sends separate packets with no connection. Each `receive` gets exactly one packet, so boundaries are kept, but nothing guarantees delivery:
 
-<Run title="4. UDP datagrams">
+<Run title="4. UDP datagrams" check="local">
 
 ```java
 import java.net.*;
@@ -312,7 +312,7 @@ On the loopback address packets don't get lost; across a real network some will,
 
 HTTP is only text. Here's a GET written by hand over a plain socket, to the JDK's built-in server:
 
-<Run title="5. HTTP by hand">
+<Run title="5. HTTP by hand" check="local">
 
 ```java
 import com.sun.net.httpserver.HttpServer;
@@ -367,7 +367,7 @@ Lines end with `\r\n` in HTTP, and the empty line separates headers from body. `
 
 The real way: `HttpClient` for requests, with timeouts, headers and status codes handled for you.
 
-<Run title="6. HttpClient: GET, POST and errors">
+<Run title="6. HttpClient: GET, POST and errors" check="local">
 
 ```java
 import com.sun.net.httpserver.*;
@@ -453,7 +453,7 @@ Two things surprise people. `send` returns normally for a 404 or a 500: an HTTP 
 
 To fetch several URLs at once, `sendAsync` returns a `CompletableFuture`, or you can call `send` from virtual threads; both work well. Here's `sendAsync`:
 
-<Run title="7. Three requests at once with sendAsync">
+<Run title="7. Three requests at once with sendAsync" check="local">
 
 ```java
 import com.sun.net.httpserver.HttpServer;
@@ -506,7 +506,7 @@ three 200 ms calls together, not 600 ms in a row: true
 </Run>
 
 <Callout kind="warn">
-These programs only ever talk to <code>127.0.0.1</code>, so they run in the browser sandbox. On your own machine the same code reaches the internet: change the URI to <code>https://example.com</code> and it works, with TLS handled by <code>HttpClient</code>. Never trust what comes back from a network: check the status, limit the size you read, and validate the body before you use it.
+The online Run button can't open sockets (the shared runner blocks networking for safety), so the programs from here on show a note instead and their output comes from a real run. Paste any of them into a file called <code>Main.java</code> and run <code>java Main.java</code>: they only talk to <code>127.0.0.1</code>, so they work on any computer. Change a URI to <code>https://example.com</code> and the same <code>HttpClient</code> code reaches the internet, with TLS handled for you. Never trust what comes back from a network: check the status, limit the size you read, and validate the body before you use it.
 </Callout>
 
 <Callout kind="core">
@@ -517,7 +517,7 @@ A socket is a handle the operating system gives your process. The OS kernel keep
 
 Build a small HTTP API for the café: `GET /menu` lists drinks, `GET /menu/{name}` gets one, `POST /orders` places an order and returns its id, and anything else returns a JSON error with the right status code. Then a client exercises every route and checks the answers, like an automated test.
 
-<Run title="8. Menu API">
+<Run title="8. Menu API" check="local">
 
 ```java
 import com.sun.net.httpserver.*;
@@ -665,7 +665,7 @@ Write a TCP server that reads lines like `add 3 4` or `mul 6 7` and replies with
 <details>
 <summary>Show a solution</summary>
 
-<Run title="Calculator server">
+<Run title="Calculator server" check="local">
 
 ```java
 import java.io.*;
@@ -735,7 +735,7 @@ Add a route `/convert?cents=450&currency=BDT` to an `HttpServer` that replies wi
 <details>
 <summary>Show a solution</summary>
 
-<Run title="Query parameters">
+<Run title="Query parameters" check="local">
 
 ```java
 import com.sun.net.httpserver.*;
@@ -812,7 +812,7 @@ Write a TCP server that keeps a list of connected clients and sends every line i
 <details>
 <summary>Show a solution</summary>
 
-<Run title="Chat relay">
+<Run title="Chat relay" check="local">
 
 ```java
 import java.io.*;

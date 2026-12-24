@@ -56,7 +56,7 @@ export const T = [
 ['a3','Executors and CompletableFuture','a','ExecutorService and thread pools, Callable and Future, invokeAll, shutting down cleanly, CompletableFuture: thenApply, thenCompose, allOf, exceptionally','A downloader that fetches pages at once and combines results','executors-and-futures'],
 ['a4','Virtual threads and structured concurrency','a','Platform vs virtual threads, Executors.newVirtualThreadPerTaskExecutor, why blocking is cheap again, pinning, scoped values, structured concurrency','Ten thousand simulated requests on virtual threads','virtual-threads'],
 ['a5','Concurrent collections and atomics','a','ConcurrentHashMap, CopyOnWriteArrayList, BlockingQueue, producer and consumer, AtomicInteger and LongAdder, CountDownLatch and Semaphore','A producer and consumer pipeline','concurrent-collections'],
-['a6','Networking and HTTP','a','Sockets and ServerSocket, a tiny echo server, java.net.http.HttpClient, sync and async requests, JSON as text, the built-in HTTP server','A chat server and a client that talks to it','networking'],
+['a6','Networking and HTTP','a','Sockets and ServerSocket, a tiny echo server, java.net.http.HttpClient, sync and async requests, JSON as text, the built-in HTTP server','A JSON menu API and a client that tests every route','networking'],
 ['a7','Databases with JDBC','i','JDBC drivers and connections, Statement vs PreparedStatement, SQL injection, ResultSet, transactions, connection pools, mapping rows to records','A high-score table stored in SQLite','jdbc'],
 ['a8','Design patterns in Java','a','Builder, factory, strategy, observer, decorator, singleton and its problems, dependency injection by hand, SOLID in practice','Refactor a tangled program with five patterns','design-patterns']]},
 

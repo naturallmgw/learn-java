@@ -16,10 +16,13 @@
 // top-level classes in the same file. The Run button compiles and runs it on Compiler Explorer (JDK 25).
 // args: command-line arguments, space separated. stdin: text fed to System.in (\n between lines). check: "skip" (only compile; output is from a real local run),
 // "local" (compile and run here, but the site shows no Run button, for programs that use files, the network or many threads).
+// lib: libraries the program needs (h2, junit, mockito, slf4j); the site then shows no Run button and names them.
 // tools/check.py compiles and runs every Run block with JDK 25 and compares the output.
-const { title, stdin = '', check = '', args = '' } = Astro.props;
+const { title, stdin = '', check = '', args = '', lib = '' } = Astro.props;
+const libs = { h2: 'the H2 database', junit: 'JUnit', mockito: 'Mockito and JUnit', slf4j: 'SLF4J and Logback' };
+const libName = lib ? lib.split(',').map(n => libs[n.trim()] || n.trim()).join(' and ') : '';
 ---
-<div class="run" data-stdin={stdin} data-args={args || undefined} data-norun={check.includes('local') ? '1' : undefined}>
+<div class="run" data-stdin={stdin} data-args={args || undefined} data-norun={check.includes('local') || lib ? '1' : undefined} data-lib={libName || undefined}>
   <div class="run-h"><span class="run-t">{title}</span><span class="run-l">Java 25</span></div>
   <slot />
 </div>
