@@ -1,0 +1,999 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "What javac writes for you"
+track: k
+module: k7
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Much of Java is syntax sugar: features the compiler turns into plainer code before the JVM ever sees them. You'll look inside class files to see what an enhanced for loop, string concatenation, a switch on strings, an enum, a record, a lambda, an inner class, autoboxing, varargs and try-with-resources really become, and why some of them use invokedynamic. The project lists every member javac added to a handful of classes and explains each one."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Sugar in, plain bytecode out
+
+<Fig name="k7-javac" wide caption="Many Java features exist only in the source language. javac <b>desugars</b> them into ordinary method calls, fields and jumps, sometimes adding whole methods and fields you never wrote. A few features hand the work to the JVM at run time through <b>invokedynamic</b>." />
+
+Three ideas carry this lesson:
+
+1. **The JVM knows much less than the language.** There's no `for-each`, no `enum`, no `record`, no inner class and no lambda in bytecode. There are classes, fields, methods, jumps and calls; javac builds everything else out of those.
+2. **Generated members are marked.** Members the compiler adds that don't appear in your source are flagged `SYNTHETIC` (or `BRIDGE`, or `MANDATED`), so tools and reflection can tell them apart from yours.
+3. **invokedynamic lets the library decide later.** String concatenation, lambdas, record methods and pattern-matching switches compile to an `invokedynamic` call that asks a bootstrap method in the JDK to build the code on first use. The JDK can improve those strategies without anyone recompiling.
+
+## <span class="sec-tag">The theory</span>What each feature becomes
+
+| You write | javac produces |
+|---|---|
+| `for (T x : array)` | an index loop over a hidden copy of the array reference |
+| `for (T x : iterable)` | `iterator()`, then `hasNext()` / `next()` and a `checkcast` |
+| `"a" + b + c` | `invokedynamic makeConcatWithConstants` with a recipe string (since Java 9) |
+| `switch` on a `String` | a switch on `hashCode()`, then `equals` to confirm, then a second switch on a position |
+| `enum Size { S, M }` | a `final` class extending `Enum`, a static field per constant, a hidden `$VALUES` array, `values()` and `valueOf(String)`, and constructors with two extra parameters (name and ordinal) |
+| `record Cup(int ml)` | a `final` class extending `Record`, `private final` fields, the canonical constructor, accessors, and `toString`/`equals`/`hashCode` via `invokedynamic` |
+| a lambda | a `private static` (or instance) method `lambda$name$n` plus `invokedynamic` to `LambdaMetafactory` |
+| an inner (non-static) class | a separate class file `Outer$Inner` with an extra constructor parameter for the outer object, kept in a `final` field `this$0` if the class uses it |
+| autoboxing | `Integer.valueOf(...)` and `intValue()` calls |
+| varargs `m("a", "b")` | `m(new String[] {"a", "b"})` |
+| try-with-resources | the body, then `close()`, with `addSuppressed` if `close` also throws |
+| a generic override such as `compareTo(Cup)` | a **bridge method** `compareTo(Object)` that casts and calls yours |
+| `assert x > 0` | a static field `$assertionsDisabled` and a jump around the check |
+| a `sealed` interface | a `PermittedSubclasses` attribute listing the allowed types |
+
+### Why invokedynamic
+
+Before Java 9, `"a" + b` compiled to a `new StringBuilder().append("a").append(b).toString()` chain, baked into every class file. Since Java 9 javac emits one `invokedynamic` with a recipe such as `"a\u0001"`, and the JDK's `StringConcatFactory` decides at run time how to build the string. When the JDK found faster strategies, every program got them without recompiling. Lambdas work the same way: `LambdaMetafactory` creates a class implementing the functional interface the first time the line runs, so the class file contains no extra class per lambda (unlike anonymous classes, which get one each).
+
+### Nest-based access
+
+A nested class can use its outer class's private members. Before Java 11, javac made that work by adding synthetic `access$000` methods; since Java 11 the class file records a **nest** (`NestHost` and `NestMembers` attributes), and the JVM allows private access within a nest directly. If you see `access$000` in a stack trace, the code was compiled for an old Java.
+
+<Callout kind="cs">
+The C# compiler lowers features in much the same way: <code>foreach</code> becomes <code>GetEnumerator</code>/<code>MoveNext</code>, lambdas become methods on compiler-generated closure classes, and <code>async</code> methods become state machines. C# has no equivalent of invokedynamic; its generated code is fixed at compile time.
+</Callout>
+
+## <span class="sec-tag">The code</span>Looking for the sugar
+
+The `dis` helper from the bytecode lesson prints a method's instructions; `members` lists everything in a class file with its flags, so generated members stand out.
+
+The enhanced `for` on an array and on a list:
+
+<Run title="1. for-each, two ways">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static int sumArray(int[] cups) {
+        int total = 0;
+        for (int c : cups) total += c;
+        return total;
+    }
+
+    static int sumList(List<Integer> cups) {
+        int total = 0;
+        for (int c : cups) total += c;
+        return total;
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.print("sumArray:\n" + dis(Main.class, "sumArray"));
+        System.out.print("sumList:\n" + dis(Main.class, "sumList"));
+        System.out.println(sumArray(new int[] {1, 2, 3}) + " " + sumList(List.of(4, 5, 6)));
+    }
+}
+```
+
+```text
+sumArray:
+   0: iconst_0
+   1: istore_1
+   2: aload_0
+   3: astore_2
+   4: aload_2
+   5: arraylength
+   6: istore_3
+   7: iconst_0
+   8: istore 4
+  10: iload 4
+  12: iload_3
+  13: if_icmpge 33
+  16: aload_2
+  17: iload 4
+  19: iaload
+  20: istore 5
+  22: iload_1
+  23: iload 5
+  25: iadd
+  26: istore_1
+  27: iinc 4, 1
+  30: goto 10
+  33: iload_1
+  34: ireturn
+sumList:
+   0: iconst_0
+   1: istore_1
+   2: aload_0
+   3: invokeinterface java/util/List.iterator()Ljava/util/Iterator;
+   8: astore_2
+   9: aload_2
+  10: invokeinterface java/util/Iterator.hasNext()Z
+  15: ifeq 38
+  18: aload_2
+  19: invokeinterface java/util/Iterator.next()Ljava/lang/Object;
+  24: checkcast java/lang/Integer
+  27: invokevirtual java/lang/Integer.intValue()I
+  30: istore_3
+  31: iload_1
+  32: iload_3
+  33: iadd
+  34: istore_1
+  35: goto 9
+  38: iload_1
+  39: ireturn
+6 15
+```
+
+</Run>
+
+Over an array, javac writes an index loop: it copies the array reference into a hidden local (slot 2), its length into another (slot 3), and counts with `iinc`. Over a `List`, it calls `iterator()`, loops on `hasNext()`, and each `next()` returns an `Object` that is cast to `Integer` and unboxed with `intValue()`. Generics are gone: the `checkcast` is where they come back.
+
+String concatenation and a `switch` on strings:
+
+<Run title="2. String + and switch on String">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static String receipt(String name, int cents, boolean hot) {
+        return "For " + name + ": " + cents / 100 + "." + cents % 100 + (hot ? " (hot)" : "");
+    }
+
+    static int ml(String size) {
+        switch (size) {
+            case "small": return 250;
+            case "medium": return 350;
+            case "large": return 450;
+            default: return 0;
+        }
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("receipt's calls:");
+        dis(Main.class, "receipt").lines().filter(l -> l.contains("invoke")).forEach(System.out::println);
+        System.out.println("ml's calls and switches:");
+        dis(Main.class, "ml").lines().filter(l -> l.contains("invoke") || l.contains("switch")).forEach(System.out::println);
+        System.out.println(receipt("Ana", 450, true) + " / " + ml("medium"));
+        System.out.println("hash codes: small=" + "small".hashCode() + " medium=" + "medium".hashCode() + " large=" + "large".hashCode());
+    }
+}
+```
+
+```text
+receipt's calls:
+  20: invokedynamic makeConcatWithConstants(Ljava/lang/String;IILjava/lang/String;)Ljava/lang/String;
+ml's calls and switches:
+   5: invokevirtual java/lang/String.hashCode()I
+   8: lookupswitch
+  47: invokevirtual java/lang/String.equals(Ljava/lang/Object;)Z
+  61: invokevirtual java/lang/String.equals(Ljava/lang/Object;)Z
+  75: invokevirtual java/lang/String.equals(Ljava/lang/Object;)Z
+  84: tableswitch
+For Ana: 4.50 (hot) / 350
+hash codes: small=109548807 medium=-1078030475 large=102742843
+```
+
+</Run>
+
+The whole receipt, with its four values, is one `invokedynamic` call; the constant parts live in a recipe string in the constant pool. The `switch` compiles to two switches: the first jumps on `hashCode()` and confirms with `equals` (two different strings can share a hash code), setting a hidden position variable; the second, a `tableswitch` on that position, runs your case. That's why a `switch` on strings is fast even with many cases.
+
+An enum is an ordinary class with some generated parts. Listing its members shows them:
+
+<Run title="3. Inside an enum">
+
+```java
+import java.lang.classfile.*;
+
+public class Main {
+    enum Size {
+        SMALL(250), MEDIUM(350), LARGE(450);
+        final int ml;
+        Size(int ml) { this.ml = ml; }
+    }
+
+    static void members(Class<?> c) throws Exception {
+        byte[] b;
+        try (var in = c.getResourceAsStream("/" + c.getName().replace('.', '/') + ".class")) { b = in.readAllBytes(); }
+        ClassModel cm = ClassFile.of().parse(b);
+        System.out.println(cm.thisClass().asInternalName() + " extends " + cm.superclass().orElseThrow().asInternalName() + " " + cm.flags().flags());
+        cm.fields().forEach(f -> System.out.printf("  field  %-8s %-14s %s%n", f.fieldName(), f.fieldType(), f.flags().flags()));
+        cm.methods().forEach(m -> System.out.printf("  method %-8s %-30s %s%n", m.methodName(), m.methodType(), m.flags().flags()));
+    }
+
+    public static void main(String[] args) throws Exception {
+        members(Size.class);
+        System.out.println(Size.valueOf("LARGE").ml + "ml, ordinal " + Size.LARGE.ordinal() + ", values " + java.util.Arrays.toString(Size.values()));
+    }
+}
+```
+
+```text
+Main$Size extends java/lang/Enum [FINAL, SUPER, ENUM]
+  field  SMALL    LMain$Size;    [PUBLIC, STATIC, FINAL, ENUM]
+  field  MEDIUM   LMain$Size;    [PUBLIC, STATIC, FINAL, ENUM]
+  field  LARGE    LMain$Size;    [PUBLIC, STATIC, FINAL, ENUM]
+  field  ml       I              [FINAL]
+  field  $VALUES  [LMain$Size;   [PRIVATE, STATIC, FINAL, SYNTHETIC]
+  method values   ()[LMain$Size;                 [PUBLIC, STATIC]
+  method valueOf  (Ljava/lang/String;)LMain$Size; [PUBLIC, STATIC]
+  method <init>   (Ljava/lang/String;II)V        [PRIVATE]
+  method $values  ()[LMain$Size;                 [PRIVATE, STATIC, SYNTHETIC]
+  method <clinit> ()V                            [STATIC]
+450ml, ordinal 2, values [SMALL, MEDIUM, LARGE]
+```
+
+</Run>
+
+You wrote three constants, a field and a constructor. javac added: `final` and `ENUM` flags on the class and `extends Enum`; a `public static final` field per constant; the `SYNTHETIC` array `$VALUES`; `values()`, which returns a copy of it (so callers can't change it); `valueOf(String)`; a synthetic helper `$values()` that builds the array; and `<clinit>`, which creates the three objects. Notice the constructor's descriptor: `(Ljava/lang/String;II)V`. The JVM passes the constant's name and ordinal ahead of your `ml` parameter, because `Enum`'s own constructor needs them.
+
+Records: the fields, constructor and accessors are ordinary code, but `toString`, `equals` and `hashCode` are `invokedynamic`:
+
+<Run title="4. Inside a record">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    record Cup(String drink, int ml) {}
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (String m : List.of("drink", "toString", "equals", "hashCode"))
+            System.out.print(m + ":\n" + dis(Cup.class, m));
+        Cup a = new Cup("latte", 350), b = new Cup("latte", 350);
+        System.out.println(a + " equals " + b + ": " + a.equals(b) + ", same hash: " + (a.hashCode() == b.hashCode()));
+        System.out.println("record components: " + Arrays.toString(Cup.class.getRecordComponents()));
+    }
+}
+```
+
+```text
+drink:
+   0: aload_0
+   1: getfield Main$Cup.drink Ljava/lang/String;
+   4: areturn
+toString:
+   0: aload_0
+   1: invokedynamic toString(LMain$Cup;)Ljava/lang/String;
+   6: areturn
+equals:
+   0: aload_0
+   1: aload_1
+   2: invokedynamic equals(LMain$Cup;Ljava/lang/Object;)Z
+   7: ireturn
+hashCode:
+   0: aload_0
+   1: invokedynamic hashCode(LMain$Cup;)I
+   6: ireturn
+Cup[drink=latte, ml=350] equals Cup[drink=latte, ml=350]: true, same hash: true
+record components: [java.lang.String drink, int ml]
+```
+
+</Run>
+
+`drink()` is a plain field read. The other three each load `this` (and the other object, for `equals`) and make one `invokedynamic` call; its bootstrap method, `ObjectMethods.bootstrap`, builds the implementation from the list of components when the method first runs. Records also carry a `Record` attribute naming their components, which is what `getRecordComponents()` reads, and what serialization and pattern matching rely on.
+
+Lambdas, anonymous classes and inner classes compile very differently:
+
+<Run title="5. Lambdas, anonymous and inner classes">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    int tip = 50;
+
+    class Waiter {                                   // inner class: belongs to a Main object
+        int serve(int cents) { return cents + tip; }
+    }
+
+    IntUnaryOperator withTip() { return c -> c + tip; }                 // captures this
+    static IntUnaryOperator discount(int off) { return c -> c - off; }  // captures a local
+    static IntUnaryOperator anonymous() {
+        return new IntUnaryOperator() { public int applyAsInt(int c) { return c * 2; } };
+    }
+
+    static void members(Class<?> c) throws Exception {
+        byte[] b;
+        try (var in = c.getResourceAsStream("/" + c.getName().replace('.', '/') + ".class")) { b = in.readAllBytes(); }
+        ClassModel cm = ClassFile.of().parse(b);
+        System.out.println(cm.thisClass().asInternalName() + ":");
+        cm.fields().forEach(f -> System.out.printf("  field  %-12s %-8s %s%n", f.fieldName(), f.fieldType(), f.flags().flags()));
+        cm.methods().forEach(m -> System.out.printf("  method %-20s %-30s %s%n", m.methodName(), m.methodType(), m.flags().flags()));
+    }
+
+    public static void main(String[] args) throws Exception {
+        members(Main.class);
+        members(Waiter.class);
+        members(anonymous().getClass());
+        Main m = new Main();
+        System.out.println(m.new Waiter().serve(300) + " " + m.withTip().applyAsInt(300) + " " + discount(20).applyAsInt(300) + " " + anonymous().applyAsInt(300));
+        System.out.println("a lambda's class is made at run time: " + discount(1).getClass().isHidden());
+    }
+}
+```
+
+```text
+Main:
+  field  tip          I        []
+  method <init>               ()V                            []
+  method withTip              ()Ljava/util/function/IntUnaryOperator; []
+  method discount             (I)Ljava/util/function/IntUnaryOperator; [STATIC]
+  method anonymous            ()Ljava/util/function/IntUnaryOperator; [STATIC]
+  method members              (Ljava/lang/Class;)V           [STATIC]
+  method main                 ([Ljava/lang/String;)V         [PUBLIC, STATIC]
+  method lambda$members$1     (Ljava/lang/classfile/MethodModel;)V [PRIVATE, STATIC, SYNTHETIC]
+  method lambda$members$0     (Ljava/lang/classfile/FieldModel;)V [PRIVATE, STATIC, SYNTHETIC]
+  method lambda$discount$0    (II)I                          [PRIVATE, STATIC, SYNTHETIC]
+  method lambda$withTip$0     (I)I                           [PRIVATE, SYNTHETIC]
+Main$Waiter:
+  field  this$0       LMain;   [FINAL, SYNTHETIC]
+  method <init>               (LMain;)V                      []
+  method serve                (I)I                           []
+Main$1:
+  method <init>               ()V                            []
+  method applyAsInt           (I)I                           [PUBLIC]
+350 350 280 600
+a lambda's class is made at run time: true
+```
+
+</Run>
+
+In `Main`, each lambda became a `private` `SYNTHETIC` method: `lambda$withTip$0(I)I` is an instance method because it uses `tip`; `lambda$discount$0(II)I` is `static` and takes the captured `off` as an extra first parameter. (The two lambdas in `members` got methods too.) No class file exists for them; the JVM makes a hidden class at run time. The anonymous class, by contrast, is a real class file, `Main$1`. The inner class `Main$Waiter` got a `final SYNTHETIC` field `this$0` holding its `Main`, and a constructor that takes it, which is why `m.new Waiter()` needs a `Main` object, and why an inner object keeps its outer object alive.
+
+Boxing, varargs, try-with-resources and assertions, all inside one class:
+
+<Run title="6. Boxing, varargs, try-with-resources">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static class Till implements AutoCloseable {
+        public void close() { System.out.println("  till closed"); }
+    }
+
+    static int boxing() {
+        Integer n = 5;                 // Integer.valueOf
+        int m = n + 1;                 // intValue, then add
+        List<Integer> list = new ArrayList<>();
+        list.add(m);                   // Integer.valueOf again
+        return list.get(0);            // checkcast Integer, intValue
+    }
+
+    static int count(String... items) { return items.length; }
+    static int callCount() { return count("latte", "tea", "mocha"); }
+
+    static void useTill() {
+        try (Till t = new Till()) {
+            System.out.println("  selling with " + t.getClass().getSimpleName());
+        }
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("boxing's calls:");
+        dis(Main.class, "boxing").lines().filter(l -> l.contains("invoke") || l.contains("checkcast")).forEach(System.out::println);
+        System.out.print("callCount:\n" + dis(Main.class, "callCount"));
+        System.out.println("useTill's calls:");
+        dis(Main.class, "useTill").lines().filter(l -> l.contains("invoke")).forEach(System.out::println);
+        System.out.println("run: " + boxing() + ", " + callCount());
+        useTill();
+    }
+}
+```
+
+```text
+boxing's calls:
+   1: invokestatic java/lang/Integer.valueOf(I)Ljava/lang/Integer;
+   6: invokevirtual java/lang/Integer.intValue()I
+  16: invokespecial java/util/ArrayList.<init>()V
+  22: invokestatic java/lang/Integer.valueOf(I)Ljava/lang/Integer;
+  25: invokeinterface java/util/List.add(Ljava/lang/Object;)Z
+  33: invokeinterface java/util/List.get(I)Ljava/lang/Object;
+  38: checkcast java/lang/Integer
+  41: invokevirtual java/lang/Integer.intValue()I
+callCount:
+   0: iconst_3
+   1: anewarray
+   4: dup
+   5: iconst_0
+   6: ldc "latte"
+   8: aastore
+   9: dup
+  10: iconst_1
+  11: ldc "tea"
+  13: aastore
+  14: dup
+  15: iconst_2
+  16: ldc "mocha"
+  18: aastore
+  19: invokestatic Main.count([Ljava/lang/String;)I
+  22: ireturn
+useTill's calls:
+   4: invokespecial Main$Till.<init>()V
+  12: invokevirtual java/lang/Object.getClass()Ljava/lang/Class;
+  15: invokevirtual java/lang/Class.getSimpleName()Ljava/lang/String;
+  18: invokedynamic makeConcatWithConstants(Ljava/lang/String;)Ljava/lang/String;
+  23: invokevirtual java/io/PrintStream.println(Ljava/lang/String;)V
+  27: invokevirtual Main$Till.close()V
+  35: invokevirtual Main$Till.close()V
+  44: invokevirtual java/lang/Throwable.addSuppressed(Ljava/lang/Throwable;)V
+run: 6, 3
+  selling with Till
+  till closed
+```
+
+</Run>
+
+Autoboxing is just calls to `Integer.valueOf` and `intValue`, which is how a `NullPointerException` can come from a line with no visible method call: unboxing a `null`. Varargs is an array the compiler builds for you (`anewarray`, then one `aastore` per argument). Try-with-resources compiles to the body, a call to `close()`, and, on the exception path, a second `close()` whose own exception is attached to the first with `addSuppressed`, so neither is lost.
+
+Generics and overriding meet in **bridge methods**. `Comparable<Cup>` declares `compareTo(T)`, which is `compareTo(Object)` after erasure, but you wrote `compareTo(Cup)`:
+
+<Run title="7. Bridge methods">
+
+```java
+import java.lang.reflect.Method;
+import java.util.*;
+
+public class Main {
+    record Cup(int ml) implements Comparable<Cup> {
+        public int compareTo(Cup other) { return Integer.compare(ml, other.ml); }
+    }
+
+    @SuppressWarnings({"rawtypes", "unchecked"})               // the raw type below is on purpose
+    public static void main(String[] args) throws Exception {
+        for (Method m : Cup.class.getDeclaredMethods()) {
+            if (!m.getName().equals("compareTo")) continue;
+            System.out.printf("compareTo(%s) bridge=%b synthetic=%b%n",
+                    m.getParameterTypes()[0].getSimpleName(), m.isBridge(), m.isSynthetic());
+        }
+        List<Cup> cups = new ArrayList<>(List.of(new Cup(450), new Cup(250), new Cup(350)));
+        Collections.sort(cups);                          // calls compareTo(Object), the bridge
+        System.out.println(cups);
+
+        Comparable raw = new Cup(250);                   // a raw type: no compile-time checking
+        try {
+            raw.compareTo("not a cup");
+        } catch (ClassCastException e) {
+            System.out.println("the bridge's cast caught it: " + e.getClass().getSimpleName());
+        }
+    }
+}
+```
+
+```text
+compareTo(Cup) bridge=false synthetic=false
+compareTo(Object) bridge=true synthetic=true
+[Cup[ml=250], Cup[ml=350], Cup[ml=450]]
+the bridge's cast caught it: ClassCastException
+```
+
+</Run>
+
+Code that sorts `Comparable`s calls `compareTo(Object)`; the bridge method javac added casts the argument to `Cup` and calls yours. The bridge is also what turns a misuse through a raw type into a `ClassCastException` instead of silently comparing nonsense. (Sorting the list with `sort` uses this too.)
+
+<Callout kind="core">
+Lambdas don't create a class file each, but they do create a class at run time: the first time an <code>invokedynamic</code> for a lambda runs, <code>LambdaMetafactory</code> spins up a hidden class implementing the interface, and the call site is linked to it permanently. That first call costs a little time, which is part of why start-up work in large applications (like Spring) can be heavy with lambdas, and why the AOT caches in the startup lesson record these links ahead of time.
+</Callout>
+
+## <span class="sec-tag">The project</span>Explain every generated member
+
+The program lists every class, field and method javac produced for a small café model (an enum, a record, a sealed interface with an inner class, a lambda and a generic comparison) and marks which members came from the source and which the compiler added. For each generated member, it prints a one-line explanation from a table, and finally checks that nothing generated is left unexplained.
+
+<Run title="8. Generated members, explained">
+
+```java
+import java.lang.classfile.*;
+import java.lang.reflect.AccessFlag;
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    enum Roast { LIGHT, DARK }
+
+    sealed interface Item permits Drink, Cake {}
+    record Drink(String name, Roast roast) implements Item, Comparable<Drink> {
+        public int compareTo(Drink o) { return name.compareTo(o.name); }
+    }
+    record Cake(String name) implements Item {}
+
+    class Counter {                                       // inner class
+        int served;
+        Runnable serveOne() { return () -> served++; }  // a lambda capturing this
+    }
+
+    static final Map<String, String> WHY = new LinkedHashMap<>();
+    static {
+        WHY.put("$VALUES", "hidden array behind values() for an enum");
+        WHY.put("$values", "builds the $VALUES array in the enum's static initialiser");
+        WHY.put("values", "returns a copy of $VALUES (generated for every enum)");
+        WHY.put("valueOf", "looks a constant up by name (generated for every enum)");
+        WHY.put("<clinit>", "static initialiser: creates the enum constants");
+        WHY.put("toString", "record: built by invokedynamic ObjectMethods.bootstrap");
+        WHY.put("equals", "record: built by invokedynamic ObjectMethods.bootstrap");
+        WHY.put("hashCode", "record: built by invokedynamic ObjectMethods.bootstrap");
+        WHY.put("name", "record accessor for component name");
+        WHY.put("roast", "record accessor for component roast");
+        WHY.put("compareTo(Ljava/lang/Object;)I", "bridge method: erasure of Comparable<Drink>.compareTo");
+        WHY.put("this$0", "inner class: reference to the outer Main object");
+        WHY.put("lambda$serveOne$0", "the body of the lambda in serveOne");
+        WHY.put("<init>", "constructor (an enum's or inner class's has extra parameters)");
+    }
+
+    // what the source actually declares, as "kind name" or "kind name+descriptor"
+    static final Set<String> WRITTEN = Set.of("field name", "field roast", "method compareTo(LMain$Drink;)I",
+            "field served", "method serveOne()Ljava/lang/Runnable;");
+
+    static int report(Class<?> c) throws Exception {
+        byte[] b;
+        try (var in = c.getResourceAsStream("/" + c.getName().replace('.', '/') + ".class")) { b = in.readAllBytes(); }
+        ClassModel cm = ClassFile.of().parse(b);
+        System.out.println(cm.thisClass().asInternalName() + " " + cm.flags().flags());
+        record Member(String kind, String name, String type, boolean synthetic) {}
+        List<Member> all = new ArrayList<>();
+        for (FieldModel f : cm.fields())
+            all.add(new Member("field", f.fieldName().stringValue(), "", f.flags().has(AccessFlag.SYNTHETIC)));
+        for (MethodModel m : cm.methods())
+            all.add(new Member("method", m.methodName().stringValue(), m.methodType().stringValue(), m.flags().has(AccessFlag.SYNTHETIC)));
+        int unexplained = 0;
+        for (Member m : all) {
+            String label = m.kind() + " " + m.name();
+            if (WRITTEN.contains(label) || WRITTEN.contains(label + m.type())) {
+                System.out.printf("  %-10s %-26s %s%n", "yours", label, "declared in the source");
+                continue;
+            }
+            boolean enumConstant = c.isEnum() && m.kind().equals("field") && !m.synthetic()
+                    && Arrays.stream(c.getEnumConstants()).anyMatch(e -> ((Enum<?>) e).name().equals(m.name()));
+            String why = enumConstant ? "enum constant: you named it, javac made the field"
+                    : WHY.getOrDefault(m.name() + m.type(), WHY.get(m.name()));
+            if (why == null) { why = "??? not explained"; unexplained++; }
+            System.out.printf("  %-10s %-26s %s%n", m.synthetic() ? "synthetic" : "generated", label, why);
+        }
+        return unexplained;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int missing = 0;
+        for (Class<?> c : List.of(Roast.class, Drink.class, Counter.class)) missing += report(c);
+        System.out.println("permitted subclasses of Item: " + Arrays.stream(Item.class.getPermittedSubclasses()).map(Class::getSimpleName).toList());
+        System.out.println("unexplained members: " + missing);
+        Main m = new Main();
+        Counter counter = m.new Counter();
+        counter.serveOne().run();
+        System.out.println(new Drink("latte", Roast.DARK) + ", served " + counter.served);
+    }
+}
+```
+
+```text
+Main$Roast [FINAL, SUPER, ENUM]
+  generated  field LIGHT                enum constant: you named it, javac made the field
+  generated  field DARK                 enum constant: you named it, javac made the field
+  synthetic  field $VALUES              hidden array behind values() for an enum
+  generated  method values              returns a copy of $VALUES (generated for every enum)
+  generated  method valueOf             looks a constant up by name (generated for every enum)
+  generated  method <init>              constructor (an enum's or inner class's has extra parameters)
+  synthetic  method $values             builds the $VALUES array in the enum's static initialiser
+  generated  method <clinit>            static initialiser: creates the enum constants
+Main$Drink [FINAL, SUPER]
+  yours      field name                 declared in the source
+  yours      field roast                declared in the source
+  generated  method <init>              constructor (an enum's or inner class's has extra parameters)
+  yours      method compareTo           declared in the source
+  generated  method toString            record: built by invokedynamic ObjectMethods.bootstrap
+  generated  method hashCode            record: built by invokedynamic ObjectMethods.bootstrap
+  generated  method equals              record: built by invokedynamic ObjectMethods.bootstrap
+  generated  method name                record accessor for component name
+  generated  method roast               record accessor for component roast
+  synthetic  method compareTo           bridge method: erasure of Comparable<Drink>.compareTo
+Main$Counter [SUPER]
+  yours      field served               declared in the source
+  generated  method <init>              constructor (an enum's or inner class's has extra parameters)
+  yours      method serveOne            declared in the source
+  synthetic  method lambda$serveOne$0   the body of the lambda in serveOne
+permitted subclasses of Item: [Drink, Cake]
+unexplained members: 0
+Drink[name=latte, roast=DARK], served 1
+```
+
+</Run>
+
+What to take from the listing:
+
+- **The enum** has far more members than you wrote: each constant is a `static final` field, plus `$VALUES`, `values()`, `valueOf()`, `$values()` and a static initialiser.
+- **The record** has a `private final` field for each component, an accessor for each, and `toString`, `equals` and `hashCode`, all generated. Your own `compareTo(Drink)` sits next to the bridge `compareTo(Object)`.
+- **The inner class** `Counter` has no `this$0` at all. Since Java 18, javac leaves the field out when an inner class never uses its outer object; `Waiter` in program 5 reads `tip`, so it keeps one. The lambda inside `Counter` became `lambda$serveOne$0`, an instance method because it changes `served`.
+- **The sealed interface** has no generated methods at all; the permitted subclasses are recorded in an attribute, which `getPermittedSubclasses()` reads.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"How does javac compile \"Total: \" + cents + \" cents\" in Java 25?", o:["A StringBuilder chain","String.concat calls","One invokedynamic call to makeConcatWithConstants with a recipe","String.format"], a:2, w:"Since Java 9 the JDK's StringConcatFactory builds the concatenation at run time."},
+{q:"Why does an enum's constructor take two more parameters than you declared?", o:["For serialization","The name and ordinal of the constant are passed to Enum's constructor","For thread safety","It doesn't"], a:1, w:"Enum(String name, int ordinal) needs them, so javac adds them to every enum constructor."},
+{q:"What is a bridge method?", o:["A method that connects two threads","A synthetic method javac adds so an override of a generic method still works after erasure","A method in an inner class","A JNI call"], a:1, w:"compareTo(Object) casts and calls your compareTo(Cup)."},
+{q:"Why can an inner (non-static) class object keep its outer object from being garbage collected?", o:["It can't","javac gives it a hidden this$0 field referring to the outer object","Inner classes are allocated in the outer object's memory","Because of the bridge method"], a:1, w:"The synthetic this$0 field is a strong reference to the outer instance (javac adds it when the inner class uses its outer object)."},
+{q:"A line Integer n = map.get(k); int x = n; throws NullPointerException. Why?", o:["get threw it","Unboxing compiles to n.intValue(), which fails when n is null","int can't hold map values","Integer caching"], a:1, w:"Autoboxing and unboxing are just method calls javac inserts."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The concatenation recipe
+
+Use the ClassFile API to find the `invokedynamic` instruction in a method that returns `"Order #" + id + " for " + name + "!"`, and print its bootstrap method's name and the recipe string it passes. (The recipe is in `InvokeDynamicInstruction.bootstrapArgs()`; `\u0001` marks each place a value goes.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Concatenation recipe">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.InvokeDynamicInstruction;
+
+public class Main {
+    static String label(int id, String name) { return "Order #" + id + " for " + name + "!"; }
+
+    public static void main(String[] args) throws Exception {
+        byte[] b;
+        try (var in = Main.class.getResourceAsStream("Main.class")) { b = in.readAllBytes(); }
+        for (MethodModel m : ClassFile.of().parse(b).methods()) {
+            if (!m.methodName().equalsString("label")) continue;
+            for (CodeElement e : m.code().orElseThrow()) {
+                if (e instanceof InvokeDynamicInstruction indy) {
+                    System.out.println("bootstrap: " + indy.bootstrapMethod().methodName());
+                    String recipe = indy.bootstrapArgs().get(0).toString();
+                    System.out.println("recipe:    " + recipe.replace("\u0001", "<value>"));
+                    System.out.println("types:     " + indy.typeSymbol().descriptorString());
+                }
+            }
+        }
+        System.out.println(label(42, "Ana"));
+    }
+}
+```
+
+```text
+bootstrap: makeConcatWithConstants
+recipe:    Order #<value> for <value>!
+types:     (ILjava/lang/String;)Ljava/lang/String;
+Order #42 for Ana!
+```
+
+</Run>
+
+The constant text lives in the recipe; only the two values are passed as arguments, which is why the call's type is `(ILjava/lang/String;)Ljava/lang/String;`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Count the generated members
+
+Write a method that counts, for any class, how many fields and methods are `SYNTHETIC` or `BRIDGE` according to reflection (`isSynthetic()`, `isBridge()`). Run it on an enum, a record implementing `Comparable`, and a class with a lambda.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Generated member count">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    enum Size { S, M, L }
+    record Cup(int ml) implements Comparable<Cup> { public int compareTo(Cup o) { return ml - o.ml; } }
+    static class Shop { Supplier<String> greet = () -> "hello"; }
+
+    static String census(Class<?> c) {
+        long synthF = Arrays.stream(c.getDeclaredFields()).filter(Field::isSynthetic).count();
+        long synthM = Arrays.stream(c.getDeclaredMethods()).filter(Method::isSynthetic).count();
+        long bridges = Arrays.stream(c.getDeclaredMethods()).filter(Method::isBridge).count();
+        return String.format("%-5s %d fields, %d methods: %d synthetic fields, %d synthetic methods (%d bridges)",
+                c.getSimpleName(), c.getDeclaredFields().length, c.getDeclaredMethods().length, synthF, synthM, bridges);
+    }
+
+    public static void main(String[] args) {
+        for (Class<?> c : List.of(Size.class, Cup.class, Shop.class)) System.out.println(census(c));
+    }
+}
+```
+
+```text
+Size  4 fields, 3 methods: 1 synthetic fields, 1 synthetic methods (0 bridges)
+Cup   1 fields, 6 methods: 0 synthetic fields, 1 synthetic methods (1 bridges)
+Shop  1 fields, 1 methods: 0 synthetic fields, 1 synthetic methods (0 bridges)
+```
+
+</Run>
+
+`$VALUES` and `$values()` are the enum's synthetic members (`values` and `valueOf` count as ordinary, because the language specification says every enum has them). The record's bridge is synthetic too. The `Shop`'s lambda became a synthetic method; reflection shows it like any other private method.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Assertions
+
+`assert` statements are off unless the JVM is started with `-ea`. Disassemble a method containing `assert cents >= 0 : "negative";` and find the synthetic field javac added; print its value through reflection.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Assertions">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static int pay(int cents) {
+        assert cents >= 0 : "negative";
+        return cents;
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.print("pay:\n" + dis(Main.class, "pay"));
+        var f = Main.class.getDeclaredField("$assertionsDisabled");
+        f.setAccessible(true);
+        System.out.println("$assertionsDisabled = " + f.get(null) + ", synthetic: " + f.isSynthetic());
+        System.out.println("pay(-5) without -ea returns " + pay(-5));
+    }
+}
+```
+
+```text
+pay:
+   0: getstatic Main.$assertionsDisabled Z
+   3: ifne 20
+   6: iload_0
+   7: ifge 20
+  10: new java/lang/AssertionError
+  13: dup
+  14: ldc "negative"
+  16: invokespecial java/lang/AssertionError.<init>(Ljava/lang/Object;)V
+  19: athrow
+  20: iload_0
+  21: ireturn
+$assertionsDisabled = true, synthetic: true
+pay(-5) without -ea returns -5
+```
+
+</Run>
+
+The method first tests the static field `$assertionsDisabled` (set once in the static initialiser from `desiredAssertionStatus()`) and jumps over the whole check when it's true. With assertions off, the check costs one field read, and the JIT removes even that.
+
+</details>
+</div>
