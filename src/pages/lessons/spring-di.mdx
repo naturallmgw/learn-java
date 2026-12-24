@@ -1,0 +1,647 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Spring Boot: dependency injection and configuration"
+track: u
+module: u2
+meta: about 55 minutes · 3 programs · the API in layers · 5-question quiz · 3 exercises
+lede: "A real service isn't one controller class. It has layers: a controller for HTTP, a service for the rules, a repository for storage. Spring builds those objects for you and hands each one what it needs, which is called dependency injection. You'll write a tiny injection container to see how Spring does it, learn the stereotype annotations and why constructor injection wins, bind settings to a record with @ConfigurationProperties, switch behaviour with profiles, and split the high-score API into three layers."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Beans, wired by their constructors
+
+<Fig name="u2-context" wide caption="Spring finds every class marked as a component, works out from the constructors which needs which, and builds them in the right order, one of each. The collection of built objects is the application context; each object in it is a bean." />
+
+Three ideas carry this lesson:
+
+1. **Objects shouldn't build their own collaborators.** A service that writes `new ScoreRepository()` is welded to that class forever. A service that asks for a repository in its constructor works with any repository it's given: the real one, a database one, or a fake in a test.
+2. **The container does the wiring.** Spring scans your packages for components, reads their constructors, and creates and connects them once at start-up. Your code only declares what it needs.
+3. **Settings are beans too.** Values from `application.properties`, environment variables and the command line are bound to a typed record and injected like any other dependency, and **profiles** switch whole sets of settings or beans for development, testing and production.
+
+## <span class="sec-tag">The theory</span>The application context
+
+### Stereotype annotations
+
+| Annotation | For | Extra behaviour |
+|---|---|---|
+| `@Component` | any class Spring should create | none |
+| `@Service` | business rules | none; it documents the role |
+| `@Repository` | data access | translates database exceptions into Spring's |
+| `@Controller`, `@RestController` | web request handlers | routing |
+| `@Configuration` with `@Bean` methods | objects from libraries you can't annotate | each `@Bean` method's result is a bean |
+
+All of them are found by **component scanning**: `@SpringBootApplication` scans its own package and every package below it, which is why the main class sits at the top of the package tree.
+
+### Three ways to inject
+
+| Style | Looks like | Verdict |
+|---|---|---|
+| constructor | `ScoreService(ScoreRepository repo)` | the default choice: fields can be `final`, nothing can be missing, tests just call `new` |
+| setter | `@Autowired void setRepo(...)` | for optional dependencies only |
+| field | `@Autowired private ScoreRepository repo;` | avoid: hides dependencies and needs Spring or reflection to test |
+
+A class with a single constructor needs no `@Autowired` at all.
+
+### Scopes
+
+By default a bean is a **singleton**: one instance for the whole application, shared by everyone who asks. That's why beans should be stateless or thread-safe: many requests use them at the same time. Other scopes exist (`prototype`, `request`, `session`) but are rarely needed.
+
+### Configuration
+
+`application.properties` (or `application.yaml`) in `src/main/resources` holds settings. Spring reads, in increasing priority, that file, a profile file such as `application-dev.properties` when the `dev` profile is active, environment variables (`SCORES_TOP_SIZE`), and command-line arguments (`--scores.top-size=5`). Names are matched loosely (**relaxed binding**): `scores.top-size`, `scores.topSize` and `SCORES_TOPSIZE` all reach the same setting. A record marked `@ConfigurationProperties(prefix = "scores")` gets every `scores.*` value, converted to the right types.
+
+### Profiles
+
+Start with `--spring.profiles.active=dev` (or `SPRING_PROFILES_ACTIVE=dev`) and Spring also loads `application-dev.properties`, and creates beans marked `@Profile("dev")`. Typical profiles are `dev`, `test` and `prod`.
+
+<Callout kind="cs">
+This is ASP.NET Core's dependency injection with <code>builder.Services.AddSingleton&lt;IScoreRepository, ScoreRepository&gt;()</code>, except that Spring finds the classes by scanning instead of registration. <code>@ConfigurationProperties</code> is the options pattern, <code>IOptions&lt;ScoreSettings&gt;</code>, and Spring profiles are like ASP.NET environments.
+</Callout>
+
+## <span class="sec-tag">The code</span>A container in miniature
+
+The heart of Spring's container fits in a page: for each class asked for, look at its constructor, get or build each argument first, then call the constructor and remember the result:
+
+<Run title="1. A tiny injection container">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    // the application's classes: each says what it needs in its constructor, and nothing more
+    static class ScoreRepository {
+        final List<String> saved = new ArrayList<>();
+    }
+    static class ScoreService {
+        final ScoreRepository repository;
+        ScoreService(ScoreRepository repository) { this.repository = repository; }
+        void submit(String score) { repository.saved.add(score); }
+    }
+    static class ScoreController {
+        final ScoreService service;
+        ScoreController(ScoreService service) { this.service = service; }
+    }
+
+    // a tiny container: builds each class once, giving its constructor the objects it asks for
+    static class Container {
+        private final Set<Class<?>> known;
+        private final Map<Class<?>, Object> beans = new LinkedHashMap<>();
+        Container(Class<?>... classes) { known = Set.of(classes); }
+
+        <T> T get(Class<T> type) throws Exception {
+            if (beans.containsKey(type)) return type.cast(beans.get(type));
+            if (!known.contains(type)) throw new IllegalStateException("no bean of type " + type.getSimpleName());
+            Constructor<?> constructor = type.getDeclaredConstructors()[0];
+            Object[] arguments = new Object[constructor.getParameterCount()];
+            for (int i = 0; i < arguments.length; i++)
+                arguments[i] = get(constructor.getParameterTypes()[i]);        // build what it needs first
+            Object bean = constructor.newInstance(arguments);
+            System.out.println("  created " + type.getSimpleName());
+            beans.put(type, bean);
+            return type.cast(bean);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Container context = new Container(ScoreController.class, ScoreService.class, ScoreRepository.class);
+        System.out.println("asking for the controller:");
+        ScoreController controller = context.get(ScoreController.class);
+        controller.service.submit("ana 5200");
+
+        System.out.println("asking for the repository:");
+        ScoreRepository repo = context.get(ScoreRepository.class);              // already built: the same one
+        System.out.println("  one shared repository: " + (repo == controller.service.repository) + ", it holds " + repo.saved);
+
+        try {
+            new Container(ScoreController.class, ScoreService.class).get(ScoreController.class);
+        } catch (IllegalStateException e) {
+            System.out.println("a missing class: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+asking for the controller:
+  created ScoreRepository
+  created ScoreService
+  created ScoreController
+asking for the repository:
+  one shared repository: true, it holds [ana 5200]
+a missing class: no bean of type ScoreRepository
+```
+
+</Run>
+
+The classes say only what they need; the container decides the order (repository, then service, then controller) and builds each once, so every part of the app shares the same repository. A missing class fails at start-up with a clear message, rather than halfway through a request. Spring does the same, plus scanning, interfaces, scopes, profiles and much more.
+
+Constructor injection pays off in tests. The service from the project, given a hand-made in-memory store, with no Spring and no web server:
+
+<Run title="2. Testing a service without Spring">
+
+```java
+import java.util.*;
+
+public class Main {
+    record Score(String game, String player, int points) {}
+    record ScoreSettings(int maxPoints, int topSize) {}
+
+    interface ScoreStore {
+        void save(Score s);
+        List<Score> findByGame(String game);
+    }
+
+    // the service from the project, unchanged: it doesn't know or care who built its store
+    static class ScoreService {
+        private final ScoreStore store;
+        private final ScoreSettings settings;
+        ScoreService(ScoreStore store, ScoreSettings settings) { this.store = store; this.settings = settings; }
+
+        Score submit(Score s) {
+            if (s.points() < 0 || s.points() > settings.maxPoints())
+                throw new IllegalArgumentException("points must be 0 to " + settings.maxPoints());
+            store.save(s);
+            return s;
+        }
+
+        List<Score> top(String game) {
+            return store.findByGame(game).stream()
+                    .sorted(Comparator.comparingInt(Score::points).reversed()).limit(settings.topSize()).toList();
+        }
+    }
+
+    // in a test: no Spring, no web server, just new
+    public static void main(String[] args) {
+        List<Score> memory = new ArrayList<>();
+        ScoreStore fake = new ScoreStore() {
+            public void save(Score s) { memory.add(s); }
+            public List<Score> findByGame(String g) { return memory.stream().filter(s -> s.game().equals(g)).toList(); }
+        };
+        ScoreService service = new ScoreService(fake, new ScoreSettings(10_000, 2));
+
+        service.submit(new Score("tetris", "mina", 9_000));
+        service.submit(new Score("tetris", "tom", 4_000));
+        service.submit(new Score("tetris", "ana", 6_500));
+        System.out.println("top 2: " + service.top("tetris").stream().map(Score::player).toList());
+        try {
+            service.submit(new Score("tetris", "cheat", 99_999));
+        } catch (IllegalArgumentException e) {
+            System.out.println("refused: " + e.getMessage());
+        }
+        System.out.println("stored: " + memory.size());
+    }
+}
+```
+
+```text
+top 2: [mina, ana]
+refused: points must be 0 to 10000
+stored: 3
+```
+
+</Run>
+
+Here the store is an interface, so the service works with any implementation. In the project below `ScoreRepository` is a class, which is fine too: Mockito can stand in for classes as well as interfaces.
+
+How relaxed binding fills a settings record from differently spelled names:
+
+<Run title="3. Binding settings to a record">
+
+```java
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    record ScoreSettings(int maxPoints, int topSize, boolean seedExamples) {}
+
+    // Spring's "relaxed binding": scores.max-points, scores.maxPoints and SCORES_MAXPOINTS all mean the same setting
+    static String canonical(String name) {
+        return name.toLowerCase().replace("-", "").replace("_", "").replace(".", "");
+    }
+
+    static ScoreSettings bind(String prefix, Map<String, String> sources) {
+        Map<String, String> byCanonical = new HashMap<>();
+        sources.forEach((k, v) -> byCanonical.put(canonical(k), v));
+        RecordComponent[] parts = ScoreSettings.class.getRecordComponents();
+        Object[] values = new Object[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            String text = byCanonical.get(canonical(prefix + parts[i].getName()));
+            if (text == null) throw new IllegalStateException("no value for " + prefix + "." + parts[i].getName());
+            values[i] = parts[i].getType() == int.class ? Integer.parseInt(text) : Boolean.parseBoolean(text);
+        }
+        try {
+            return (ScoreSettings) ScoreSettings.class.getDeclaredConstructors()[0].newInstance(values);
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+    }
+
+    public static void main(String[] args) {
+        Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("scores.max-points", "1000000");       // application.properties
+        sources.put("scores.topSize", "3");                // another spelling
+        sources.put("SCORES_SEEDEXAMPLES", "true");        // an environment variable
+        System.out.println(bind("scores", sources));
+    }
+}
+```
+
+```text
+ScoreSettings[maxPoints=1000000, topSize=3, seedExamples=true]
+```
+
+</Run>
+
+Every spelling is reduced to the same canonical form before matching, which is why an environment variable (where dots and dashes aren't allowed) can set the same value as a properties file. Spring also converts types, durations (`30s`), sizes (`10MB`) and lists.
+
+## <span class="sec-tag">The project</span>The API in three layers
+
+The high-score service from the last lesson, split by job. Six small classes in `com.example.scores`:
+
+`Score.java`, the data:
+
+```java
+package com.example.scores;
+
+public record Score(String game, String player, int points) {}
+```
+
+`ScoreRepository.java`, where scores are kept (still a list; the next lesson swaps in a database without touching the other layers):
+
+```java
+package com.example.scores;
+
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public class ScoreRepository {
+    private final List<Score> scores = new CopyOnWriteArrayList<>();
+
+    public void save(Score score) { scores.add(score); }
+
+    public List<Score> findByGame(String game) {
+        return scores.stream().filter(s -> s.game().equals(game)).toList();
+    }
+
+    public List<Score> findAll() { return List.copyOf(scores); }
+}
+```
+
+`ScoreSettings.java`, the settings, bound from `scores.*`:
+
+```java
+package com.example.scores;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+@ConfigurationProperties(prefix = "scores")
+public record ScoreSettings(int maxPoints, int topSize, boolean seedExamples) {}
+```
+
+`ScoreService.java`, the rules, given its repository and settings through the constructor:
+
+```java
+package com.example.scores;
+
+import java.util.*;
+import org.springframework.stereotype.Service;
+
+@Service
+public class ScoreService {
+    private final ScoreRepository repository;
+    private final ScoreSettings settings;
+
+    public ScoreService(ScoreRepository repository, ScoreSettings settings) {   // constructor injection
+        this.repository = repository;
+        this.settings = settings;
+        if (settings.seedExamples()) {
+            repository.save(new Score("asteroids", "ana", 5_200));
+            repository.save(new Score("asteroids", "rafi", 7_450));
+        }
+    }
+
+    public Score submit(Score score) {
+        if (score.points() < 0 || score.points() > settings.maxPoints())
+            throw new IllegalArgumentException("points must be 0 to " + settings.maxPoints());
+        repository.save(score);
+        return score;
+    }
+
+    public List<Score> top(String game) {
+        return repository.findByGame(game).stream()
+                .sorted(Comparator.comparingInt(Score::points).reversed())
+                .limit(settings.topSize())
+                .toList();
+    }
+
+    public List<Score> all() { return repository.findAll(); }
+}
+```
+
+`ScoreController.java`, only HTTP: it turns requests into service calls and results into responses:
+
+```java
+package com.example.scores;
+
+import java.net.URI;
+import java.util.List;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/scores")
+public class ScoreController {
+    private final ScoreService service;
+
+    public ScoreController(ScoreService service) { this.service = service; }
+
+    @GetMapping
+    public List<Score> all() { return service.all(); }
+
+    @GetMapping("/{game}/top")
+    public List<Score> top(@PathVariable String game) { return service.top(game); }
+
+    @PostMapping
+    public ResponseEntity<?> add(@RequestBody Score score) {
+        try {
+            Score saved = service.submit(score);
+            return ResponseEntity.created(URI.create("/scores/" + saved.game() + "/top")).body(saved);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(e.getMessage());
+        }
+    }
+}
+```
+
+`ScoresApplication.java` gains `@ConfigurationPropertiesScan`, which registers every `@ConfigurationProperties` record:
+
+```java
+package com.example.scores;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.ConfigurationPropertiesScan;
+
+@SpringBootApplication
+@ConfigurationPropertiesScan
+public class ScoresApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(ScoresApplication.class, args);
+    }
+}
+```
+
+The settings, in `src/main/resources/application.properties`:
+
+```properties
+spring.application.name=scores
+scores.max-points=1000000
+scores.top-size=3
+scores.seed-examples=false
+```
+
+and a development profile, `application-dev.properties`, that adds example data, longer top lists and debug logging for our own package:
+
+```properties
+scores.seed-examples=true
+scores.top-size=10
+logging.level.com.example.scores=DEBUG
+```
+
+### Run it three ways
+
+With no profile, there's no example data, and the default limit applies:
+
+```shell
+$ java -jar target/scores-0.0.1-SNAPSHOT.jar
+... No active profile set, falling back to 1 default profile: "default"
+... Started ScoresApplication in 1.178 seconds (process running for 1.472)
+$ curl localhost:8080/scores
+[]
+$ curl -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"tetris","player":"mina","points":2000000}'
+points must be 0 to 1000000
+```
+
+With the `dev` profile, and one setting overridden on the command line:
+
+```shell
+$ java -jar target/scores-0.0.1-SNAPSHOT.jar --spring.profiles.active=dev --scores.max-points=500
+... The following 1 profile is active: "dev"
+$ curl localhost:8080/scores
+[{"game":"asteroids","player":"ana","points":5200},{"game":"asteroids","player":"rafi","points":7450}]
+$ curl -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"tetris","player":"mina","points":600}'
+points must be 0 to 500
+```
+
+And with an environment variable, as a container platform would set it:
+
+```shell
+$ SCORES_TOP_SIZE=1 java -jar target/scores-0.0.1-SNAPSHOT.jar --spring.profiles.active=dev
+$ curl localhost:8080/scores/asteroids/top
+[{"game":"asteroids","player":"rafi","points":7450}]
+```
+
+The environment variable beat the profile file's `top-size=10`, and the code didn't change once. Each class now has one reason to change: the controller if the HTTP API changes, the service if the rules change, the repository if storage changes.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What is a Spring bean?", o:["A Java record","An object that Spring creates and manages in the application context","A JAR file","A configuration file"], a:1, w:"Beans are built at start-up and injected where they're needed."},
+{q:"Why is constructor injection preferred over @Autowired fields?", o:["It's shorter","Dependencies are explicit, fields can be final, and tests can just call new with stand-ins","Fields don't work in Spring","It's faster at run time"], a:1, w:"Nothing is hidden and nothing can be forgotten."},
+{q:"By default, how many ScoreService objects does Spring make?", o:["One per request","One for the whole application (singleton)","One per thread","A new one each time it's injected"], a:1, w:"Which is why beans must be safe for many requests at once."},
+{q:"application.properties says scores.top-size=10 and the app is started with SCORES_TOP_SIZE=1 set. Which wins?", o:["10, the file","1, the environment variable","Neither: it fails","Whichever was read first"], a:1, w:"Environment variables override files; command-line arguments override both."},
+{q:"What does starting with --spring.profiles.active=dev do?", o:["Turns on the debugger","Also loads application-dev.properties and creates beans marked @Profile(\"dev\")","Uses a different JDK","Disables security"], a:1, w:"Profiles switch settings and beans per environment."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Catch a circular dependency
+
+Orders need Payments, Payments need Receipts, and by mistake Receipts need Orders. Extend the tiny container so that, instead of recursing forever, it reports the whole cycle.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Circular dependency">
+
+```java
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    static class Orders { Orders(Payments p) {} }
+    static class Payments { Payments(Receipts r) {} }
+    static class Receipts { Receipts(Orders o) {} }          // the mistake: receipts need orders
+
+    static class Container {
+        private final Map<Class<?>, Object> beans = new HashMap<>();
+        private final Deque<Class<?>> creating = new ArrayDeque<>();
+
+        Object get(Class<?> type) throws Exception {
+            if (beans.containsKey(type)) return beans.get(type);
+            if (creating.contains(type)) {
+                List<String> chain = new ArrayList<>();
+                for (Iterator<Class<?>> it = creating.descendingIterator(); it.hasNext(); ) chain.add(it.next().getSimpleName());
+                chain.add(type.getSimpleName());
+                throw new IllegalStateException("circular dependency: " + String.join(" -> ", chain));
+            }
+            creating.push(type);
+            Constructor<?> c = type.getDeclaredConstructors()[0];
+            Object[] args = new Object[c.getParameterCount()];
+            for (int i = 0; i < args.length; i++) args[i] = get(c.getParameterTypes()[i]);
+            creating.pop();
+            Object bean = c.newInstance(args);
+            beans.put(type, bean);
+            return bean;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        try {
+            new Container().get(Orders.class);
+        } catch (IllegalStateException e) {
+            System.out.println(e.getMessage());
+        }
+    }
+}
+```
+
+```text
+circular dependency: Orders -> Payments -> Receipts -> Orders
+```
+
+</Run>
+
+The container remembers which classes it's in the middle of building; meeting one of them again means a loop. Spring Boot refuses such cycles at start-up with a similar report ("The dependencies of some of the beans in the application context form a cycle"). The fix is a design one: usually one of the classes is doing two jobs and should be split.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Refuse bad settings at start-up
+
+Make `ScoreSettings` reject a `max-points` below 1 and a `top-size` outside 1 to 100, and show what happens when the app is started with `--scores.top-size=0`.
+
+<details>
+<summary>Show a solution</summary>
+
+A compact constructor checks the values when Spring binds them:
+
+```java
+package com.example.scores;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+@ConfigurationProperties(prefix = "scores")
+public record ScoreSettings(int maxPoints, int topSize, boolean seedExamples) {
+    public ScoreSettings {
+        if (maxPoints < 1) throw new IllegalArgumentException("scores.max-points must be at least 1, got " + maxPoints);
+        if (topSize < 1 || topSize > 100) throw new IllegalArgumentException("scores.top-size must be 1 to 100, got " + topSize);
+    }
+}
+```
+
+```shell
+$ java -jar target/scores-0.0.1-SNAPSHOT.jar --scores.top-size=0
+...
+***************************
+APPLICATION FAILED TO START
+***************************
+
+Description:
+
+Failed to bind properties under 'scores' to com.example.scores.ScoreSettings:
+
+    Reason: java.lang.IllegalArgumentException: scores.top-size must be 1 to 100, got 0
+
+Action:
+
+Update your application's configuration
+$ echo $?
+1
+```
+
+The app refuses to start and says exactly which setting is wrong. The validation lesson adds `@Validated` with annotations such as `@Min(1)`, which produce the same kind of report without hand-written checks.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>One interface, a bean per profile
+
+In development, a `Mailer` should only log messages; in production it sends them. Model choosing an implementation by the active profile, and write the two Spring classes you'd use.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A bean per profile">
+
+```java
+import java.util.*;
+import java.util.function.Supplier;
+
+public class Main {
+    interface Mailer { String send(String to, String text); }
+
+    static class SmtpMailer implements Mailer {
+        public String send(String to, String text) { return "sent to " + to + " over SMTP"; }
+    }
+    static class LogOnlyMailer implements Mailer {
+        public String send(String to, String text) { return "[dev] would send to " + to + ": " + text; }
+    }
+
+    // like @Profile("dev") and @Profile("!dev") on two @Component classes
+    static Map<String, Supplier<Mailer>> byProfile = Map.of("dev", LogOnlyMailer::new, "prod", SmtpMailer::new);
+
+    static Mailer mailerFor(String activeProfile) {
+        Supplier<Mailer> choice = byProfile.get(activeProfile);
+        if (choice == null) throw new IllegalStateException("no Mailer for profile " + activeProfile);
+        return choice.get();
+    }
+
+    public static void main(String[] args) {
+        for (String profile : List.of("dev", "prod"))
+            System.out.println(profile + ": " + mailerFor(profile).send("ana@example.com", "new high score!"));
+        try {
+            mailerFor("test");
+        } catch (IllegalStateException e) {
+            System.out.println("test: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+dev: [dev] would send to ana@example.com: new high score!
+prod: sent to ana@example.com over SMTP
+test: no Mailer for profile test
+```
+
+</Run>
+
+In Spring, the same choice is two annotated classes, and the service just asks for a `Mailer`:
+
+```java
+@Component
+@Profile("dev")
+class LogOnlyMailer implements Mailer { ... }
+
+@Component
+@Profile("!dev")
+class SmtpMailer implements Mailer { ... }
+```
+
+`!dev` means "any profile except dev", so production and test runs get the real mailer unless told otherwise. If two beans of the same type were active at once, Spring would refuse to start until one was marked `@Primary` or the injection point said which one with `@Qualifier`.
+
+</details>
+</div>
