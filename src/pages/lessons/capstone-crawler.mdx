@@ -1,0 +1,584 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Capstone 2: a concurrent web crawler"
+track: u
+module: u9
+meta: about 75 minutes · a complete concurrent program · 5-question quiz · 3 exercises
+lede: "The second capstone is a crawler: give it a start page and it follows links across one website, many requests at a time, without ever overloading the site. It brings together virtual threads, the HTTP client, concurrent collections, a semaphore, a lock, regular expressions and streams, and it finishes with a report: how many pages, how deep, which links are broken and who links to them."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A site, one level at a time
+
+<Fig name="u9-crawler" wide caption="A breadth-first crawl. The start page is depth 0, the pages it links to are depth 1, and so on. Every page of a level is fetched in parallel; the links they contain, minus pages already seen, become the next level." />
+
+A crawler is a good test of concurrent code because two forces pull against each other. Pages take time to arrive, almost all of it spent waiting on the network, so fetching many at once is far faster than one after another. But the site belongs to someone else: a crawler that opens a hundred connections at once is an attack, not a visitor. The program has to be fast and **polite** at the same time.
+
+## <span class="sec-tag">The theory</span>The design, piece by piece
+
+### Threads: one per request
+
+Each page is fetched by a `Callable` on `Executors.newVirtualThreadPerTaskExecutor()`. A virtual thread that blocks inside `HttpClient.send` costs almost nothing, so the code stays plain and blocking, with no callbacks or futures to chain, and there's no thread pool size to tune. `invokeAll` hands over a whole level and waits until every page in it has finished.
+
+### Limits: how many, and how often
+
+Virtual threads remove the limit on threads, so the crawler must add its own limits on the site's behalf:
+
+| Tool | What it limits |
+|---|---|
+| `Semaphore(parallel)` | how many requests are open at the same moment |
+| a `ReentrantLock` and `nextStart` | how often a request may start: each one at least `gap` after the last |
+
+The pace lock is held only long enough to book a start time; the waiting happens outside the lock with `Thread.sleep`, so other threads can book their turns meanwhile.
+
+### Shared state
+
+Several threads find links at once, so the bookkeeping uses thread-safe collections: `seen` is a set made by `ConcurrentHashMap.newKeySet()`, and its `add` returns `false` if the page was already there, which makes "have I seen it? if not, mark it" one atomic step. `pages` and `linkedFrom` are `ConcurrentHashMap`s. Two `AtomicInteger`s track how many requests are running and the most ever seen at once, which is how the report proves the limit held.
+
+### Links
+
+A regular expression finds `href="..."` and `href='...'` values, stopping at `#` so `/menu/coffee#latte` counts as `/menu/coffee`. `URI.resolve` turns a relative link like `tea` or `../about` into a full address, and `normalize` removes `.` and `..`. Only links on the same scheme, host, port and start folder are followed; `mailto:` links and other sites are skipped.
+
+<Callout kind="core">
+A regular expression is enough for links in simple, well-formed pages like these. Real web pages are messy (comments, scripts, links built by JavaScript), so a real crawler uses an HTML parser such as jsoup to find links, and a headless browser for pages that are built by script. The rest of this design stays the same.
+</Callout>
+
+### Being polite
+
+Before anything else the crawler reads `/robots.txt`, where sites say which paths crawlers should stay out of, and skips those. It sends a `User-Agent` header that names it, and it gives up on a request after 10 seconds instead of waiting forever. A failed connection becomes a page with status `-1` instead of an exception that would stop the crawl.
+
+## <span class="sec-tag">The code</span>Two building blocks
+
+First the link finder on its own, with every kind of link the site uses:
+
+<Run title="1. Finding and resolving links">
+
+```java
+import java.net.URI;
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    static final Pattern HREF = Pattern.compile("href\\s*=\\s*[\"']([^\"'#]+)", Pattern.CASE_INSENSITIVE);
+
+    public static void main(String[] args) {
+        URI page = URI.create("http://localhost:8080/menu/coffee");
+        String html = """
+                <a href="/menu">Menu</a> <a HREF='tea'>Tea</a> <a href="../about">About</a>
+                <a href="/menu/coffee#latte">Latte</a> <a href="https://example.org/x">Elsewhere</a>
+                <a href="mailto:hello@example.org">Mail</a> <a href = "./cakes?size=big">Cakes</a>
+                """;
+        Matcher m = HREF.matcher(html);
+        while (m.find()) {
+            URI link = page.resolve(m.group(1).trim()).normalize();
+            boolean same = "http".equals(link.getScheme()) && "localhost".equals(link.getHost()) && link.getPort() == 8080;
+            System.out.printf("%-28s -> %-42s %s%n", m.group(1), link, same ? "follow" : "skip");
+        }
+    }
+}
+```
+
+```text
+/menu                        -> http://localhost:8080/menu                 follow
+tea                          -> http://localhost:8080/menu/tea             follow
+../about                     -> http://localhost:8080/about                follow
+/menu/coffee                 -> http://localhost:8080/menu/coffee          follow
+https://example.org/x        -> https://example.org/x                      skip
+mailto:hello@example.org     -> mailto:hello@example.org                   skip
+./cakes?size=big             -> http://localhost:8080/menu/cakes?size=big  follow
+```
+
+</Run>
+
+Then the limit on its own: twelve tasks on twelve virtual threads, but a semaphore with three permits, so they run three at a time:
+
+<Run title="2. A semaphore caps the work in flight">
+
+```java
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        Semaphore slots = new Semaphore(3);                       // at most 3 "requests" at once
+        AtomicInteger now = new AtomicInteger(), most = new AtomicInteger();
+        Instant t0 = Instant.now();
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 12; i++) {
+                pool.submit(() -> {
+                    slots.acquire();
+                    try {
+                        most.accumulateAndGet(now.incrementAndGet(), Math::max);
+                        Thread.sleep(100);                        // the "request"
+                        now.decrementAndGet();
+                    } finally {
+                        slots.release();
+                    }
+                    return null;
+                });
+            }
+        }                                                         // close() waits for every task
+        long ms = Duration.between(t0, Instant.now()).toMillis();
+        System.out.println("12 tasks started on 12 virtual threads");
+        System.out.println("most running at once: " + most.get());
+        System.out.println("took about 4 rounds of 100 ms, not 1 or 12: " + (ms >= 380 && ms < 1100));
+    }
+}
+```
+
+```text
+12 tasks started on 12 virtual threads
+most running at once: 3
+took about 4 rounds of 100 ms, not 1 or 12: true
+```
+
+</Run>
+
+## <span class="sec-tag">The project</span>The crawler
+
+The full program. To have a website to crawl without the internet, it starts a tiny one itself with the JDK's built-in `HttpServer` on the local machine: thirteen pages plus a `robots.txt`, two broken links, an admin page that robots.txt forbids, a link to another site, and every page taking 100 ms to answer. It crawls the site twice, first one request at a time and then four, and prints the report each time:
+
+<Run title="3. The concurrent web crawler" check="local">
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.time.*;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.*;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.regex.*;
+import java.util.stream.*;
+
+public class Main {
+    // ================= the crawler =================
+    record Page(URI uri, int status, int depth, List<URI> links, Duration took) {}
+
+    static class Crawler {
+        private static final Pattern HREF = Pattern.compile("href\\s*=\\s*[\"']([^\"'#]+)", Pattern.CASE_INSENSITIVE);
+
+        private final HttpClient http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .followRedirects(HttpClient.Redirect.NORMAL)
+                .build();
+        private final URI start;
+        private final int maxPages, maxDepth;
+        private final Semaphore inFlight;                          // at most this many requests at once
+        private final Duration gap;                                // and at least this long between starts
+        private final ReentrantLock pace = new ReentrantLock();
+        private Instant nextStart = Instant.EPOCH;
+        private final Set<URI> seen = ConcurrentHashMap.newKeySet();
+        private final Map<URI, Page> pages = new ConcurrentHashMap<>();
+        private final Map<URI, Set<URI>> linkedFrom = new ConcurrentHashMap<>();
+        private final AtomicInteger busiest = new AtomicInteger(), running = new AtomicInteger();
+        private final List<String> disallowed = new ArrayList<>();
+
+        Crawler(URI start, int maxPages, int maxDepth, int parallel, Duration gap) {
+            this.start = start; this.maxPages = maxPages; this.maxDepth = maxDepth;
+            this.inFlight = new Semaphore(parallel); this.gap = gap;
+        }
+
+        Collection<Page> crawl() throws Exception {
+            readRobots();
+            List<URI> level = List.of(start);
+            seen.add(start);
+            try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {     // one cheap thread per page
+                for (int depth = 0; depth <= maxDepth && !level.isEmpty(); depth++) {
+                    int d = depth;
+                    List<Future<Page>> results = pool.invokeAll(level.stream().map(u -> (Callable<Page>) () -> fetch(u, d)).toList());
+                    List<URI> next = new ArrayList<>();
+                    for (Future<Page> f : results) {
+                        Page p = f.get();
+                        pages.put(p.uri(), p);
+                        for (URI link : p.links()) {
+                            linkedFrom.computeIfAbsent(link, k -> ConcurrentHashMap.newKeySet()).add(p.uri());
+                            if (seen.size() < maxPages && allowed(link) && seen.add(link)) next.add(link);
+                        }
+                    }
+                    level = next;
+                }
+            }
+            return pages.values();
+        }
+
+        private Page fetch(URI uri, int depth) throws InterruptedException {
+            inFlight.acquire();
+            try {
+                waitForTurn();
+                busiest.accumulateAndGet(running.incrementAndGet(), Math::max);
+                Instant t0 = Instant.now();
+                try {
+                    HttpRequest req = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(10))
+                            .header("User-Agent", "bean-to-bytecode-crawler/1.0 (a course example)").build();
+                    HttpResponse<String> res = http.send(req, HttpResponse.BodyHandlers.ofString());
+                    boolean html = res.headers().firstValue("content-type").orElse("").contains("text/html");
+                    List<URI> links = res.statusCode() == 200 && html ? links(uri, res.body()) : List.of();
+                    return new Page(uri, res.statusCode(), depth, links, Duration.between(t0, Instant.now()));
+                } catch (IOException e) {
+                    return new Page(uri, -1, depth, List.of(), Duration.between(t0, Instant.now()));
+                } finally {
+                    running.decrementAndGet();
+                }
+            } finally {
+                inFlight.release();
+            }
+        }
+
+        // a simple rate limit: each request starts at least 'gap' after the one before it
+        private void waitForTurn() throws InterruptedException {
+            Instant myTurn;
+            pace.lock();
+            try {
+                Instant now = Instant.now();
+                myTurn = nextStart.isAfter(now) ? nextStart : now;
+                nextStart = myTurn.plus(gap);
+            } finally {
+                pace.unlock();
+            }
+            Duration wait = Duration.between(Instant.now(), myTurn);
+            if (!wait.isNegative()) Thread.sleep(wait);
+        }
+
+        private List<URI> links(URI base, String html) {
+            List<URI> found = new ArrayList<>();
+            Matcher m = HREF.matcher(html);
+            while (m.find()) {
+                try {
+                    URI u = base.resolve(m.group(1).trim()).normalize();
+                    if (u.getScheme().startsWith("http") && Objects.equals(u.getHost(), start.getHost())
+                            && u.getPort() == start.getPort() && u.getPath().startsWith(start.getPath())) found.add(u);   // stay inside the start folder
+                } catch (IllegalArgumentException bad) { /* not a usable link: skip it */ }
+            }
+            return found;
+        }
+
+        private void readRobots() {
+            try {
+                var res = http.send(HttpRequest.newBuilder(start.resolve("/robots.txt")).build(), HttpResponse.BodyHandlers.ofString());
+                if (res.statusCode() == 200)
+                    res.body().lines().map(String::trim).filter(l -> l.toLowerCase().startsWith("disallow:"))
+                            .map(l -> l.substring(9).trim()).filter(s -> !s.isEmpty()).forEach(disallowed::add);
+            } catch (IOException | InterruptedException e) { /* no robots.txt: everything allowed */ }
+        }
+
+        private boolean allowed(URI u) { return disallowed.stream().noneMatch(p -> u.getPath().startsWith(p)); }
+
+        String report(Duration total) {
+            StringBuilder r = new StringBuilder();
+            Map<Integer, Long> byStatus = pages.values().stream().collect(Collectors.groupingBy(Page::status, TreeMap::new, Collectors.counting()));
+            r.append("pages fetched: ").append(pages.size()).append(", by status: ").append(byStatus).append('\n');
+            Map<Integer, Long> byDepth = pages.values().stream().collect(Collectors.groupingBy(Page::depth, TreeMap::new, Collectors.counting()));
+            r.append("pages at each depth: ").append(byDepth).append('\n');
+            r.append("skipped because of robots.txt: ").append(disallowed).append('\n');
+            pages.values().stream().filter(p -> p.status() != 200).sorted(Comparator.comparing(p -> p.uri().getPath()))
+                    .forEach(p -> r.append("broken: ").append(p.uri().getPath()).append(" (").append(p.status()).append("), linked from ")
+                            .append(linkedFrom.getOrDefault(p.uri(), Set.of()).stream().map(URI::getPath).sorted().toList()).append('\n'));
+            r.append("most requests at once: ").append(busiest.get()).append('\n');
+            return r.toString();
+        }
+    }
+
+    // ================= a small website to crawl, served by this same program =================
+    static HttpServer startSite() throws IOException {
+        Map<String, String> site = new LinkedHashMap<>();
+        site.put("/", page("Home", "/menu", "/about", "/blog/", "https://example.org/elsewhere"));
+        site.put("/menu", page("Menu", "/menu/coffee", "/menu/tea", "/"));
+        site.put("/menu/coffee", page("Coffee", "/menu/coffee#latte", "/menu", "/menu/cakes"));   // cakes doesn't exist
+        site.put("/menu/tea", page("Tea", "../menu", "/menu/tea?sort=name"));
+        site.put("/menu/tea?sort=name", page("Tea, sorted", "/menu"));
+        site.put("/about", page("About", "/about/team", "/admin/stats", "mailto:hello@example.org"));
+        site.put("/about/team", page("Team", "/about", "/about/old-team"));                        // old-team doesn't exist
+        site.put("/blog/", page("Blog", "post-1", "post-2", "post-3"));
+        for (int i = 1; i <= 3; i++) site.put("/blog/post-" + i, page("Post " + i, "/blog/", "/blog/post-" + (i % 3 + 1)));
+        site.put("/admin/stats", page("Admin", "/"));
+        site.put("/robots.txt", "User-agent: *\nDisallow: /admin/\n");
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/", ex -> {
+            String key = ex.getRequestURI().getRawPath() + (ex.getRequestURI().getRawQuery() == null ? "" : "?" + ex.getRequestURI().getRawQuery());
+            String body = site.get(key);
+            try { Thread.sleep(100); } catch (InterruptedException e) { }   // every page takes 100 ms to "build"
+            byte[] bytes = (body == null ? "not found" : body).getBytes(StandardCharsets.UTF_8);
+            ex.getResponseHeaders().set("Content-Type", key.endsWith(".txt") ? "text/plain" : "text/html; charset=utf-8");
+            ex.sendResponseHeaders(body == null ? 404 : 200, bytes.length);
+            ex.getResponseBody().write(bytes);
+            ex.close();
+        });
+        server.start();
+        return server;
+    }
+
+    static String page(String title, String... links) {
+        return "<html><head><title>" + title + "</title></head><body>"
+                + Arrays.stream(links).map(l -> "<a href=\"" + l + "\">" + l + "</a>").collect(Collectors.joining(" "))
+                + "</body></html>";
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length > 0) {                                  // crawl a real site: java Main https://... [pages]
+            Crawler c = new Crawler(URI.create(args[0]), args.length > 1 ? Integer.parseInt(args[1]) : 30, 6, 2, Duration.ofMillis(500));
+            Instant t0 = Instant.now();
+            c.crawl();
+            System.out.print(c.report(Duration.between(t0, Instant.now())));
+            System.out.println("took " + Duration.between(t0, Instant.now()).toSeconds() + " s");
+            return;
+        }
+        HttpServer server = startSite();
+        URI start = URI.create("http://localhost:" + server.getAddress().getPort() + "/");
+        try {
+            long[] millis = new long[2];
+            int[] parallel = {1, 4};
+            for (int i = 0; i < 2; i++) {
+                Crawler c = new Crawler(start, 50, 4, parallel[i], Duration.ofMillis(20));
+                Instant t0 = Instant.now();
+                c.crawl();
+                millis[i] = Duration.between(t0, Instant.now()).toMillis();
+                System.out.println("== " + parallel[i] + " request" + (parallel[i] == 1 ? "" : "s") + " at a time");
+                System.out.print(c.report(Duration.ofMillis(millis[i])));
+            }
+            System.out.println("4 at a time took less than two thirds as long: " + (millis[1] * 3 < millis[0] * 2));
+        } finally {
+            server.stop(0);
+        }
+    }
+}
+```
+
+```text
+== 1 request at a time
+pages fetched: 13, by status: {200=11, 404=2}
+pages at each depth: {0=1, 1=3, 2=6, 3=3}
+skipped because of robots.txt: [/admin/]
+broken: /about/old-team (404), linked from [/about/team]
+broken: /menu/cakes (404), linked from [/menu/coffee]
+most requests at once: 1
+== 4 requests at a time
+pages fetched: 13, by status: {200=11, 404=2}
+pages at each depth: {0=1, 1=3, 2=6, 3=3}
+skipped because of robots.txt: [/admin/]
+broken: /about/old-team (404), linked from [/about/team]
+broken: /menu/cakes (404), linked from [/menu/coffee]
+most requests at once: 4
+4 at a time took less than two thirds as long: true
+```
+
+</Run>
+
+<Callout kind="note">
+This one has no Run button on the website: the service that runs the examples allows no network connections at all, not even to a server inside the same program. The output above is from a real run with JDK 25. Copy the file, then <code>java Main.java</code> runs it with nothing else needed.
+</Callout>
+
+Both crawls find the same 13 pages and the same two broken links, and the four-at-a-time crawl takes well under two thirds of the time. More parallel requests would help less and less here: the site has only six pages at its widest level, and every request still has to wait its 20 ms turn.
+
+To crawl a real site, pass its address and a page limit: `java Main https://example.org/docs/ 30`. The program then sends at most two requests at once, half a second apart, and stays inside the start folder. Crawl only sites you own or have permission to crawl, and keep the limits low.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why are virtual threads a good fit for a crawler?", o:["They make the network faster","Each fetch spends almost all its time waiting, and a blocked virtual thread costs almost nothing, so the code can stay simple and blocking","They use more CPU cores","They avoid the need for locks"], a:1, w:"Virtual threads make one thread per request cheap."},
+{q:"If there can be one virtual thread per page, why have a Semaphore?", o:["Virtual threads need permits","To protect the website: it limits how many requests are open at once","To make the output sorted","To stop deadlocks"], a:1, w:"The limit is for the site's sake, not the JVM's."},
+{q:"Why is seen.add(link) used as the test, rather than seen.contains(link) followed by seen.add(link)?", o:["It's shorter","add returns false if the link was already there, so checking and marking happen in one atomic step","contains is slow","contains doesn't work on concurrent sets"], a:1, w:"Two separate calls leave a gap where two threads could both see 'not seen'."},
+{q:"What does URI.create(\"http://h/menu/coffee\").resolve(\"tea\") give?", o:["http://h/tea","http://h/menu/tea","http://h/menu/coffee/tea","tea"], a:1, w:"A relative link replaces the last part of the path."},
+{q:"What is robots.txt for?", o:["Listing every page","A site's request to crawlers about which paths to stay out of","Blocking all bots by force","Storing passwords"], a:1, w:"It's a request, which polite crawlers follow."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>One page, many addresses
+
+`http://Example.org/menu`, `http://example.org:80/menu` and `http://example.org/menu#tea` are the same page. Write `canonical(URI)` that turns links into one standard form, so the `seen` set counts each page once.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Canonical links">
+
+```java
+import java.net.URI;
+import java.util.*;
+
+public class Main {
+    // two links to the same page should count once: tidy them into one standard form
+    static URI canonical(URI u) {
+        String scheme = u.getScheme().toLowerCase();
+        String host = u.getHost().toLowerCase();
+        int port = u.getPort() == 80 && scheme.equals("http") || u.getPort() == 443 && scheme.equals("https") ? -1 : u.getPort();
+        String path = u.normalize().getPath();
+        if (path.isEmpty()) path = "/";
+        if (path.endsWith("/index.html")) path = path.substring(0, path.length() - "index.html".length());
+        try {
+            return new URI(scheme, null, host, port, path, u.getQuery(), null);   // no #fragment
+        } catch (Exception e) { throw new IllegalArgumentException(e); }
+    }
+
+    public static void main(String[] args) {
+        List<String> links = List.of("http://Example.org/menu", "http://example.org:80/menu", "http://example.org/a/../menu",
+                "http://example.org/menu#tea", "http://example.org/blog/index.html", "http://example.org/blog/",
+                "http://example.org", "http://example.org/menu?sort=name");
+        Set<URI> unique = new LinkedHashSet<>();
+        for (String l : links) {
+            URI c = canonical(URI.create(l));
+            System.out.printf("%-38s -> %s%n", l, c);
+            unique.add(c);
+        }
+        System.out.println(links.size() + " links, " + unique.size() + " different pages");
+    }
+}
+```
+
+```text
+http://Example.org/menu                -> http://example.org/menu
+http://example.org:80/menu             -> http://example.org/menu
+http://example.org/a/../menu           -> http://example.org/menu
+http://example.org/menu#tea            -> http://example.org/menu
+http://example.org/blog/index.html     -> http://example.org/blog/
+http://example.org/blog/               -> http://example.org/blog/
+http://example.org                     -> http://example.org/
+http://example.org/menu?sort=name      -> http://example.org/menu?sort=name
+8 links, 4 different pages
+```
+
+</Run>
+
+Lower-case the scheme and host (paths are case-sensitive, so leave those), drop the default port, normalise `..`, drop the fragment, and treat `index.html` as its folder. The query stays, because `?sort=name` can be a different page. In the crawler, call `canonical` on every link before `seen.add`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A token bucket
+
+The crawler's pace lock allows no bursts at all. A token bucket allows a short burst, then a steady rate: it holds up to 3 tokens, gains 2 a second, and each request spends one. Write it with time passed in, so it can be tested without waiting, and draw which attempts it allows.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A token bucket">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a token bucket: holds up to 'capacity' tokens, refilled at 'perSecond'; each request spends one.
+    // Short bursts are allowed, the long-run rate is capped. Time is passed in, so this runs the same every time.
+    static class TokenBucket {
+        private final double capacity, perSecond;
+        private double tokens;
+        private long lastMillis;
+        TokenBucket(double capacity, double perSecond, long nowMillis) {
+            this.capacity = capacity; this.perSecond = perSecond; this.tokens = capacity; this.lastMillis = nowMillis;
+        }
+        synchronized boolean tryTake(long nowMillis) {
+            tokens = Math.min(capacity, tokens + (nowMillis - lastMillis) / 1000.0 * perSecond);
+            lastMillis = nowMillis;
+            if (tokens < 1) return false;
+            tokens -= 1;
+            return true;
+        }
+    }
+
+    public static void main(String[] args) {
+        TokenBucket bucket = new TokenBucket(3, 2, 0);           // bursts of 3, then 2 per second
+        StringBuilder line = new StringBuilder();
+        int allowed = 0;
+        for (long t = 0; t < 3_000; t += 100) {                   // a request attempt every 100 ms for 3 seconds
+            boolean ok = bucket.tryTake(t);
+            if (ok) allowed++;
+            line.append(ok ? '#' : '.');
+        }
+        System.out.println(line + "  (# allowed, . refused, one mark per 100 ms)");
+        System.out.println(allowed + " of 30 attempts allowed: a burst of 3, then about 2 per second");
+    }
+}
+```
+
+```text
+###..#....#....#....#....#....  (# allowed, . refused, one mark per 100 ms)
+8 of 30 attempts allowed: a burst of 3, then about 2 per second
+```
+
+</Run>
+
+The first three attempts spend the full bucket, then one token comes back every 500 ms. Passing the time in, instead of calling `System.currentTimeMillis()` inside, is the same trick as the library's `Clock`: the test runs in no time and gives the same answer every run. In the crawler, `waitForTurn` would loop: try for a token, sleep briefly if none.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A better report
+
+From a list of crawled pages with their times, print the three slowest pages, the average and slowest time of the pages that worked, and an indented site map with the broken pages marked.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Report with streams">
+
+```java
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    record Page(String path, int status, int depth, long millis) {}
+
+    public static void main(String[] args) {
+        List<Page> pages = List.of(new Page("/", 200, 0, 140), new Page("/menu", 200, 1, 120), new Page("/about", 200, 1, 115),
+                new Page("/blog/", 200, 1, 480), new Page("/menu/coffee", 200, 2, 130), new Page("/menu/tea", 200, 2, 125),
+                new Page("/menu/cakes", 404, 3, 40), new Page("/blog/post-1", 200, 2, 910), new Page("/blog/post-2", 200, 2, 105));
+
+        System.out.println("slowest three:");
+        pages.stream().sorted(Comparator.comparingLong(Page::millis).reversed()).limit(3)
+                .forEach(p -> System.out.println("  " + p.millis() + " ms  " + p.path()));
+
+        LongSummaryStatistics times = pages.stream().filter(p -> p.status() == 200).mapToLong(Page::millis).summaryStatistics();
+        System.out.println("working pages: " + times.getCount() + ", average " + times.getAverage() + " ms, slowest " + times.getMax() + " ms");
+
+        System.out.println("site map:");
+        pages.stream().sorted(Comparator.comparing(Page::path)).forEach(p -> {
+            String[] parts = p.path().split("/");
+            int level = (int) Arrays.stream(parts).filter(s -> !s.isEmpty()).count();
+            String name = parts.length == 0 ? "/" : parts[parts.length - 1] + (p.path().endsWith("/") ? "/" : "");
+            System.out.println("  " + "  ".repeat(level) + name + (p.status() == 200 ? "" : "   <- " + p.status()));
+        });
+    }
+}
+```
+
+```text
+slowest three:
+  910 ms  /blog/post-1
+  480 ms  /blog/
+  140 ms  /
+working pages: 8, average 265.625 ms, slowest 910 ms
+site map:
+  /
+    about
+    blog/
+      post-1
+      post-2
+    menu
+      cakes   <- 404
+      coffee
+      tea
+```
+
+</Run>
+
+`summaryStatistics` gives count, average, minimum and maximum in one pass. Sorting the paths as strings puts every page right after its folder, so counting the parts of the path is enough to indent the map. To use this in the crawler, `Page` already records `took`; pass `pages.values()` in.
+
+</details>
+</div>
