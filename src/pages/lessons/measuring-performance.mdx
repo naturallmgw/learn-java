@@ -1,0 +1,720 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Measuring performance"
+track: k
+module: k8
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Performance work starts with a measurement, never a guess. You'll see why timing a loop with System.nanoTime usually lies, write a benchmark properly with JMH, find where a program spends its time with a sampling profiler and Java Flight Recorder, read thread dumps and spot a deadlock, and look inside a running JVM with jcmd and jstat. The project profiles a slow report generator, finds the two lines that cost about 90% of the time, and fixes them."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A question, then a tool
+
+<Fig name="k8-tools" wide caption="Each performance question has a tool made for it. <b>Benchmarks</b> compare two pieces of code. <b>Profilers</b> show where a whole program spends its time. <b>Heap histograms and dumps</b> show what fills memory. <b>Thread dumps</b> show what every thread is doing right now." />
+
+Three ideas carry this lesson:
+
+1. **Find the slow part before changing anything.** In most programs a few lines cost nearly all the time, and they're rarely the ones you'd guess. Optimising anything else makes the code worse and the program no faster.
+2. **The JVM makes naive timing lie.** Code runs slowly while it's interpreted, then fast once the JIT compiles it, and the JIT happily deletes work whose result is never used. A loop timed once with `System.nanoTime` measures a mixture of all of that.
+3. **Sampling shows reality with little overhead.** A sampling profiler looks at what each thread is doing a thousand times a second; the methods that appear most often are where the time goes. Java Flight Recorder does this inside the JVM, cheaply enough to leave on in production.
+
+## <span class="sec-tag">The theory</span>Benchmarks, profilers and the JDK's tools
+
+### Why micro-benchmarks lie
+
+| Trap | What happens | How JMH avoids it |
+|---|---|---|
+| no warm-up | the first iterations run in the interpreter or C1 | runs warm-up iterations first and throws them away |
+| dead code | the JIT sees the result isn't used and deletes the work | `Blackhole` and return values consume every result |
+| constant folding | inputs known at compile time are computed once | reads inputs from `@State` fields |
+| one run | a lucky or unlucky JIT decision or GC skews the number | several iterations and forked JVMs, with error bars |
+| loop optimisations | the JIT unrolls or hoists code across your timing loop | generates its own carefully written loop |
+
+**JMH** (Java Microbenchmark Harness) is the OpenJDK project's tool for this. You annotate methods with `@Benchmark`, JMH generates the harness at compile time, and it reports a score with an error margin. Results only mean something on the machine and JDK you ran them on.
+
+### Profilers
+
+- **Java Flight Recorder (JFR)** is built into the JVM. Start it with `java -XX:StartFlightRecording=duration=60s,filename=rec.jfr`, or attach later with `jcmd <pid> JFR.start`. It records method samples, allocations, GC, locks, I/O and your own custom events, with about 1% overhead. Read the file with `jfr view` or `jfr print`, or open it in **JDK Mission Control**.
+- **async-profiler** is a separate open-source tool that samples both Java and native frames, and draws **flame graphs**: each box is a method, its width the share of samples it appears in.
+- IDE profilers (IntelliJ IDEA's, VisualVM) are convenient front ends over the same ideas.
+
+Sampling profilers are statistical. A method that runs 1% of the time shows in about 1% of samples, with some noise. Because the JIT **inlines** small methods into their callers, a profile can attribute time to the caller; that's usually what you want, since that's where you'd make the change.
+
+### The JDK's command-line tools
+
+| Command | Shows |
+|---|---|
+| `jps -l` | running JVMs and their process ids |
+| `jcmd <pid> help` | every diagnostic command this JVM supports |
+| `jcmd <pid> Thread.print` | a thread dump: every thread's state and stack |
+| `jcmd <pid> GC.class_histogram` | number of objects and bytes per class |
+| `jcmd <pid> GC.heap_dump file.hprof` | a full heap dump, to analyse in Eclipse MAT or VisualVM |
+| `jcmd <pid> VM.flags` | the JVM's flags, including ones it chose itself |
+| `jstat -gcutil <pid> 1000` | heap occupancy and GC counts every second |
+
+### Thread states
+
+A thread dump shows each thread's state: `RUNNABLE` (running or ready to run, including waiting in native I/O), `BLOCKED` (waiting to enter a `synchronized` block), `WAITING` and `TIMED_WAITING` (in `wait`, `join`, `park` or `sleep`). Many threads `BLOCKED` on the same lock means contention; two threads each waiting for a lock the other holds is a **deadlock**, and the JVM detects that for you.
+
+<Callout kind="cs">
+The .NET equivalents are BenchmarkDotNet (for JMH), <code>dotnet-trace</code> and PerfView (for JFR and async-profiler), <code>dotnet-counters</code> (for jstat), and <code>dotnet-dump</code> (for heap and thread dumps). The ideas carry over directly.
+</Callout>
+
+## <span class="sec-tag">The code</span>Measuring properly
+
+First, how naive timing goes wrong. Three measurements of the same arithmetic:
+
+<Run title="1. Three ways to fool yourself">
+
+```java
+public class Main {
+    static long work(int n) {
+        long sum = 0;
+        for (int i = 0; i < n; i++) sum += (i * 31L) ^ (i >>> 3);
+        return sum;
+    }
+
+    static long timeIt(Runnable r) {
+        long t0 = System.nanoTime();
+        r.run();
+        return System.nanoTime() - t0;
+    }
+
+    public static void main(String[] args) {
+        long first = timeIt(() -> work(1_000_000));                  // cold: interpreted at first
+        for (int i = 0; i < 200; i++) work(1_000_000);               // warm up
+        long warm = timeIt(() -> work(1_000_000));
+        System.out.println("1. the first run is slower than a warm run: " + (first > warm * 2));
+
+        long[] keep = new long[1];
+        timeIt(() -> work(1_000_000));                               // result thrown away: the JIT may delete the work
+        timeIt(() -> keep[0] = work(1_000_000));                     // result kept: the work must happen
+        System.out.println("2. only the second timing surely measured the work; result kept: " + (keep[0] != 0));
+
+        long a = timeIt(() -> keep[0] += work(1_000_000));
+        long b = timeIt(() -> keep[0] += work(1_000_000));
+        long c = timeIt(() -> keep[0] += work(1_000_000));
+        long spread = Math.max(a, Math.max(b, c)) - Math.min(a, Math.min(b, c));
+        System.out.println("3. even warm runs differ from each other: " + (spread > 0));
+        System.out.println("so: warm up, use every result, repeat, and report the spread");
+    }
+}
+```
+
+```text
+1. the first run is slower than a warm run: true
+2. only the second timing surely measured the work; result kept: true
+3. even warm runs differ from each other: true
+so: warm up, use every result, repeat, and report the spread
+```
+
+</Run>
+
+The first run includes interpreting and compiling `work`. Whether the JIT removes the thrown-away call depends on what it inlines, which is exactly the problem: you can't tell from the code what you measured. And identical warm runs still vary because of other processes, CPU frequency changes and garbage collection.
+
+A small harness that does the basics right: warm-up, many measured rounds, a result that is always used, and the median and spread rather than one number. Timings vary by machine, so the output shown is from one run:
+
+<Run title="2. A tiny harness" check="skip">
+
+```java
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    static long sink;                                            // results end up here, so they're never dead code
+
+    static String bench(String name, LongSupplier task) {
+        for (int i = 0; i < 2_000; i++) sink += task.getAsLong(); // warm-up
+        long[] times = new long[51];
+        for (int r = 0; r < times.length; r++) {
+            long t0 = System.nanoTime();
+            for (int i = 0; i < 100; i++) sink += task.getAsLong();
+            times[r] = (System.nanoTime() - t0) / 100;
+        }
+        Arrays.sort(times);
+        return String.format("%-22s median %,8d ns   (fastest %,d, slowest %,d)", name, times[25], times[0], times[50]);
+    }
+
+    public static void main(String[] args) {
+        List<Integer> list = new ArrayList<>();
+        for (int i = 0; i < 10_000; i++) list.add(i);
+        Set<Integer> set = new HashSet<>(list);
+        int[] array = list.stream().mapToInt(Integer::intValue).toArray();
+
+        System.out.println(bench("ArrayList.contains", () -> list.contains(9_999) ? 1 : 0));
+        System.out.println(bench("HashSet.contains", () -> set.contains(9_999) ? 1 : 0));
+        System.out.println(bench("sum of List<Integer>", () -> { long s = 0; for (int x : list) s += x; return s; }));
+        System.out.println(bench("sum of int[]", () -> { long s = 0; for (int x : array) s += x; return s; }));
+        System.out.println("(sink " + (sink != 0) + ")");
+    }
+}
+```
+
+```text
+ArrayList.contains     median    3,166 ns   (fastest 3,095, slowest 6,804)
+HashSet.contains       median        6 ns   (fastest 5, slowest 23)
+sum of List<Integer>   median    5,931 ns   (fastest 5,869, slowest 8,407)
+sum of int[]           median      931 ns   (fastest 921, slowest 1,153)
+(sink true)
+```
+
+</Run>
+
+Searching a list checks every element; a hash set finds the element at once: about 500 times faster for 10,000 elements. Summing boxed `Integer`s means following a reference per element, so the primitive array is several times faster. A real harness would also fork fresh JVMs and compute confidence intervals, which is what JMH is for.
+
+The same kind of comparison with **JMH**. It needs the JMH library and its annotation processor (Maven or Gradle add them for you, as section 6 shows), and its benchmark classes must be in a package. Here is a benchmark and its real output:
+
+<Run title="3. A JMH benchmark" check="skip" lib="jmh">
+
+```java
+package bench;
+
+import org.openjdk.jmh.annotations.*;
+import org.openjdk.jmh.infra.Blackhole;
+import org.openjdk.jmh.runner.Runner;
+import org.openjdk.jmh.runner.options.OptionsBuilder;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+
+@BenchmarkMode(Mode.AverageTime)
+@OutputTimeUnit(TimeUnit.MICROSECONDS)
+@Warmup(iterations = 3, time = 1)
+@Measurement(iterations = 5, time = 1)
+@Fork(1)
+@State(Scope.Benchmark)
+public class Main {
+    @Param({"1000", "100000"})
+    int size;
+    List<String> list;
+    Set<String> set;
+    String missing = "nope";
+
+    @Setup
+    public void setUp() {
+        list = new ArrayList<>();
+        for (int i = 0; i < size; i++) list.add("drink-" + i);
+        set = new HashSet<>(list);
+    }
+
+    @Benchmark public boolean listContains() { return list.contains(missing); }
+    @Benchmark public boolean setContains() { return set.contains(missing); }
+
+    @Benchmark public void concatLoop(Blackhole bh) {
+        String s = "";
+        for (int i = 0; i < 100; i++) s += i;
+        bh.consume(s);
+    }
+
+    @Benchmark public void builderLoop(Blackhole bh) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 100; i++) sb.append(i);
+        bh.consume(sb.toString());
+    }
+
+    public static void main(String[] args) throws Exception {
+        new Runner(new OptionsBuilder().include(Main.class.getSimpleName()).build()).run();
+    }
+}
+```
+
+```text
+Benchmark          (size)  Mode  Cnt    Score    Error  Units
+Main.builderLoop     1000  avgt    5    0.209 ±  0.002  us/op
+Main.builderLoop   100000  avgt    5    0.193 ±  0.001  us/op
+Main.concatLoop      1000  avgt    5    1.177 ±  0.066  us/op
+Main.concatLoop    100000  avgt    5    1.246 ±  0.072  us/op
+Main.listContains    1000  avgt    5    1.213 ±  0.012  us/op
+Main.listContains  100000  avgt    5  204.833 ± 19.685  us/op
+Main.setContains     1000  avgt    5    0.001 ±  0.001  us/op
+Main.setContains   100000  avgt    5    0.002 ±  0.001  us/op
+```
+
+</Run>
+
+Read it like this: each score is microseconds per call, averaged over 5 one-second iterations after 3 warm-up iterations, and the error is a 99.9% confidence interval. `listContains` grows with the list size (1.2 µs to 205 µs: linear), `setContains` stays at about a nanosecond (constant). Building a string with `+=` in a loop is about six times slower than a `StringBuilder`, because each `+=` copies the whole string so far. The string benchmarks don't use `size`, so their two rows should match. To run it: compile with the JMH jars on the classpath and `javac -proc:full` (annotation processing is off by default since Java 23), then run `bench.Main`.
+
+A thread dump answers "what is it doing right now?", and the JVM can find deadlocks itself:
+
+<Run title="4. Thread dump and deadlock detection">
+
+```java
+import java.lang.management.*;
+import java.util.*;
+
+public class Main {
+    static final Object grinder = new Object(), milk = new Object();
+
+    static void take(Object first, Object second, String name) {
+        synchronized (first) {
+            try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+            synchronized (second) { System.out.println(name + " made a latte"); }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Thread a = new Thread(() -> take(grinder, milk, "Ana"), "barista-ana");
+        Thread b = new Thread(() -> take(milk, grinder, "Tom"), "barista-tom");
+        a.setDaemon(true); b.setDaemon(true);                     // let the JVM exit despite them
+        a.start(); b.start();
+        Thread.sleep(500);
+
+        ThreadMXBean threads = ManagementFactory.getThreadMXBean();
+        long[] stuck = threads.findDeadlockedThreads();
+        System.out.println("deadlocked threads: " + (stuck == null ? 0 : stuck.length));
+        ThreadInfo[] infos = threads.getThreadInfo(stuck, true, true);
+        Arrays.sort(infos, Comparator.comparing(ThreadInfo::getThreadName));
+        for (ThreadInfo t : infos) {
+            System.out.println("\"" + t.getThreadName() + "\" " + t.getThreadState());
+            System.out.println("    waiting for a lock held by \"" + t.getLockOwnerName() + "\"");
+            System.out.println("    at " + t.getStackTrace()[0].getMethodName() + " in " + t.getStackTrace()[0].getClassName());
+        }
+    }
+}
+```
+
+```text
+deadlocked threads: 2
+"barista-ana" BLOCKED
+    waiting for a lock held by "barista-tom"
+    at take in Main
+"barista-tom" BLOCKED
+    waiting for a lock held by "barista-ana"
+    at take in Main
+```
+
+</Run>
+
+Ana takes the grinder then wants the milk; Tom takes the milk then wants the grinder. Both are `BLOCKED` forever. `jcmd <pid> Thread.print` prints the same information for every thread, and ends with "Found one Java-level deadlock" when there is one. The fix is always the same: take locks in one agreed order everywhere.
+
+A sampling profiler in thirty lines. A background thread looks at the worker's stack every millisecond and counts which of our methods is on top:
+
+<Run title="5. A sampling profiler">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static long parse(int n) { long s = 0; for (int i = 0; i < n; i++) s += Integer.parseInt("" + (i % 1000)); return s; }
+    static long tally(int n) { long s = 0; for (int i = 0; i < n * 20; i++) s += i % 7; return s; }
+    static long sortCopy(int n) { int[] a = new Random(1).ints(n).toArray(); Arrays.sort(a); return a[0]; }
+
+    static long job() {
+        long r = 0;
+        for (int round = 0; round < 40; round++) r += parse(200_000) + tally(20_000) + sortCopy(20_000);
+        return r;
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, Integer> hits = new ConcurrentHashMap<>();
+        long[] result = new long[1];
+        Thread worker = new Thread(() -> result[0] = job(), "worker");
+        Thread sampler = new Thread(() -> {
+            while (worker.isAlive()) {
+                for (StackTraceElement f : worker.getStackTrace()) {
+                    if (f.getClassName().equals("Main") && !f.getMethodName().equals("job")) {
+                        hits.merge(f.getMethodName(), 1, Integer::sum);   // the first of our own frames
+                        break;
+                    }
+                }
+                try { Thread.sleep(1); } catch (InterruptedException e) { return; }
+            }
+        }, "sampler");
+        worker.start(); sampler.start();
+        worker.join(); sampler.join();
+
+        int total = hits.values().stream().mapToInt(Integer::intValue).sum();
+        List<Map.Entry<String, Integer>> top = new ArrayList<>(hits.entrySet());
+        top.sort(Map.Entry.<String, Integer>comparingByValue().reversed());
+        System.out.println("result " + (result[0] != 0) + ", samples taken: " + (total > 50));
+        System.out.println("hottest method: " + top.get(0).getKey());
+        System.out.println("it took more than half the samples: " + (top.get(0).getValue() * 2 > total));
+    }
+}
+```
+
+```text
+result true, samples taken: true
+hottest method: parse
+it took more than half the samples: true
+```
+
+</Run>
+
+`parse` builds a string and parses it back for each of 200,000 numbers, which costs more than the simple arithmetic in `tally` and sorting 20,000 ints together. Real profilers sample all threads, use the JVM's own safepoint-free mechanisms instead of `getStackTrace` (which briefly stops the thread), and draw the results as a flame graph, but the idea is exactly this.
+
+Java Flight Recorder can also record **your own events**, timed and with fields, alongside the JVM's. The recording is processed while the program runs:
+
+<Run title="6. Custom JFR events" check="local">
+
+```java
+import jdk.jfr.*;
+import jdk.jfr.consumer.RecordingStream;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    @Name("cafe.Order")
+    @Label("Order brewed")
+    static class OrderEvent extends Event {
+        @Label("Drink") String drink;
+        @Label("Cups") int cups;
+    }
+
+    static void brew(String drink, int cups) throws InterruptedException {
+        OrderEvent e = new OrderEvent();
+        e.begin();
+        Thread.sleep(cups * 20L);                 // the work being measured
+        e.drink = drink;
+        e.cups = cups;
+        e.commit();                               // records the event with its duration
+    }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, Long> slowest = new ConcurrentSkipListMap<>();
+        CountDownLatch seen = new CountDownLatch(4);
+        try (RecordingStream rs = new RecordingStream()) {
+            rs.enable("cafe.Order");
+            rs.onEvent("cafe.Order", ev -> {
+                slowest.merge(ev.getString("drink"), ev.getDuration().toMillis(), Math::max);
+                seen.countDown();
+            });
+            rs.startAsync();
+            brew("latte", 2);
+            brew("tea", 1);
+            brew("mocha", 4);
+            brew("latte", 3);
+            seen.await(10, TimeUnit.SECONDS);
+        }
+        slowest.forEach((drink, ms) -> System.out.println(drink + ": slowest brew at least " + (ms / 10 * 10) + " ms"));
+    }
+}
+```
+
+```text
+latte: slowest brew at least 60 ms
+mocha: slowest brew at least 80 ms
+tea: slowest brew at least 20 ms
+```
+
+</Run>
+
+Custom events cost almost nothing when recording is off, so you can leave them in production code and switch on recording when something is slow. In JDK Mission Control they appear on the same timeline as GC pauses and lock waits, which makes "the order slowed down because of a GC pause" visible at a glance.
+
+### Looking inside a running JVM
+
+The project's slow program, the "before" version below, was left running while these commands were run from a second terminal. `jps` finds it; `jcmd` asks it questions:
+
+```shell
+$ jps -l
+888 Shop
+$ jcmd 888 GC.class_histogram | head -6
+ num     #instances         #bytes  class name (module)
+-------------------------------------------------------
+   1:         60000        1440000  Shop$Order
+   2:         14801         552088  [B (java.base@25.0.5.1)
+   3:          1484         462704  [Ljava.lang.Object; (java.base@25.0.5.1)
+   4:         14724         353376  java.lang.String (java.base@25.0.5.1)
+$ jstat -gcutil 888 1000 3
+  S0     S1     E      O      M     CCS    YGC     YGCT     FGC    FGCT     CGC    CGCT       GCT
+     -      -  25.00  16.26  58.83   8.32      1     0.002     1     0.009     0     0.000     0.011
+     -  20.66  60.00  20.33  58.83   8.32      3     0.004     1     0.009     0     0.000     0.013
+     -  16.90  50.00  23.23  58.83   8.32      5     0.005     1     0.009     0     0.000     0.014
+$ jcmd 888 Thread.print
+"main" #3 [890] prio=5 os_prio=0 cpu=7176.62ms elapsed=7.21s tid=0x00007f5f28018b70 nid=890 runnable
+   java.lang.Thread.State: RUNNABLE
+	at java.util.ArrayList.indexOfRange(java.base@25.0.5.1/ArrayList.java:299)
+	at java.util.ArrayList.indexOf(java.base@25.0.5.1/ArrayList.java:287)
+	at java.util.ArrayList.contains(java.base@25.0.5.1/ArrayList.java:276)
+	at Shop.report(Shop.java:9)
+	at Shop.main(Shop.java:18)
+$ jcmd 888 JFR.start duration=15s filename=rec.jfr
+Started recording 1. The result will be written to:
+/tmp/k8b/rec.jfr
+$ jfr view hot-methods rec.jfr
+                            Java Methods that Execute the Most
+Method                                                                    Samples Percent
+------------------------------------------------------------------------- ------- -------
+Shop.report()                                                                 732  98.65%
+jdk.internal.util.DecimalDigits.uncheckedGetCharsLatin1(int, int, byte[])       8   1.08%
+java.util.ArrayList.indexOfRange(Object, int, int)                              2   0.27%
+$ jfr view allocation-by-class rec.jfr
+Object Type                                                 Allocation Pressure
+----------------------------------------------------------- -------------------
+java.lang.String                                                         67.31%
+byte[]                                                                   29.32%
+```
+
+The histogram shows the 60,000 `Order` records the program holds. `jstat` shows the young generation filling and being collected a few times a second, with almost no GC time. The thread dump catches `main` inside `ArrayList.contains`, called from line 9 of `report`. JFR's hot-methods view puts 98.65% of samples in `report` itself: the JIT inlined `contains` into it, so the samples land on the caller. Its allocation view says most of what the program allocates is strings. Together they point at two lines, and the project fixes them.
+
+<Callout kind="core">
+A naive profiler can only see a thread's stack when the thread reaches a <b>safepoint</b>, a point where the JVM knows exactly what every frame holds. Compiled loops often have no safepoint inside them, so such profilers show the time at the loop's exit instead of in the loop (<b>safepoint bias</b>). JFR and async-profiler avoid this by sampling threads with operating-system signals and decoding the stack wherever the thread happens to be, which is why their profiles are more accurate.
+</Callout>
+
+## <span class="sec-tag">The project</span>Find and fix the slow report
+
+A café's nightly report takes far too long. The program runs the report under a sampling profiler like program 5's, this time counting which line of `slowReport` each sample lands on, then runs a fixed version and checks that both give the same answer.
+
+<Run title="7. Profile, fix, verify">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    record Order(int id, String drink, int cents) {}
+
+    // the original: written quickly, works, slow
+    static String slowReport(List<Order> orders) {
+        List<String> drinkTills = new ArrayList<>();
+        String csv = "";
+        for (Order o : orders) {
+            String key = o.drink() + "@" + (o.id() % 3_000);
+            if (!drinkTills.contains(key)) drinkTills.add(key);          // a list used as a set
+            if (o.cents() > 450) csv += o.id() + ",";                      // += on a String in a loop
+        }
+        return drinkTills.size() + " drink/till pairs, " + csv.length() + " chars of big orders";
+    }
+
+    // the fix: a HashSet for lookups, a StringBuilder for building text
+    static String fastReport(List<Order> orders) {
+        Set<String> drinkTills = new HashSet<>();
+        StringBuilder csv = new StringBuilder();
+        for (Order o : orders) {
+            drinkTills.add(o.drink() + "@" + (o.id() % 3_000));
+            if (o.cents() > 450) csv.append(o.id()).append(',');
+        }
+        return drinkTills.size() + " drink/till pairs, " + csv.length() + " chars of big orders";
+    }
+
+    // samples the worker's stack each millisecond; counts the line of slowReport it is on
+    static Map<Integer, Integer> profile(Runnable task) throws InterruptedException {
+        Map<Integer, Integer> hits = new ConcurrentHashMap<>();
+        Thread worker = new Thread(task, "worker");
+        Thread sampler = new Thread(() -> {
+            while (worker.isAlive()) {
+                for (StackTraceElement f : worker.getStackTrace()) {
+                    if (f.getMethodName().equals("slowReport")) { hits.merge(f.getLineNumber(), 1, Integer::sum); break; }
+                }
+                try { Thread.sleep(1); } catch (InterruptedException e) { return; }
+            }
+        }, "sampler");
+        worker.start(); sampler.start();
+        worker.join(); sampler.join();
+        return hits;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String[] drinks = {"latte", "tea", "mocha", "flat white"};
+        List<Order> orders = new ArrayList<>();
+        for (int i = 0; i < 40_000; i++) orders.add(new Order(i, drinks[i % 4], 200 + (i * 7) % 300));
+
+        String[] out = new String[2];
+        long t0 = System.nanoTime();
+        Map<Integer, Integer> hits = profile(() -> out[0] = slowReport(orders));
+        long slow = System.nanoTime() - t0;
+
+        int total = hits.values().stream().mapToInt(Integer::intValue).sum();
+        int lookup = hits.getOrDefault(13, 0), concat = hits.getOrDefault(14, 0);
+        System.out.println("line 13, the list lookup, took more than half the samples: " + (lookup * 2 > total));
+        System.out.println("line 14, the string +=, took the second most: "
+                + hits.entrySet().stream().filter(e -> e.getKey() != 13).allMatch(e -> e.getValue() <= concat));
+        System.out.println("the two lines together took over 80%: " + ((lookup + concat) * 5 > total * 4));
+
+        t0 = System.nanoTime();
+        out[1] = fastReport(orders);
+        long fast = System.nanoTime() - t0;
+
+        System.out.println("slow: " + out[0]);
+        System.out.println("fast: " + out[1]);
+        System.out.println("same answer: " + out[0].equals(out[1]));
+        System.out.println("at least 5 times faster: " + (slow > fast * 5));
+    }
+}
+```
+
+```text
+line 13, the list lookup, took more than half the samples: true
+line 14, the string +=, took the second most: true
+the two lines together took over 80%: true
+slow: 3000 drink/till pairs, 37380 chars of big orders
+fast: 3000 drink/till pairs, 37380 chars of big orders
+same answer: true
+at least 5 times faster: true
+```
+
+</Run>
+
+What the profile showed, and why the fix works:
+
+- **`drinkTills.contains` on a list** scans up to 3,000 entries for each of 40,000 orders: about a hundred million string comparisons. A `HashSet` answers in one hash lookup, so this part goes from quadratic to linear.
+- **`csv += ...`** copies the whole string built so far each time, so building a 37,000-character string this way copies hundreds of millions of characters. A `StringBuilder` appends in place.
+- **Everything else**, like building each key on line 12, took a few percent of the samples, so it's left alone. The fixed code is no harder to read than the original, which is the best kind of optimisation.
+- The program checks that both versions give **the same answer**. A faster program that gives a different result is a bug, not an optimisation.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why is timing a loop once with System.nanoTime unreliable in Java?", o:["nanoTime is not precise","The first runs are interpreted, the JIT may remove unused work, and runs vary; one number mixes all of that","nanoTime is slow","The GC stops the clock"], a:1, w:"Warm-up, dead-code elimination and noise all distort a single measurement."},
+{q:"In JMH, why pass results to a Blackhole or return them?", o:["To save memory","So the JIT can't treat the benchmarked work as dead code and delete it","To print them","Blackholes make code faster"], a:1, w:"A result that is never used can be optimised away; consuming it keeps the work honest."},
+{q:"A service is slow and you don't know why. What should you do first?", o:["Rewrite the slowest-looking loop","Switch garbage collectors","Profile it (for example with JFR) to see where the time actually goes","Add more threads"], a:2, w:"Measure first; the hot spot is rarely where you'd guess."},
+{q:"A thread dump shows many threads BLOCKED on the same monitor. What does that suggest?", o:["A deadlock for certain","Lock contention: they're all waiting for one lock","They're waiting for I/O","The GC is running"], a:1, w:"BLOCKED means waiting to enter a synchronized block. Many on one lock means contention."},
+{q:"JFR's hot-methods view puts 98% of samples in report(), not in ArrayList.contains, which report calls in a loop. Why?", o:["contains is free","The JIT inlined contains into report, so samples land in the compiled report","JFR ignores JDK methods","report is recursive"], a:1, w:"Inlining merges small callees into their callers' compiled code."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Find the hot method
+
+Use the sampler idea from program 5 on a job that calls three methods: one that sorts a 20,000-element array, one that adds up `Math.sqrt` of every number below five million, and one that builds a 200-entry `HashMap`. Predict the hottest first, then print the top method and whether it took more than half of the samples.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Hot method">
+
+```java
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static long sortBig() { int[] a = new Random(7).ints(20_000).toArray(); Arrays.sort(a); return a[1]; }
+    static long roots() { double s = 0; for (int i = 0; i < 5_000_000; i++) s += Math.sqrt(i); return (long) s; }
+    static long smallMap() { Map<Integer, Integer> m = new HashMap<>(); for (int i = 0; i < 200; i++) m.put(i, i); return m.size(); }
+
+    public static void main(String[] args) throws Exception {
+        Map<String, Integer> hits = new ConcurrentHashMap<>();
+        Thread worker = new Thread(() -> { long r = 0; for (int i = 0; i < 30; i++) r += sortBig() + roots() + smallMap(); System.out.println("done " + (r != 0)); });
+        Thread sampler = new Thread(() -> {
+            while (worker.isAlive()) {
+                for (StackTraceElement f : worker.getStackTrace())
+                    if (f.getClassName().equals("Main") && !f.getMethodName().startsWith("lambda")) { hits.merge(f.getMethodName(), 1, Integer::sum); break; }
+                try { Thread.sleep(1); } catch (InterruptedException e) { return; }
+            }
+        });
+        worker.start(); sampler.start(); worker.join(); sampler.join();
+        int total = hits.values().stream().mapToInt(Integer::intValue).sum();
+        var top = Collections.max(hits.entrySet(), Map.Entry.comparingByValue());
+        System.out.println("hottest: " + top.getKey() + ", more than half: " + (top.getValue() * 2 > total));
+    }
+}
+```
+
+```text
+done true
+hottest: roots, more than half: true
+```
+
+</Run>
+
+Five million square roots win: each addition has to wait for the one before it, so the loop runs at the speed of one add after another. Sorting 20,000 ints takes about 300,000 comparisons, far fewer operations, and building a small map barely registers. Many people guess the sort, which is the point of measuring.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the deadlock
+
+Change program 4 so both baristas take the locks in the same order (grinder, then milk), and show that both lattes get made and `findDeadlockedThreads()` returns `null`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="No deadlock">
+
+```java
+import java.lang.management.*;
+
+public class Main {
+    static final Object grinder = new Object(), milk = new Object();
+
+    static void take(String name) {
+        synchronized (grinder) {                       // everyone: grinder first
+            try { Thread.sleep(100); } catch (InterruptedException e) { return; }
+            synchronized (milk) { System.out.println(name + " made a latte"); }
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Thread a = new Thread(() -> take("Ana")), b = new Thread(() -> take("Tom"));
+        a.start(); a.join(50);
+        b.start();
+        a.join(); b.join();
+        System.out.println("deadlocked threads: " + ManagementFactory.getThreadMXBean().findDeadlockedThreads());
+    }
+}
+```
+
+```text
+Ana made a latte
+Tom made a latte
+deadlocked threads: null
+```
+
+</Run>
+
+With one global order, a thread holding the milk can never be waiting for the grinder, so the cycle that makes a deadlock can't form. Tom simply waits until Ana is finished.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Allocation per call
+
+Performance problems are often allocation problems. Using the thread allocation counter from the memory lesson, measure the bytes allocated per call of three ways to format a price of 1234 cents as `"12.34"`: `String.format`, string concatenation, and a reused `StringBuilder` (cleared with `setLength(0)`).
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Allocation per call">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.function.IntFunction;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static final StringBuilder SB = new StringBuilder();
+    static int sink;
+
+    static long bytesPerCall(IntFunction<CharSequence> f) {
+        for (int i = 0; i < 20_000; i++) sink += f.apply(1234 + i % 7).length();
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < 100_000; i++) sink += f.apply(1234 + i % 7).length();
+        return (THREADS.getCurrentThreadAllocatedBytes() - before) / 100_000;
+    }
+
+    public static void main(String[] args) {
+        long format = bytesPerCall(c -> String.format("%d.%02d", c / 100, c % 100));
+        long concat = bytesPerCall(c -> c / 100 + "." + (c % 100 < 10 ? "0" : "") + c % 100);
+        long reused = bytesPerCall(c -> { SB.setLength(0); return SB.append(c / 100).append('.').append(c % 100 < 10 ? "0" : "").append(c % 100); });
+        System.out.println("String.format allocates the most: " + (format > concat && format > reused));
+        System.out.println("concatenation allocates a little: " + (concat > 0 && concat < format));
+        System.out.println("a reused StringBuilder allocates nothing: " + (reused == 0));
+        System.out.println("(sink " + (sink > 0) + ")");
+    }
+}
+```
+
+```text
+String.format allocates the most: true
+concatenation allocates a little: true
+a reused StringBuilder allocates nothing: true
+(sink true)
+```
+
+</Run>
+
+`String.format` parses the pattern and boxes its arguments on every call; concatenation allocates just the result string; a reused builder allocates nothing (as long as the caller doesn't need its own copy). That matters only in code that runs millions of times a second, which a profile would tell you.
+
+</details>
+</div>
