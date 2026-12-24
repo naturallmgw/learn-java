@@ -1,0 +1,1056 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Class files and bytecode"
+track: k
+module: k2
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "javac doesn't produce machine code. It produces a class file: a compact, precisely specified format holding a constant pool of names and values, and methods written as instructions for a stack machine. You'll take a class file apart byte by byte, read bytecode for arithmetic, loops, fields and method calls, learn the five invoke instructions and the descriptor language, and finally generate a brand-new class at run time and call it. The project asks you to predict the bytecode of five snippets before the program shows you the real thing."
+next:
+  href: lessons/jit-compiler/
+  label: "Next: The JIT compiler"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A file of tables, and a machine with a stack
+
+<Fig name="k2-bytecode" wide caption="A class file is a fixed sequence of tables. The <b>constant pool</b> holds every name, type and literal the class uses; methods refer to it by number. Each method's <b>Code</b> attribute is a list of instructions for a <b>stack machine</b>: values are pushed onto an operand stack, operated on and popped, with method parameters and local variables kept in numbered slots." />
+
+Three ideas carry this lesson:
+
+1. **Bytecode is the JVM's machine language.** It's what actually runs: first in the interpreter, then compiled to native code by the JIT. Java, Kotlin, Scala and Clojure all compile to it, which is why they can call each other.
+2. **It's a stack machine, not a register machine.** There are no CPU registers in bytecode. `a + b` becomes "push a, push b, add", and the add pops two values and pushes one. Each method declares how deep its stack gets and how many local slots it uses.
+3. **Everything symbolic is in the constant pool.** An instruction like `invokevirtual #13` doesn't contain the method name; it points to entry 13, which names the class, the method and its type. Linking those names to real methods happens at run time, which is what lets Java load and replace classes dynamically.
+
+## <span class="sec-tag">The theory</span>The class file format and the instruction set
+
+### The layout
+
+Every class file has the same structure, in this order:
+
+| Part | What it holds |
+|---|---|
+| magic | the four bytes `CA FE BA BE` |
+| version | minor and major version: major **69** is Java 25 (Java 8 was 52, add one per release) |
+| constant pool | numbered entries: UTF-8 strings, class names, field and method references, numbers, string literals |
+| access flags | `public`, `final`, `abstract`, `interface`, `enum`, `record`... as bit flags |
+| this, super, interfaces | references into the constant pool |
+| fields | name, descriptor, flags, attributes for each field |
+| methods | the same, plus a `Code` attribute with the bytecode |
+| attributes | extra information: source file name, inner classes, record components, permitted subclasses... |
+
+A JVM that reads a class file with a higher major version than it supports refuses it with `UnsupportedClassVersionError`. That's the error you see when code compiled for Java 25 is run on Java 21.
+
+### Descriptors
+
+Types are written in a compact **descriptor** language:
+
+| Descriptor | Type |
+|---|---|
+| `I` `J` `Z` `B` `C` `S` `F` `D` | `int`, `long`, `boolean`, `byte`, `char`, `short`, `float`, `double` |
+| `V` | `void` (return types only) |
+| `Ljava/lang/String;` | a class: `L`, the name with slashes, `;` |
+| `[I`, `[[Ljava/lang/String;` | arrays: one `[` per dimension |
+| `(ILjava/lang/String;)Z` | a method taking `int, String` and returning `boolean` |
+
+Generic type arguments aren't in descriptors (`List<String>` is just `Ljava/util/List;`); that's type erasure. They are kept separately in a `Signature` attribute, for reflection and the compiler.
+
+### The stack, the locals and the frame
+
+When a method is called, the JVM creates a **frame** with an array of local variable **slots** and an empty **operand stack**. For an instance method, slot 0 holds `this`; parameters follow; then local variables. `long` and `double` take two slots each. The class file records each method's `max_stack` and `max_locals`, so the frame's size is known before the method starts.
+
+### The instruction families
+
+Instructions are one byte (hence "byte"code), sometimes followed by operands. The first letter often says the type: `i` int, `l` long, `f` float, `d` double, `a` reference.
+
+| Family | Examples |
+|---|---|
+| constants | `iconst_0`..`iconst_5`, `bipush 100`, `sipush 1000`, `ldc` (from the constant pool) |
+| locals | `iload_1`, `istore 4`, `aload_0`, `astore_2`, `iinc 3, 1` |
+| arithmetic | `iadd`, `isub`, `imul`, `idiv`, `irem`, `ineg`, `ishl`, `iand`, ... |
+| conversions | `i2l`, `l2i`, `i2d`, `d2i`, `i2c`, ... |
+| comparisons and jumps | `ifeq`, `ifne`, `if_icmpgt`, `if_acmpne`, `ifnull`, `goto`, `tableswitch`, `lookupswitch` |
+| objects | `new`, `getfield`, `putfield`, `getstatic`, `putstatic`, `instanceof`, `checkcast` |
+| arrays | `newarray`, `anewarray`, `iaload`, `iastore`, `arraylength` |
+| stack juggling | `dup`, `pop`, `swap` |
+| calls | `invokestatic`, `invokevirtual`, `invokeinterface`, `invokespecial`, `invokedynamic` |
+| leaving | `ireturn`, `areturn`, `return`, `athrow` |
+
+### The five ways to call a method
+
+| Instruction | Used for |
+|---|---|
+| `invokestatic` | static methods: no receiver, target known at link time |
+| `invokevirtual` | ordinary instance methods of classes: picks the override based on the object's real class |
+| `invokeinterface` | methods called through an interface type |
+| `invokespecial` | constructors (`<init>`), `super.m()`, and (in older class files) private methods: no virtual lookup |
+| `invokedynamic` | the call site is linked on first use by a bootstrap method: used for lambdas, string `+` and pattern `switch` |
+
+### javap
+
+The JDK's `javap` tool prints a class file. `javap -c` shows bytecode, `-p` includes private members, and `-v` shows everything, including the constant pool:
+
+```shell
+$ javap -c -p Cup
+public class Cup {
+  private int sips;
+
+  public Cup(int);
+    Code:
+         0: aload_0
+         1: invokespecial #1                  // Method java/lang/Object."<init>":()V
+         4: aload_0
+         5: iload_1
+         6: putfield      #7                  // Field sips:I
+         9: return
+
+  public int drink(int);
+    Code:
+         0: iload_1
+         1: aload_0
+         2: getfield      #7                  // Field sips:I
+         5: invokestatic  #13                 // Method java/lang/Math.min:(II)I
+         8: istore_2
+         9: aload_0
+        10: dup
+        11: getfield      #7                  // Field sips:I
+        14: iload_2
+        15: isub
+        16: putfield      #7                  // Field sips:I
+        19: iload_2
+        20: ireturn
+}
+```
+
+The numbers on the left are byte offsets within the method, and `#7` is a constant pool index; javap prints what it points to as a comment. The online runner can't run `javap`, so the programs in this lesson use the JDK's own **ClassFile API** (`java.lang.classfile`, final since Java 24) to read their own class files, which works anywhere.
+
+<Callout kind="cs">
+C# compiles to CIL (Common Intermediate Language) for the .NET runtime, which is also a stack machine with metadata tables. <code>ldarg.0</code>, <code>add</code> and <code>callvirt</code> correspond to <code>iload_0</code>, <code>iadd</code> and <code>invokevirtual</code>. The big difference is generics: CIL keeps them in the bytecode, Java erases them.
+</Callout>
+
+## <span class="sec-tag">The code</span>Reading class files
+
+A class file starts with `CAFEBABE` and a version number. This program reads its own class file, byte by byte for the header, then with the ClassFile API for the rest:
+
+<Run title="1. Take Main.class apart">
+
+```java
+import java.lang.classfile.*;
+import java.io.InputStream;
+
+public class Main {
+    private static final String GREETING = "hello";
+    private int count;
+
+    int bump() { return ++count; }
+
+    public static void main(String[] args) throws Exception {
+        byte[] b;
+        try (InputStream in = Main.class.getResourceAsStream("Main.class")) { b = in.readAllBytes(); }
+        System.out.printf("size %d bytes%n", b.length);
+        System.out.printf("magic %02X %02X %02X %02X%n", b[0], b[1], b[2], b[3]);
+        int major = ((b[6] & 0xff) << 8) | (b[7] & 0xff);
+        int cpCount = ((b[8] & 0xff) << 8) | (b[9] & 0xff);
+        System.out.println("major version " + major + " (Java " + (major - 44) + ")");
+        System.out.println("constant pool entries: " + (cpCount - 1));
+
+        ClassModel cm = ClassFile.of().parse(b);
+        System.out.println("this class:  " + cm.thisClass().asInternalName());
+        System.out.println("super class: " + cm.superclass().orElseThrow().asInternalName());
+        System.out.println("flags:       " + cm.flags().flags());
+        cm.fields().forEach(f -> System.out.println("field   " + f.fieldName() + " " + f.fieldType() + " " + f.flags().flags()));
+        cm.methods().forEach(m -> System.out.println("method  " + m.methodName() + m.methodType() + " " + m.flags().flags()));
+    }
+}
+```
+
+```text
+size 4125 bytes
+magic CA FE BA BE
+major version 69 (Java 25)
+constant pool entries: 234
+this class:  Main
+super class: java/lang/Object
+flags:       [SUPER]
+field   GREETING Ljava/lang/String; [PRIVATE, STATIC, FINAL]
+field   count I [PRIVATE]
+method  <init>()V []
+method  bump()I []
+method  main([Ljava/lang/String;)V [PUBLIC, STATIC]
+method  lambda$main$1(Ljava/lang/classfile/MethodModel;)V [PRIVATE, STATIC, SYNTHETIC]
+method  lambda$main$0(Ljava/lang/classfile/FieldModel;)V [PRIVATE, STATIC, SYNTHETIC]
+```
+
+</Run>
+
+The size depends on how much debugging information javac included, but the shape never changes. The two lambdas in `main` became private `SYNTHETIC` methods, `lambda$main$0` and `lambda$main$1`: code the compiler wrote for you. (The class flags show `SUPER` but not `PUBLIC` because the Run button compiles programs with the top-level `public` removed; compiled on your machine, it would say `[PUBLIC, SUPER]`.) Notice `<init>`: constructors are methods with that special name. If the class had a static initialiser it would appear as `<clinit>`; `GREETING` doesn't need one, because a `static final` constant is stored directly as a field attribute.
+
+Arithmetic and locals. The helper `dis` is a tiny version of `javap -c`: it reads a method's instructions and prints each with its byte offset.
+
+<Run title="2. Arithmetic on the operand stack">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static int add(int a, int b) { return a + b; }
+    static int area(int w, int h) { return w * h + 2 * (w + h); }
+    static long widen(int x) { return x * 1000L; }
+    static double half(int x) { return x / 2.0; }
+    static int constants() { int a = 5, b = 100, c = 1000, d = 100_000; return a + b + c + d; }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (String m : List.of("add", "area", "widen", "half", "constants"))
+            System.out.print(m + ":\n" + dis(Main.class, m));
+    }
+}
+```
+
+```text
+add:
+   0: iload_0
+   1: iload_1
+   2: iadd
+   3: ireturn
+area:
+   0: iload_0
+   1: iload_1
+   2: imul
+   3: iconst_2
+   4: iload_0
+   5: iload_1
+   6: iadd
+   7: imul
+   8: iadd
+   9: ireturn
+widen:
+   0: iload_0
+   1: i2l
+   2: ldc2_w 1000
+   5: lmul
+   6: lreturn
+half:
+   0: iload_0
+   1: i2d
+   2: ldc2_w 2.0
+   5: ddiv
+   6: dreturn
+constants:
+   0: iconst_5
+   1: istore_0
+   2: bipush 100
+   4: istore_1
+   5: sipush 1000
+   8: istore_2
+   9: ldc 100000
+  11: istore_3
+  12: iload_0
+  13: iload_1
+  14: iadd
+  15: iload_2
+  16: iadd
+  17: iload_3
+  18: iadd
+  19: ireturn
+```
+
+</Run>
+
+Read `area` with the stack in mind: push w, push h, multiply (one value left), push 2, push w, push h, add, multiply, add. That's exactly the order of operations in `w * h + 2 * (w + h)`, flattened. In `widen`, `i2l` converts the int to a long before the long multiply `lmul`, and `ldc2_w` loads the long constant from the constant pool. In `constants`, small numbers get the shortest instruction: `iconst_5` (one byte), `bipush 100` (two), `sipush 1000` (three), and only 100,000 needs the constant pool.
+
+Loops and conditions become jumps to byte offsets:
+
+<Run title="3. Loops, ifs and switches">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static int sumTo(int n) {
+        int s = 0;
+        for (int i = 1; i <= n; i++) s += i;
+        return s;
+    }
+
+    static String size(int ml) {
+        if (ml < 250) return "small";
+        else if (ml < 400) return "medium";
+        return "large";
+    }
+
+    static int dense(int day) {
+        switch (day) { case 1: return 10; case 2: return 20; case 3: return 30; default: return 0; }
+    }
+
+    static int sparse(int code) {
+        switch (code) { case 7: return 1; case 404: return 2; case 9000: return 3; default: return 0; }
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (String m : List.of("sumTo", "size", "dense", "sparse"))
+            System.out.print(m + ":\n" + dis(Main.class, m));
+        System.out.println("sumTo(100) = " + sumTo(100));
+    }
+}
+```
+
+```text
+sumTo:
+   0: iconst_0
+   1: istore_1
+   2: iconst_1
+   3: istore_2
+   4: iload_2
+   5: iload_0
+   6: if_icmpgt 19
+   9: iload_1
+  10: iload_2
+  11: iadd
+  12: istore_1
+  13: iinc 2, 1
+  16: goto 4
+  19: iload_1
+  20: ireturn
+size:
+   0: iload_0
+   1: sipush 250
+   4: if_icmpge 10
+   7: ldc "small"
+   9: areturn
+  10: iload_0
+  11: sipush 400
+  14: if_icmpge 20
+  17: ldc "medium"
+  19: areturn
+  20: ldc "large"
+  22: areturn
+dense:
+   0: iload_0
+   1: tableswitch
+  28: bipush 10
+  30: ireturn
+  31: bipush 20
+  33: ireturn
+  34: bipush 30
+  36: ireturn
+  37: iconst_0
+  38: ireturn
+sparse:
+   0: iload_0
+   1: lookupswitch
+  36: iconst_1
+  37: ireturn
+  38: iconst_2
+  39: ireturn
+  40: iconst_3
+  41: ireturn
+  42: iconst_0
+  43: ireturn
+sumTo(100) = 5050
+```
+
+</Run>
+
+There's no `for` or `while` in bytecode, only conditional jumps (`if_icmpgt 19`: "if the top two ints compare greater, go to offset 19") and `goto`. `i++` on a local becomes the single instruction `iinc 2, 1`. A `switch` with close-together cases compiles to a `tableswitch`, a jump table indexed directly by the value; scattered cases become a `lookupswitch`, a sorted list searched for the key. (This mini-disassembler doesn't print the switch tables; `javap -c` does.)
+
+Objects and fields. Creating an object takes three instructions, and the middle one, `dup`, is the classic puzzle:
+
+<Run title="4. new, dup and fields">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    static class Cup {
+        private int sips;
+        static int made;
+        Cup(int sips) { this.sips = sips; made++; }
+        int drink(int n) {
+            int taken = Math.min(n, sips);
+            sips -= taken;
+            return taken;
+        }
+    }
+
+    static Cup make() { return new Cup(10); }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.print("make:\n" + dis(Main.class, "make"));
+        System.out.print("Cup.<init>:\n" + dis(Cup.class, "<init>"));
+        System.out.print("Cup.drink:\n" + dis(Cup.class, "drink"));
+        Cup c = make();
+        System.out.println("drank " + c.drink(4) + ", then " + c.drink(9) + ", cups made " + Cup.made);
+    }
+}
+```
+
+```text
+make:
+   0: new Main$Cup
+   3: dup
+   4: bipush 10
+   6: invokespecial Main$Cup.<init>(I)V
+   9: areturn
+Cup.<init>:
+   0: aload_0
+   1: invokespecial java/lang/Object.<init>()V
+   4: aload_0
+   5: iload_1
+   6: putfield Main$Cup.sips I
+   9: getstatic Main$Cup.made I
+  12: iconst_1
+  13: iadd
+  14: putstatic Main$Cup.made I
+  17: return
+Cup.drink:
+   0: iload_1
+   1: aload_0
+   2: getfield Main$Cup.sips I
+   5: invokestatic java/lang/Math.min(II)I
+   8: istore_2
+   9: aload_0
+  10: dup
+  11: getfield Main$Cup.sips I
+  14: iload_2
+  15: isub
+  16: putfield Main$Cup.sips I
+  19: iload_2
+  20: ireturn
+drank 4, then 6, cups made 1
+```
+
+</Run>
+
+`new` only allocates the memory and pushes a reference to the uninitialised object. `dup` copies that reference, because `invokespecial Cup.<init>` will consume one copy to run the constructor, and the other copy is what `make` returns. In the constructor, the first thing that happens is `invokespecial Object.<init>`: every constructor calls its superclass constructor first, even when you didn't write `super()`. `made++` on a static field is `getstatic`, `iconst_1`, `iadd`, `putstatic`: four instructions, which is exactly why `count++` isn't atomic across threads. Note the class name `Main$Cup`: a nested class gets its own class file.
+
+The five call instructions, one of each:
+
+<Run title="5. The five invoke instructions">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+import java.util.function.*;
+
+public class Main {
+    interface Drink { int price(); }
+    static class Latte implements Drink {
+        public int price() { return 320; }
+        @Override public String toString() { return "latte " + super.toString().length(); }
+    }
+
+    static int calls(Latte latte, Drink drink, List<String> list) {
+        int a = Math.abs(-3);                       // invokestatic
+        int b = latte.price();                      // invokevirtual: a class type
+        int c = drink.price();                      // invokeinterface: an interface type
+        int d = list.size();                        // invokeinterface too
+        Supplier<Latte> make = Latte::new;          // invokedynamic: a lambda or method reference
+        return a + b + c + d + make.get().price();  // invokeinterface on Supplier.get, then invokevirtual
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    public static void main(String[] args) throws Exception {
+        String code = dis(Main.class, "calls");
+        code.lines().filter(l -> l.contains("invoke")).forEach(System.out::println);
+        System.out.println("Latte.toString uses invokespecial for super:");
+        dis(Latte.class, "toString").lines().filter(l -> l.contains("invoke")).forEach(System.out::println);
+        System.out.println("result " + calls(new Latte(), new Latte(), List.of("x", "y")));
+    }
+}
+```
+
+```text
+   2: invokestatic java/lang/Math.abs(I)I
+   7: invokevirtual Main$Latte.price()I
+  13: invokeinterface Main$Drink.price()I
+  21: invokeinterface java/util/List.size()I
+  28: invokedynamic get()Ljava/util/function/Supplier;
+  47: invokeinterface java/util/function/Supplier.get()Ljava/lang/Object;
+  55: invokevirtual Main$Latte.price()I
+Latte.toString uses invokespecial for super:
+   1: invokespecial java/lang/Object.toString()Ljava/lang/String;
+   4: invokevirtual java/lang/String.length()I
+   7: invokedynamic makeConcatWithConstants(I)Ljava/lang/String;
+result 965
+```
+
+</Run>
+
+`invokevirtual` and `invokeinterface` both look at the receiver's actual class to choose the method, which is how polymorphism works. `invokespecial` skips that lookup: `super.toString()` must call `Object.toString` even though `Latte` overrides it. And the method reference `Latte::new` doesn't create a class in the class file at all; `invokedynamic` asks a bootstrap method to make a `Supplier` the first time the line runs. You'll see more of what javac generates in the "What javac writes for you" lesson.
+
+Descriptors are everywhere: in class files, in reflection and in the `java.lang.invoke` API. Java can produce them for you:
+
+<Run title="6. Descriptors">
+
+```java
+import java.lang.constant.*;
+import java.lang.invoke.MethodType;
+import java.util.*;
+
+public class Main {
+    record Order(String drink, int qty) {}
+
+    static boolean check(int id, String name, double[] prices, List<String> tags) { return true; }
+
+    public static void main(String[] args) throws Exception {
+        for (Class<?> c : List.of(int.class, long.class, boolean.class, void.class, String.class, int[].class, String[][].class, Order.class))
+            System.out.printf("%-22s %s%n", c.getTypeName(), c.descriptorString());
+
+        var m = Main.class.getDeclaredMethod("check", int.class, String.class, double[].class, List.class);
+        MethodType mt = MethodType.methodType(m.getReturnType(), m.getParameterTypes());
+        System.out.println("check: " + mt.toMethodDescriptorString());
+        System.out.println("generic signature still known to reflection: " + m.toGenericString());
+
+        MethodTypeDesc desc = MethodTypeDesc.ofDescriptor("(JLjava/lang/String;)[I");
+        System.out.println("(JLjava/lang/String;)[I takes " + desc.parameterList().stream().map(ClassDesc::displayName).toList()
+                + " and returns " + desc.returnType().displayName());
+    }
+}
+```
+
+```text
+int                    I
+long                   J
+boolean                Z
+void                   V
+java.lang.String       Ljava/lang/String;
+int[]                  [I
+java.lang.String[][]   [[Ljava/lang/String;
+Main$Order             LMain$Order;
+check: (ILjava/lang/String;[DLjava/util/List;)Z
+generic signature still known to reflection: static boolean Main.check(int,java.lang.String,double[],java.util.List<java.lang.String>)
+(JLjava/lang/String;)[I takes [long, String] and returns int[]
+```
+
+</Run>
+
+`List<String>` becomes just `Ljava/util/List;` in the descriptor: generics are erased in bytecode. Reflection can still print `List<String>` because javac keeps the generic signature in a separate attribute.
+
+The ClassFile API can also write class files. This program builds a class that has never existed as source code, loads it as a hidden class and calls its method:
+
+<Run title="7. Generate a class at run time">
+
+```java
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.lang.invoke.*;
+import static java.lang.constant.ConstantDescs.*;
+
+public class Main {
+    public static void main(String[] args) throws Throwable {
+        MethodTypeDesc intToInt = MethodTypeDesc.of(CD_int, CD_int);
+
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("Doubler"), cls -> cls
+                .withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL)
+                .withMethodBody("twiceAndOne", intToInt, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> code
+                        .iload(0)          // push the argument
+                        .iconst_2()        // push 2
+                        .imul()            // multiply
+                        .iconst_1()        // push 1
+                        .iadd()            // add
+                        .ireturn()));      // return the int on top of the stack
+
+        System.out.println("generated " + bytes.length + " bytes, magic "
+                + String.format("%02X%02X%02X%02X", bytes[0], bytes[1], bytes[2], bytes[3]));
+
+        MethodHandles.Lookup lookup = MethodHandles.lookup().defineHiddenClass(bytes, true);
+        MethodHandle twice = lookup.findStatic(lookup.lookupClass(), "twiceAndOne", MethodType.methodType(int.class, int.class));
+        for (int x : new int[] {1, 5, 20}) System.out.println("twiceAndOne(" + x + ") = " + (int) twice.invokeExact(x));
+
+        // a method that adds two values it never pushed
+        try {
+            ClassFile.of().build(ClassDesc.of("Broken"), cls -> cls
+                    .withMethodBody("bad", MethodTypeDesc.of(CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                            code -> code.iadd().ireturn()));
+        } catch (IllegalArgumentException e) {
+            System.out.println("the ClassFile API refuses: " + e.getMessage().lines().findFirst().orElse(""));
+        }
+        // switch off the API's checks and hand the bad bytes to the JVM anyway
+        byte[] broken = ClassFile.of(ClassFile.StackMapsOption.DROP_STACK_MAPS).build(ClassDesc.of("Broken"), cls -> cls
+                .withMethodBody("bad", MethodTypeDesc.of(CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                        code -> code.iadd().ireturn()));
+        try {
+            MethodHandles.lookup().defineHiddenClass(broken, true);
+        } catch (VerifyError e) {
+            System.out.println("the JVM's verifier refuses: " + e.getMessage().lines().findFirst().orElse(""));
+        }
+    }
+}
+```
+
+```text
+generated 119 bytes, magic CAFEBABE
+twiceAndOne(1) = 3
+twiceAndOne(5) = 11
+twiceAndOne(20) = 41
+the ClassFile API refuses: Operand stack underflow at bytecode offset 0 of method bad()
+the JVM's verifier refuses: Operand stack underflow
+```
+
+</Run>
+
+The second class adds two values that were never pushed. The ClassFile API notices while it computes the stack maps; with its checks switched off, the bad bytes reach the JVM, and its **verifier** refuses them. The verifier checks every class before it runs (types on the stack, jump targets, stack depth), so badly formed bytecode is rejected at load time instead of crashing the JVM. Frameworks like Spring, Hibernate and Mockito generate classes like this all the time, which is why the JDK now ships an official API for it.
+
+<Callout kind="core">
+The verifier is fast because of the <code>StackMapTable</code> attribute: at every jump target, javac records the types in the locals and on the stack, so the verifier can check each method in one straight pass instead of simulating every path. Since Java 7 every class file of version 50 or later must have stack maps, which is why tools that rewrite bytecode have to recompute them, and why an API like <code>java.lang.classfile</code> does it for you.
+</Callout>
+
+## <span class="sec-tag">The project</span>Predict the bytecode
+
+For each of five snippets, the program holds a prediction of its bytecode written before compiling, disassembles the real method, and compares them instruction by instruction. Read each snippet and make your own prediction first, then run it.
+
+<Run title="8. Prediction check">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.instruction.*;
+import java.util.*;
+
+public class Main {
+    private int total;
+
+    static int max(int a, int b) { return a > b ? a : b; }                 // 1. a conditional
+    void addSip(int n) { total += n; }                                      // 2. a field update
+    static int[] pair(int x) { return new int[] { x, x + 1 }; }            // 3. an array
+    static boolean isTea(Object o) { return o instanceof String s && s.startsWith("tea"); }  // 4. a pattern
+    static long fact(int n) { return n <= 1 ? 1 : n * fact(n - 1); }      // 5. recursion
+
+    static final Map<String, List<String>> PREDICTED = new LinkedHashMap<>();
+    static {
+        PREDICTED.put("max", List.of("iload_0", "iload_1", "if_icmple", "iload_0", "goto", "iload_1", "ireturn"));
+        PREDICTED.put("addSip", List.of("aload_0", "dup", "getfield", "iload_1", "iadd", "putfield", "return"));
+        PREDICTED.put("pair", List.of("iconst_2", "newarray", "dup", "iconst_0", "iload_0", "iastore",
+                                      "dup", "iconst_1", "iload_0", "iconst_1", "iadd", "iastore", "areturn"));
+        PREDICTED.put("isTea", List.of("aload_0", "instanceof", "ifeq", "aload_0", "checkcast", "astore_1",
+                                       "aload_1", "ldc", "invokevirtual", "ifeq", "iconst_1", "goto", "iconst_0", "ireturn"));
+        PREDICTED.put("fact", List.of("iload_0", "iconst_1", "if_icmpgt", "lconst_1", "goto",
+                                      "iload_0", "i2l", "iload_0", "iconst_1", "isub", "invokestatic", "lmul", "lreturn"));
+    }
+
+    // a tiny javap: prints the bytecode of one method, using the JDK's ClassFile API (java.lang.classfile)
+    static String dis(Class<?> owner, String method) throws Exception {
+        byte[] bytes;
+        try (var in = owner.getResourceAsStream("/" + owner.getName().replace('.', '/') + ".class")) { bytes = in.readAllBytes(); }
+        StringBuilder sb = new StringBuilder();
+        for (MethodModel m : ClassFile.of().parse(bytes).methods()) {
+            if (!m.methodName().equalsString(method)) continue;
+            CodeModel code = m.code().orElseThrow();
+            Map<Label, Integer> at = new HashMap<>();
+            int pc = 0;
+            for (CodeElement e : code) {
+                if (e instanceof LabelTarget t) at.put(t.label(), pc);
+                if (e instanceof Instruction i) pc += i.sizeInBytes();
+            }
+            pc = 0;
+            for (CodeElement e : code) if (e instanceof Instruction i) {
+                sb.append(String.format("%4d: %s%n", pc, fmt(i, at)));
+                pc += i.sizeInBytes();
+            }
+        }
+        return sb.toString();
+    }
+
+    static String fmt(Instruction i, Map<Label, Integer> at) {
+        String op = i.opcode().name().toLowerCase();
+        return switch (i) {
+            case LoadInstruction l when !op.contains("_") -> op + " " + l.slot();
+            case StoreInstruction s when !op.contains("_") -> op + " " + s.slot();
+            case IncrementInstruction n -> op + " " + n.slot() + ", " + n.constant();
+            case ConstantInstruction.IntrinsicConstantInstruction c -> op;
+            case ConstantInstruction c -> op + " " + (c.constantValue() instanceof String s ? '"' + s + '"' : c.constantValue());
+            case BranchInstruction b -> op + " " + at.get(b.target());
+            case InvokeInstruction v -> op + " " + v.owner().asInternalName() + "." + v.name().stringValue() + v.type().stringValue();
+            case FieldInstruction f -> op + " " + f.owner().asInternalName() + "." + f.name().stringValue() + " " + f.type().stringValue();
+            case NewObjectInstruction n -> op + " " + n.className().asInternalName();
+            case TypeCheckInstruction t -> op + " " + t.type().asInternalName();
+            case InvokeDynamicInstruction d -> op + " " + d.name().stringValue() + d.type().stringValue();
+            default -> op;
+        };
+    }
+
+    static List<String> opcodes(String method) throws Exception {
+        return dis(Main.class, method).lines().map(l -> l.substring(6).split(" ")[0]).toList();
+    }
+
+    public static void main(String[] args) throws Exception {
+        int right = 0, total = 0;
+        for (var e : PREDICTED.entrySet()) {
+            List<String> actual = opcodes(e.getKey());
+            List<String> guess = e.getValue();
+            int match = 0;
+            for (int i = 0; i < Math.min(actual.size(), guess.size()); i++) if (actual.get(i).equals(guess.get(i))) match++;
+            right += match;
+            total += actual.size();
+            System.out.printf("%-7s %2d of %2d instructions predicted%s%n", e.getKey(), match, actual.size(),
+                    match == actual.size() && guess.size() == actual.size() ? "" : "   actual: " + actual);
+        }
+        System.out.println("overall " + right + " of " + total);
+        Main m = new Main();
+        m.addSip(3); m.addSip(4);
+        System.out.println("max " + max(3, 9) + ", total " + m.total + ", pair " + Arrays.toString(pair(7))
+                + ", isTea " + isTea("tea, green") + ", fact(10) " + fact(10));
+    }
+}
+```
+
+```text
+max      7 of  7 instructions predicted
+addSip   7 of  7 instructions predicted
+pair    13 of 13 instructions predicted
+isTea   14 of 14 instructions predicted
+fact    13 of 13 instructions predicted
+overall 54 of 54
+max 9, total 7, pair [7, 8], isTea true, fact(10) 3628800
+```
+
+</Run>
+
+How to read each one:
+
+- **max:** the ternary becomes a jump. Note the comparison is inverted: `a > b` compiles to `if_icmple`, "if a is not greater than b, jump to the else part", so the true branch can follow straight on.
+- **addSip:** `total += n` on a field needs `this` twice, once to read and once to write, so `aload_0` is followed by `dup`.
+- **pair:** an array initialiser is a `newarray` followed by one `dup, index, value, iastore` group per element.
+- **isTea:** the pattern `o instanceof String s` is ordinary `instanceof`, then a `checkcast` and a store into a new local slot for `s`. `&&` becomes a second conditional jump. The `ldc` loads `"tea"` from the constant pool.
+- **fact:** the int `n` is widened with `i2l` before the long multiply, and the recursive call is a plain `invokestatic`. The JVM doesn't eliminate tail calls, so deep recursion still grows the stack.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A class file has major version 69. Which Java release compiled it?", o:["Java 17","Java 21","Java 25","Java 69"], a:2, w:"Major version = Java release + 44. Java 8 was 52, Java 17 was 61, Java 21 was 65, Java 25 is 69."},
+{q:"What does iadd do?", o:["Adds a constant to a local variable","Pops two ints from the operand stack and pushes their sum","Adds two registers","Increments the program counter"], a:1, w:"Bytecode is a stack machine: operands come from the stack and the result goes back on it."},
+{q:"Why does new Cup(10) compile to new, dup, bipush 10, invokespecial?", o:["dup makes a copy of the object's fields","The constructor call consumes one reference, and a second copy is needed for the result","dup is required by the garbage collector","It creates two objects"], a:1, w:"new pushes one reference; invokespecial <init> pops it; dup leaves a copy for the expression's value."},
+{q:"Which instruction calls a method through an interface-typed variable?", o:["invokestatic","invokespecial","invokeinterface","invokedynamic"], a:2, w:"invokeinterface; invokevirtual is used when the static type is a class."},
+{q:"What is the descriptor of String format(int count, String[] words)?", o:["(I[Ljava/lang/String;)Ljava/lang/String;","(int,String[])String","(ILjava/lang/String;)[Ljava/lang/String;","(I[String)String"], a:0, w:"Parameters in parentheses: I for int, [Ljava/lang/String; for String[]; then the return type."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Stack depth and locals
+
+Using the ClassFile API, print `max_stack` and `max_locals` for three methods of your own: one with no locals, one with a `long` parameter, and one instance method with two `double` locals. Explain the numbers. (Cast the method's `CodeModel` to `java.lang.classfile.attribute.CodeAttribute` to get them.)
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Stack and locals">
+
+```java
+import java.lang.classfile.*;
+import java.lang.classfile.attribute.CodeAttribute;
+
+public class Main {
+    static int one() { return 1; }
+    static long twice(long x) { return x * 2; }
+    double mix(int a) { double half = a / 2.0; double third = a / 3.0; return half + third; }
+
+    public static void main(String[] args) throws Exception {
+        byte[] b;
+        try (var in = Main.class.getResourceAsStream("Main.class")) { b = in.readAllBytes(); }
+        for (MethodModel m : ClassFile.of().parse(b).methods()) {
+            String name = m.methodName().stringValue();
+            if (!name.equals("one") && !name.equals("twice") && !name.equals("mix")) continue;
+            CodeAttribute code = (CodeAttribute) m.code().orElseThrow();
+            System.out.printf("%-5s %-6s max stack %d, max locals %d%n", name, m.methodType().stringValue(), code.maxStack(), code.maxLocals());
+        }
+    }
+}
+```
+
+```text
+one   ()I    max stack 1, max locals 0
+twice (J)J   max stack 4, max locals 2
+mix   (I)D   max stack 4, max locals 6
+```
+
+</Run>
+
+`one` needs one stack slot and no locals. `twice` keeps its `long` in locals 0 and 1, and the stack holds two longs at once (x and 2), which is four slots. `mix` has `this` in slot 0, `a` in slot 1, and two doubles taking two slots each: 6 locals. Its stack holds two doubles at most: four slots.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>An opcode census
+
+Write a program that counts how often each opcode appears across all methods of its own class (including the counting code itself), and prints the ten most common. Which instructions dominate, and why?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Opcode census">
+
+```java
+import java.lang.classfile.*;
+import java.util.*;
+import java.util.stream.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        byte[] b;
+        try (var in = Main.class.getResourceAsStream("Main.class")) { b = in.readAllBytes(); }
+        Map<String, Long> counts = new TreeMap<>();
+        int total = 0;
+        for (MethodModel m : ClassFile.of().parse(b).methods()) {
+            for (CodeElement e : m.code().orElseThrow()) {
+                if (e instanceof Instruction i) {
+                    counts.merge(i.opcode().name().toLowerCase(), 1L, Long::sum);
+                    total++;
+                }
+            }
+        }
+        System.out.println(total + " instructions, " + counts.size() + " different opcodes; top ten:");
+        counts.entrySet().stream()
+                .sorted(Map.Entry.<String, Long>comparingByValue().reversed().thenComparing(Map.Entry.comparingByKey()))
+                .limit(10)
+                .forEach(e -> System.out.printf("  %-16s %d%n", e.getKey(), e.getValue()));
+    }
+}
+```
+
+```text
+114 instructions, 36 different opcodes; top ten:
+  invokeinterface  21
+  invokevirtual    10
+  aload            9
+  aload_2          8
+  astore           6
+  checkcast        4
+  goto             4
+  invokestatic     4
+  aload_0          3
+  dup              3
+```
+
+</Run>
+
+Loads and calls dominate almost every real program: values have to be pushed before anything can be done with them, and object-oriented code is mostly method calls. That's why the JIT works so hard on inlining.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Generate a loop
+
+Use the ClassFile API to generate a static method `int sumTo(int n)` that adds 1 to n with a loop: locals 1 (sum) and 2 (i), a label at the loop test, `if_icmpgt` to the end, `iinc`, and `goto` back. Load it and print `sumTo(10)` and `sumTo(100)`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Generated loop">
+
+```java
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.lang.invoke.*;
+import static java.lang.constant.ConstantDescs.*;
+
+public class Main {
+    public static void main(String[] args) throws Throwable {
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("Summer"), cls -> cls
+                .withMethodBody("sumTo", MethodTypeDesc.of(CD_int, CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, code -> {
+                    Label test = code.newLabel(), end = code.newLabel();
+                    code.iconst_0().istore(1)              // sum = 0
+                        .iconst_1().istore(2)              // i = 1
+                        .labelBinding(test)
+                        .iload(2).iload(0).if_icmpgt(end)  // if (i > n) break
+                        .iload(1).iload(2).iadd().istore(1) // sum += i
+                        .iinc(2, 1)                        // i++
+                        .goto_(test)
+                        .labelBinding(end)
+                        .iload(1).ireturn();               // return sum
+                }));
+        var lookup = MethodHandles.lookup().defineHiddenClass(bytes, true);
+        MethodHandle sum = lookup.findStatic(lookup.lookupClass(), "sumTo", MethodType.methodType(int.class, int.class));
+        System.out.println("sumTo(10) = " + (int) sum.invokeExact(10));
+        System.out.println("sumTo(100) = " + (int) sum.invokeExact(100));
+    }
+}
+```
+
+```text
+sumTo(10) = 55
+sumTo(100) = 5050
+```
+
+</Run>
+
+The API computes `max_stack`, `max_locals` and the stack map frames for the jump targets, so the verifier accepts the class. This is the same loop javac produced for `sumTo` in program 3.
+
+</details>
+</div>

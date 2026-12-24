@@ -104,6 +104,8 @@ def check_file(path):
     for line in prose.split('\n'):
         if re.search(r'(?<![\\&])\{', line) and not re.search(r'<(Quiz|Fig|Run|Callout)|^\{q:|^\]\}|^import ', line) and not line.startswith('{q:'):
             errs.append(f'a {{ in prose (MDX reads it as code): {line[:80]}')
+        if re.search(r'<(?![A-Za-z/!])', line) and not line.lstrip().startswith('{q:'):
+            errs.append(f'a < in prose that is not a tag (MDX fails): {line[:80]}')
     nq = 0
     for q in re.findall(r'<Quiz q=\{(\[.*?\])\}\s*/>', src, re.S):
         try:

@@ -151,3 +151,10 @@ Captions may use `<b>` and `<code>` but no `{ }` and no `"`.
 - Don't edit anything outside your own lesson files and `tools/figs/<id>.py` / `src/figs/<id>-*.svg`.
 - Don't run `npm`, `astro build`, `git`, or `tools/link.py` (the coordinator does those).
 - Never call any `mcp__hearthbot__` tool.
+
+## Limits of the online runner (Compiler Explorer), found Dec 24
+- No sockets at all: ServerSocket/Socket/DatagramSocket/HttpServer fail with "Permission denied". Mark such programs check="local".
+- About ten platform threads per program (a pool of 200 failed at its 11th thread). Virtual threads are fine. CE has 2 cores.
+  Run `python3 tools/threads.py <slug>` to list runnable programs whose peak thread count is over 8 (measured on 4 cores, so it overestimates).
+- Programs that need a library (H2, JUnit...) use lib="h2" etc.: jars live in tools/lib/<name>/, the site shows no Run button and names the library.
+- Timing programs: check="skip" (output written from a real run). If they also can't run online, check="skip local".
