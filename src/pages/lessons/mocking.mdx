@@ -1,0 +1,1074 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Mocks, fakes and test design"
+track: t
+module: t4
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Real code talks to things you can't use in a test: a payment service that charges real cards, an email server, the clock, a random number generator. Test doubles stand in for them. You'll write fakes and stubs by hand, see how Mockito creates them for you and checks how they were called, make tests that depend on time and randomness repeatable, write assertions that read like sentences with AssertJ, and test a checkout service against a payment gateway that succeeds, declines and times out."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Stand-ins for the outside world
+
+<Fig name="t4-doubles" wide caption="In production, the checkout service talks to a real payment gateway and a real email server. In a test, it gets stand-ins with the same interfaces: they answer instantly, never charge a card, and can be told to fail. The test then checks both what the service returned and what it asked its collaborators to do." />
+
+Three ideas carry this lesson:
+
+1. **Depend on interfaces, receive them from outside.** A class that creates its own `new StripeGateway()` can't be tested without charging a card. One that receives a `PaymentGateway` in its constructor (**dependency injection**) can be given a stand-in.
+2. **Different doubles for different questions.** A **stub** returns canned answers so the code under test can run. A **fake** is a simple working version, such as an in-memory list instead of a database. A **mock** records how it was called so the test can check the conversation. A **spy** wraps a real object and records calls to it.
+3. **Test behaviour, not implementation.** Check what the code promises (the result, the charge made, the receipt sent), not every internal call. Tests that mirror the code line by line break on every harmless change and catch few real bugs.
+
+## <span class="sec-tag">The theory</span>Doubles, Mockito and design for testing
+
+### What to replace
+
+Replace what is **slow** (network, disk, databases in unit tests), **costly or irreversible** (payments, emails, messages), **unpredictable** (time, randomness, other threads) or **hard to make fail on demand** (a timeout, a full disk). Don't replace simple values or the class you're testing. Record classes, collections and your own small helpers are better used for real.
+
+### Mockito in five calls
+
+| Call | Does |
+|---|---|
+| `mock(PaymentGateway.class)` | a stand-in that returns defaults (`null`, 0, false, empty) for every method |
+| `when(m.charge("4242", 380)).thenReturn("pay-1")` | stub: this call with these arguments returns this |
+| `when(...).thenThrow(new GatewayTimeout())` | stub: throw instead; chain `.thenReturn(...)` for the next call |
+| `verify(m).send("ana@example.com", "...")` | check the call happened, once, with these arguments |
+| `verify(m, never()).send(any(), any())` | check it didn't happen; `times(2)`, `atLeastOnce()` also exist |
+
+Argument **matchers** such as `any()`, `anyLong()`, `eq("4242")` and `startsWith("Paid")` match many values; if one argument uses a matcher, all must. An `ArgumentCaptor` catches the actual argument so you can examine it.
+
+### Time and randomness
+
+Code that calls `LocalTime.now()` or `new Random()` gives different results each run. Pass in a `java.time.Clock` (use `Clock.fixed(...)` in tests) and a `RandomGenerator` or a seeded `Random`, and the tests become repeatable.
+
+### Test-driven development
+
+**TDD** turns the order around: write a small failing test for the next bit of behaviour (red), write the simplest code that makes it pass (green), then tidy the code with the tests as a safety net (refactor). Its main benefit is design: code written to be tested first ends up with clear inputs, injected dependencies and small methods.
+
+<Callout kind="cs">
+Mockito plays the part of Moq or NSubstitute: <code>when(...).thenReturn(...)</code> is Moq's <code>Setup(...).Returns(...)</code>, and <code>verify</code> is <code>Verify</code>. Java's <code>Clock</code> is .NET's <code>TimeProvider</code>, and AssertJ is like FluentAssertions.
+</Callout>
+
+## <span class="sec-tag">The code</span>Doubles by hand, then with Mockito
+
+The service tested in this lesson. It charges an order through a `PaymentGateway`, retries once if the gateway times out, and emails a receipt through `Receipts`. Both are interfaces it receives in its constructor:
+
+```java
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+You don't need a library to test it. Hand-written doubles are small classes that implement the interfaces: here a stub gateway that answers from a queue of scripted results, and a fake receipt service that keeps sent emails in a list:
+
+<Run title="1. Doubles written by hand">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a stub: returns scripted answers, and counts the calls
+    static class ScriptedGateway implements PaymentGateway {
+        final Deque<Object> script = new ArrayDeque<>();
+        int calls = 0;
+        public String charge(String card, long cents) throws GatewayTimeout {
+            calls++;
+            Object next = script.poll();
+            if (next instanceof GatewayTimeout t) throw t;
+            return (String) next;
+        }
+    }
+
+    // a fake: a working in-memory version
+    static class InboxReceipts implements Receipts {
+        final List<String> sent = new ArrayList<>();
+        public void send(String email, String text) { sent.add(email + ": " + text); }
+    }
+
+    static void check(String name, boolean ok) { System.out.println((ok ? "pass  " : "FAIL  ") + name); }
+
+    public static void main(String[] args) {
+        Order order = new Order("ana@example.com", "4242", List.of(380L, 290L));
+
+        ScriptedGateway gateway = new ScriptedGateway();
+        InboxReceipts inbox = new InboxReceipts();
+        gateway.script.add("pay-1");
+        String id = new CheckoutService(gateway, inbox).checkout(order);
+        check("a successful charge returns the payment id", id.equals("pay-1"));
+        check("and emails one receipt with the total", inbox.sent.equals(List.of("ana@example.com: Paid 6.70 (pay-1)")));
+
+        gateway = new ScriptedGateway();
+        inbox = new InboxReceipts();
+        gateway.script.add(new GatewayTimeout());
+        gateway.script.add("pay-2");
+        id = new CheckoutService(gateway, inbox).checkout(order);
+        check("a timeout is retried once", gateway.calls == 2 && id.equals("pay-2"));
+
+        gateway = new ScriptedGateway();
+        inbox = new InboxReceipts();
+        gateway.script.add(null);                            // the gateway declines
+        try {
+            new CheckoutService(gateway, inbox).checkout(order);
+            check("a declined card throws", false);
+        } catch (PaymentDeclined e) {
+            check("a declined card throws: " + e.getMessage(), true);
+        }
+        check("and sends no receipt", inbox.sent.isEmpty());
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+pass  a successful charge returns the payment id
+pass  and emails one receipt with the total
+pass  a timeout is retried once
+Exception in thread "main" java.lang.NullPointerException
+	at java.base/java.util.ArrayDeque.addLast(ArrayDeque.java:301)
+	at java.base/java.util.ArrayDeque.add(ArrayDeque.java:492)
+	at Main.main(Main.java:43)
+```
+
+</Run>
+
+Hand-written doubles are fine for small interfaces and are often the clearest choice. They get tedious when an interface has many methods, or when every test needs a slightly different script. That's what Mockito automates.
+
+Code that asks the clock for the time can't be tested at 7 a.m. and at 11 p.m. in the same run, unless the clock is passed in. `Clock.fixed` gives a clock that always says the same moment:
+
+<Run title="2. Testing with a fixed clock">
+
+```java
+import java.time.*;
+
+public class Main {
+    static class Cafe {
+        private final Clock clock;
+        Cafe(Clock clock) { this.clock = clock; }
+        boolean isOpen() {
+            LocalTime now = LocalTime.now(clock);
+            DayOfWeek day = LocalDate.now(clock).getDayOfWeek();
+            LocalTime closes = day == DayOfWeek.FRIDAY ? LocalTime.of(12, 0) : LocalTime.of(22, 0);
+            return !now.isBefore(LocalTime.of(8, 0)) && now.isBefore(closes);
+        }
+    }
+
+    static Clock at(String dateTime) {
+        ZoneId dhaka = ZoneId.of("Asia/Dhaka");
+        return Clock.fixed(LocalDateTime.parse(dateTime).atZone(dhaka).toInstant(), dhaka);
+    }
+
+    public static void main(String[] args) {
+        String[] moments = {"2026-12-24T07:59", "2026-12-24T08:00", "2026-12-24T21:59", "2026-12-24T22:00",
+                            "2026-12-25T11:59", "2026-12-25T12:00"};
+        for (String m : moments)
+            System.out.println(m + " " + LocalDate.parse(m.substring(0, 10)).getDayOfWeek() + ": "
+                    + (new Cafe(at(m)).isOpen() ? "open" : "closed"));
+        System.out.println("in production: new Cafe(Clock.systemDefaultZone())");
+    }
+}
+```
+
+```text
+2026-12-24T07:59 THURSDAY: closed
+2026-12-24T08:00 THURSDAY: open
+2026-12-24T21:59 THURSDAY: open
+2026-12-24T22:00 THURSDAY: closed
+2026-12-25T11:59 FRIDAY: open
+2026-12-25T12:00 FRIDAY: closed
+in production: new Cafe(Clock.systemDefaultZone())
+```
+
+</Run>
+
+Each boundary is tested at the last minute before and the first minute after, including the short Friday hours. Production code passes `Clock.systemDefaultZone()`, and nothing else changes. Code that calls `LocalTime.now()` directly can only be tested by waiting for the right time of day.
+
+The same idea for randomness. A seeded `Random` gives the same sequence every run, so a test can check exact results:
+
+<Run title="3. Repeatable randomness">
+
+```java
+import java.util.*;
+import java.util.random.RandomGenerator;
+
+public class Main {
+    static class Raffle {
+        private final RandomGenerator random;
+        Raffle(RandomGenerator random) { this.random = random; }
+        String draw(List<String> tickets) { return tickets.get(random.nextInt(tickets.size())); }
+    }
+
+    public static void main(String[] args) {
+        List<String> tickets = List.of("Ana", "Rafi", "Mina", "Tom");
+        String first = new Raffle(new Random(42)).draw(tickets);
+        String again = new Raffle(new Random(42)).draw(tickets);
+        System.out.println("the same seed draws the same winner: " + first.equals(again));
+
+        // a stub generator for exact control: always picks the last ticket
+        RandomGenerator last = new RandomGenerator() {
+            public long nextLong() { return 0; }
+            public int nextInt(int bound) { return bound - 1; }
+        };
+        System.out.println("with a stub generator: " + new Raffle(last).draw(tickets));
+
+        // a property that must hold for any seed: the winner is always one of the tickets
+        boolean always = true;
+        for (long seed = 0; seed < 1_000; seed++)
+            always &= tickets.contains(new Raffle(new Random(seed)).draw(tickets));
+        System.out.println("1,000 seeds, every winner was a real ticket: " + always);
+    }
+}
+```
+
+```text
+the same seed draws the same winner: true
+with a stub generator: Tom
+1,000 seeds, every winner was a real ticket: true
+```
+
+</Run>
+
+Three ways to test random code: fix the seed to make a run repeatable, use a stub to force an exact case, and check a **property** that must hold whatever the random values are. The last style, run over many generated inputs, is called property-based testing; libraries such as jqwik do it at scale.
+
+Now Mockito. It creates the stub for you, at run time, from the interface. Mockito is a library, so these programs run on your own computer with JUnit; the output is from a real run:
+
+<Run title="4. Mockito: stub and verify" lib="mockito">
+
+```java
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+import java.util.List;
+import org.junit.jupiter.api.*;
+
+class CheckoutTest {
+    PaymentGateway gateway = mock(PaymentGateway.class);
+    Receipts receipts = mock(Receipts.class);
+    CheckoutService service = new CheckoutService(gateway, receipts);
+    Order order = new Order("ana@example.com", "4242", List.of(380L, 290L));
+
+    @Test
+    void chargesTheTotalAndSendsAReceipt() throws Exception {
+        when(gateway.charge("4242", 670)).thenReturn("pay-1");
+
+        String id = service.checkout(order);
+
+        assertEquals("pay-1", id);
+        verify(receipts).send("ana@example.com", "Paid 6.70 (pay-1)");
+    }
+
+    @Test
+    void retriesOnceAfterATimeout() throws Exception {
+        when(gateway.charge("4242", 670)).thenThrow(new GatewayTimeout()).thenReturn("pay-2");
+
+        assertEquals("pay-2", service.checkout(order));
+        verify(gateway, times(2)).charge("4242", 670);
+    }
+
+    @Test
+    void aDeclinedCardSendsNoReceipt() throws Exception {
+        // not stubbed: a mock returns null, which the gateway uses to mean declined
+        assertThrows(PaymentDeclined.class, () -> service.checkout(order));
+        verify(receipts, never()).send(anyString(), anyString());
+    }
+
+    @Test
+    void anEmptyOrderNeverReachesTheGateway() throws Exception {
+        Order empty = new Order("ana@example.com", "4242", List.of());
+        assertThrows(IllegalArgumentException.class, () -> service.checkout(empty));
+        verifyNoInteractions(gateway, receipts);
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+╷
+└─ JUnit Jupiter ✔
+   └─ CheckoutTest ✔
+      ├─ chargesTheTotalAndSendsAReceipt() ✔
+      ├─ retriesOnceAfterATimeout() ✔
+      ├─ aDeclinedCardSendsNoReceipt() ✔
+      └─ anEmptyOrderNeverReachesTheGateway() ✔
+
+[         4 tests successful      ]
+[         0 tests failed          ]
+```
+
+</Run>
+
+A fresh `CheckoutTest` instance per test means fresh mocks per test. `thenThrow(...).thenReturn(...)` scripts consecutive calls, which is how the retry is tested in one line. `verifyNoInteractions` proves the gateway was never even asked, the strongest guarantee that an empty order can't be charged.
+
+When an argument is built inside the code under test, an `ArgumentCaptor` catches it so you can check its parts:
+
+<Run title="5. Capturing arguments" lib="mockito">
+
+```java
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import java.util.List;
+import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+
+class ReceiptTest {
+    @Test
+    void theReceiptNamesTheAmountAndPayment() throws Exception {
+        PaymentGateway gateway = mock(PaymentGateway.class);
+        Receipts receipts = mock(Receipts.class);
+        when(gateway.charge(eq("5555"), anyLong())).thenReturn("pay-77");
+
+        new CheckoutService(gateway, receipts).checkout(new Order("rafi@example.com", "5555", List.of(1_250L, 5L)));
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        verify(receipts).send(eq("rafi@example.com"), text.capture());
+        assertTrue(text.getValue().startsWith("Paid 12.55"), text.getValue());
+        assertTrue(text.getValue().contains("pay-77"), text.getValue());
+    }
+
+    @Test
+    void mixingMatchersAndValuesIsAnError() throws Exception {
+        PaymentGateway gateway = mock(PaymentGateway.class);
+        Exception e = assertThrows(Exception.class, () -> when(gateway.charge(anyString(), 380)).thenReturn("x"));
+        System.out.println(e.getClass().getSimpleName());
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+InvalidUseOfMatchersException
+╷
+└─ JUnit Jupiter ✔
+   └─ ReceiptTest ✔
+      ├─ theReceiptNamesTheAmountAndPayment() ✔
+      └─ mixingMatchersAndValuesIsAnError() ✔
+
+[         2 tests successful      ]
+[         0 tests failed          ]
+```
+
+</Run>
+
+`eq("5555")` and `anyLong()` are matchers. Writing `charge(anyString(), 380)` mixes a matcher with a plain value, which Mockito can't interpret, so it throws `InvalidUseOfMatchersException` (its message explains the rule in detail). Use `eq(380L)` instead.
+
+### AssertJ
+
+JUnit's assertions are enough, but long chains of `assertTrue` say little when they fail. AssertJ's assertions start with `assertThat(actual)` and read left to right, and its failure messages describe exactly what differed:
+
+<Run title="6. Assertions that read like sentences" lib="assertj">
+
+```java
+import static org.assertj.core.api.Assertions.*;
+
+import java.util.*;
+import org.junit.jupiter.api.Test;
+
+class AssertjTest {
+    record Item(String name, int cents, Set<String> tags) {}
+    List<Item> menu = List.of(
+            new Item("latte", 380, Set.of("hot", "milk")),
+            new Item("chai", 340, Set.of("hot", "milk", "spiced")),
+            new Item("lemonade", 300, Set.of("cold")));
+
+    @Test
+    void readable() {
+        assertThat(menu).hasSize(3)
+                .extracting(Item::name).containsExactly("latte", "chai", "lemonade");
+        assertThat(menu).filteredOn(i -> i.tags().contains("milk"))
+                .extracting(Item::name).containsExactlyInAnyOrder("chai", "latte");
+        assertThat(menu.get(0).cents()).isBetween(300, 400);
+        assertThatThrownBy(() -> menu.get(5))
+                .isInstanceOf(IndexOutOfBoundsException.class)
+                .hasMessageContaining("5");
+    }
+
+    @Test
+    void aHelpfulFailure() {
+        assertThat(menu).extracting(Item::name).contains("mocha", "latte");
+    }
+}
+```
+
+```text
+╷
+└─ JUnit Jupiter ✔
+   └─ AssertjTest ✔
+      ├─ readable() ✔
+      └─ aHelpfulFailure() ✘
+               Expecting ArrayList:
+                 ["latte", "chai", "lemonade"]
+               to contain:
+                 ["mocha", "latte"]
+               but could not find the following element(s):
+                 ["mocha"]
+
+Failures (1):
+  JUnit Jupiter:AssertjTest:aHelpfulFailure()
+    MethodSource [className = 'AssertjTest', methodName = 'aHelpfulFailure', methodParameterTypes = '']
+    => java.lang.AssertionError:
+Expecting ArrayList:
+  ["latte", "chai", "lemonade"]
+to contain:
+  ["mocha", "latte"]
+but could not find the following element(s):
+  ["mocha"]
+
+       AssertjTest.aHelpfulFailure(Main.java:27)
+
+[         1 tests successful      ]
+[         1 tests failed          ]
+```
+
+</Run>
+
+The failing test's message lists the actual names, what was expected, and exactly which element wasn't found. `extracting` and `filteredOn` replace loops in tests. Use JUnit's assertions or AssertJ's, whichever your project uses, but don't mix them in one file.
+
+## <span class="sec-tag">The project</span>Test a service that talks to a payment gateway
+
+A complete suite for `CheckoutService`, written test-first style: one test per promise the service makes, grouped by situation, with the gateway and receipts mocked and AssertJ for the checks. One test is for a case the code handles badly:
+
+<Run title="7. The checkout suite" lib="mockito,assertj">
+
+```java
+import static org.assertj.core.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import java.util.List;
+import org.junit.jupiter.api.*;
+
+@DisplayName("Checkout")
+class CheckoutSuiteTest {
+    PaymentGateway gateway = mock(PaymentGateway.class);
+    Receipts receipts = mock(Receipts.class);
+    CheckoutService service = new CheckoutService(gateway, receipts);
+    Order order = new Order("ana@example.com", "4242", List.of(380L, 290L));
+
+    @Nested @DisplayName("when the card is accepted")
+    class Accepted {
+        @BeforeEach void accept() throws Exception { when(gateway.charge(anyString(), anyLong())).thenReturn("pay-1"); }
+
+        @Test @DisplayName("charges the order total once")
+        void chargesTotal() throws Exception {
+            service.checkout(order);
+            verify(gateway).charge("4242", 670);
+            verifyNoMoreInteractions(gateway);
+        }
+
+        @Test @DisplayName("emails a receipt with the total and payment id")
+        void receipt() {
+            service.checkout(order);
+            verify(receipts).send("ana@example.com", "Paid 6.70 (pay-1)");
+        }
+    }
+
+    @Nested @DisplayName("when the gateway times out")
+    class TimesOut {
+        @Test @DisplayName("succeeds if the retry works")
+        void retryWorks() throws Exception {
+            when(gateway.charge(anyString(), anyLong())).thenThrow(new GatewayTimeout()).thenReturn("pay-2");
+            assertThat(service.checkout(order)).isEqualTo("pay-2");
+        }
+
+        @Test @DisplayName("gives up after two tries, without a receipt")
+        void givesUp() throws Exception {
+            when(gateway.charge(anyString(), anyLong())).thenThrow(new GatewayTimeout());
+            assertThatThrownBy(() -> service.checkout(order))
+                    .isInstanceOf(PaymentDeclined.class)
+                    .hasMessage("payment service unavailable");
+            verify(gateway, times(2)).charge(anyString(), anyLong());
+            verifyNoInteractions(receipts);
+        }
+    }
+
+    @Nested @DisplayName("when the card is declined")
+    class Declined {
+        @Test @DisplayName("throws and sends no receipt")
+        void declined() {
+            assertThatThrownBy(() -> service.checkout(order)).hasMessage("card declined");
+            verifyNoInteractions(receipts);
+        }
+    }
+
+    @Nested @DisplayName("when the receipt can't be sent")
+    class ReceiptFails {
+        @Test @DisplayName("still reports the payment, because the customer has paid")
+        void paymentStands() throws Exception {
+            when(gateway.charge(anyString(), anyLong())).thenReturn("pay-3");
+            doThrow(new IllegalStateException("mail server down")).when(receipts).send(anyString(), anyString());
+            assertThat(service.checkout(order)).isEqualTo("pay-3");
+        }
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+╷
+└─ JUnit Jupiter ✔
+   └─ Checkout ✔
+      ├─ when the receipt can't be sent ✔
+      │  └─ still reports the payment, because the customer has paid ✘ mail server down
+      ├─ when the card is declined ✔
+      │  └─ throws and sends no receipt ✔
+      ├─ when the card is accepted ✔
+      │  ├─ charges the order total once ✔
+      │  └─ emails a receipt with the total and payment id ✔
+      └─ when the gateway times out ✔
+         ├─ succeeds if the retry works ✔
+         └─ gives up after two tries, without a receipt ✔
+
+Failures (1):
+  JUnit Jupiter:Checkout:when the receipt can't be sent:still reports the payment, because the customer has paid
+    MethodSource [className = 'CheckoutSuiteTest$ReceiptFails', methodName = 'paymentStands', methodParameterTypes = '']
+    => java.lang.IllegalStateException: mail server down
+       CheckoutService.checkout(Main.java:111)
+       CheckoutSuiteTest$ReceiptFails.paymentStands(Main.java:67)
+
+[         5 tests successful      ]
+[         1 tests failed          ]
+```
+
+</Run>
+
+Every promise passes except the last. If the email fails after the card was charged, `checkout` throws, so the caller thinks the payment failed and the customer may pay twice. The test describes the behaviour the business needs; the fix is to send the receipt in a `try` block and log (or queue for retry) a failure there, so a successful charge is always reported. `doThrow(...).when(mock).method(...)` is how you stub a `void` method to throw. Notice how the nested names make the report read like a description of the service.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What's the difference between a stub and a mock?", o:["None","A stub supplies canned answers so code can run; a mock also records calls so the test can verify them","A mock is faster","A stub is only for void methods"], a:1, w:"Stubs answer questions; mocks let you check the conversation."},
+{q:"Why pass a Clock into a class instead of calling LocalTime.now()?", o:["It's faster","So tests can use Clock.fixed and check any time of day, repeatably","Clock is thread-safe","LocalTime.now() is deprecated"], a:1, w:"Injected time makes time-dependent code testable."},
+{q:"when(gateway.charge(anyString(), 380)) throws an exception. Why?", o:["380 is too large","Mixing a matcher with a raw value: if one argument uses a matcher, all must (use eq(380L))","anyString is wrong","charge is void"], a:1, w:"Mockito needs matchers for every argument or for none."},
+{q:"Which is usually a poor thing to mock?", o:["A payment gateway","An email sender","A simple record like Order, or the class under test itself","A remote API"], a:2, w:"Use simple values and your own small classes for real; mock what's slow, costly or unpredictable."},
+{q:"In TDD, what comes first?", o:["The code","A small failing test for the next bit of behaviour","The refactoring","The documentation"], a:1, w:"Red, green, refactor."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A spy by hand
+
+Write a `CountingReceipts` that wraps another `Receipts`, passes every call on, and counts how many receipts were sent to each address. Use it around the fake inbox from program 1 and show the counts after three checkouts, two of them by the same customer.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Counting spy">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class InboxReceipts implements Receipts {
+        final List<String> sent = new ArrayList<>();
+        public void send(String email, String text) { sent.add(email + ": " + text); }
+    }
+
+    static class CountingReceipts implements Receipts {
+        private final Receipts real;
+        final Map<String, Integer> perAddress = new TreeMap<>();
+        CountingReceipts(Receipts real) { this.real = real; }
+        public void send(String email, String text) {
+            perAddress.merge(email, 1, Integer::sum);
+            real.send(email, text);                          // a spy still does the real work
+        }
+    }
+
+    public static void main(String[] args) {
+        InboxReceipts inbox = new InboxReceipts();
+        CountingReceipts spy = new CountingReceipts(inbox);
+        PaymentGateway alwaysOk = (card, cents) -> "pay-" + cents;
+        CheckoutService service = new CheckoutService(alwaysOk, spy);
+
+        service.checkout(new Order("ana@example.com", "4242", List.of(380L)));
+        service.checkout(new Order("rafi@example.com", "5555", List.of(290L)));
+        service.checkout(new Order("ana@example.com", "4242", List.of(340L)));
+
+        System.out.println(spy.perAddress);
+        System.out.println("the real inbox got them all: " + inbox.sent.size());
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+{ana@example.com=2, rafi@example.com=1}
+the real inbox got them all: 3
+```
+
+</Run>
+
+The gateway here is a lambda: `PaymentGateway` has one abstract method, so it's a functional interface, and a one-line stub needs no class at all. The spy adds counting without changing what happens, which is the difference between a spy and a mock.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Fix the receipt bug
+
+Change `CheckoutService.checkout` so that a failure to send the receipt doesn't fail the checkout, and write a Mockito test with JUnit's assertions that proves the payment id is still returned and that the receipt was attempted.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Receipt failure fixed" lib="mockito">
+
+```java
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class ReceiptFixTest {
+    @Test
+    void aFailedReceiptDoesNotFailThePayment() throws Exception {
+        PaymentGateway gateway = mock(PaymentGateway.class);
+        Receipts receipts = mock(Receipts.class);
+        when(gateway.charge(anyString(), anyLong())).thenReturn("pay-3");
+        doThrow(new IllegalStateException("mail server down")).when(receipts).send(anyString(), anyString());
+
+        String id = new CheckoutService(gateway, receipts).checkout(new Order("ana@example.com", "4242", List.of(380L)));
+
+        assertEquals("pay-3", id);
+        verify(receipts).send(eq("ana@example.com"), startsWith("Paid 3.80"));
+    }
+}
+
+interface PaymentGateway {
+    String charge(String card, long cents) throws GatewayTimeout;   // returns a payment id
+}
+
+interface Receipts {
+    void send(String email, String text);
+}
+
+class GatewayTimeout extends Exception {
+    GatewayTimeout() { super("the gateway did not answer"); }
+}
+
+class PaymentDeclined extends RuntimeException {
+    PaymentDeclined(String why) { super(why); }
+}
+
+record Order(String email, String card, java.util.List<Long> itemCents) {
+    long total() { return itemCents.stream().mapToLong(Long::longValue).sum(); }
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;
+    private final Receipts receipts;
+
+    CheckoutService(PaymentGateway gateway, Receipts receipts) {
+        this.gateway = gateway;
+        this.receipts = receipts;
+    }
+
+    /** Charges the order, retrying once if the gateway times out, and emails a receipt. */
+    String checkout(Order order) {
+        if (order.itemCents().isEmpty()) throw new IllegalArgumentException("empty order");
+        String paymentId;
+        try {
+            paymentId = chargeWithOneRetry(order);
+        } catch (GatewayTimeout e) {
+            throw new PaymentDeclined("payment service unavailable");
+        }
+        if (paymentId == null) throw new PaymentDeclined("card declined");
+        try {
+            receipts.send(order.email(), "Paid " + order.total() / 100 + "." + String.format("%02d", order.total() % 100) + " (" + paymentId + ")");
+        } catch (RuntimeException e) {
+            // the customer has paid: report that, and deal with the receipt separately
+            System.out.println("receipt not sent: " + e.getMessage());
+        }
+        return paymentId;
+    }
+
+    private String chargeWithOneRetry(Order order) throws GatewayTimeout {
+        try {
+            return gateway.charge(order.card(), order.total());
+        } catch (GatewayTimeout first) {
+            return gateway.charge(order.card(), order.total());
+        }
+    }
+}
+```
+
+```text
+receipt not sent: mail server down
+╷
+└─ JUnit Jupiter ✔
+   └─ ReceiptFixTest ✔
+      └─ aFailedReceiptDoesNotFailThePayment() ✔
+
+[         1 tests successful      ]
+[         0 tests failed          ]
+```
+
+</Run>
+
+The charge is the important fact, so it's reported even when the email fails. In a real service the `catch` would log the failure or put the receipt on a retry queue; the logging lesson comes next.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Happy hour
+
+Drinks are 20% off between 16:00 and 17:59 on weekdays. Write a `Pricer` that takes a `Clock`, and check with fixed clocks: a Wednesday at 15:59, 16:00, 17:59 and 18:00, and a Saturday at 16:30.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Happy hour">
+
+```java
+import java.time.*;
+
+public class Main {
+    static class Pricer {
+        private final Clock clock;
+        Pricer(Clock clock) { this.clock = clock; }
+        long price(long cents) {
+            LocalDateTime now = LocalDateTime.now(clock);
+            boolean weekday = now.getDayOfWeek().getValue() <= 5;
+            int hour = now.getHour();
+            return weekday && hour >= 16 && hour < 18 ? cents * 80 / 100 : cents;
+        }
+    }
+
+    public static void main(String[] args) {
+        ZoneId zone = ZoneId.of("Asia/Dhaka");
+        String[] moments = {"2026-12-23T15:59", "2026-12-23T16:00", "2026-12-23T17:59", "2026-12-23T18:00", "2026-12-26T16:30"};
+        for (String m : moments) {
+            Clock fixed = Clock.fixed(LocalDateTime.parse(m).atZone(zone).toInstant(), zone);
+            LocalDateTime t = LocalDateTime.parse(m);
+            System.out.println(t.getDayOfWeek() + " " + t.toLocalTime() + ": a 380 latte costs " + new Pricer(fixed).price(380));
+        }
+    }
+}
+```
+
+```text
+WEDNESDAY 15:59: a 380 latte costs 380
+WEDNESDAY 16:00: a 380 latte costs 304
+WEDNESDAY 17:59: a 380 latte costs 304
+WEDNESDAY 18:00: a 380 latte costs 380
+SATURDAY 16:30: a 380 latte costs 380
+```
+
+</Run>
+
+Checking by hour makes "16:00 up to but not including 18:00" easy to get right; comparing with `LocalTime.of(17, 59)` would wrongly exclude 17:59:30. The Saturday case shows the weekday rule really is checked.
+
+</details>
+</div>

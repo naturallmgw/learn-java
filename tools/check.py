@@ -47,7 +47,9 @@ def run_tests(d, cp):
     """A JUnit program with no main: run its tests with the console launcher, keep the tree,
     the failures and the test counts, and drop timings and container counts, which vary."""
     jar = next((ROOT / 'tools/lib/junit').glob('junit-platform-console-standalone-*.jar'))
-    p = subprocess.run([f'{JDK}/java', '-jar', str(jar), 'execute', '--class-path', cp, '--scan-class-path',
+    agent = [f'-javaagent:{j}' for j in cp.split(os.pathsep) if os.path.basename(j).startswith('mockito-core')]
+    p = subprocess.run([f'{JDK}/java'] + agent + ['-Xshare:off' if agent else '-Xshare:auto', '-cp', cp + os.pathsep + str(jar),
+                        'org.junit.platform.console.ConsoleLauncher', 'execute', '--scan-class-path',
                         '--disable-banner', '--disable-ansi-colors', '--details=tree', '--include-engine=junit-jupiter'],
                        capture_output=True, text=True, timeout=120, cwd=d, env=ENV)
     keep = []
@@ -62,7 +64,10 @@ def run_tests(d, cp):
 def run_one(code, props):
     """Returns (error or None, output text or None, exit code)."""
     chk = props.get('check', '')
-    libs = [str(j) for n in props.get('lib', '').split(',') if n for j in sorted((ROOT / 'tools/lib' / n.strip()).glob('*.jar'))]
+    names = [n.strip() for n in props.get('lib', '').split(',') if n.strip()]
+    if any(n in ('mockito', 'assertj') for n in names) and 'junit' not in names: names.insert(0, 'junit')
+    props = dict(props, lib=','.join(names))
+    libs = [str(j) for n in names for j in sorted((ROOT / 'tools/lib' / n).glob('*.jar'))]
     with tempfile.TemporaryDirectory() as d:
         cp = os.pathsep.join([d] + libs)
         src = os.path.join(d, 'example.java')
