@@ -179,9 +179,9 @@ about one second, not 10,000? true
 
 </Run>
 
-The same job on platform threads needs either 10,000 operating-system threads (about 10 GB of reserved stack, and often an `OutOfMemoryError: unable to create native thread`) or a pool, which then takes ten thousand seconds divided by the pool size. Here's that comparison measured; timings depend on the machine, so run it yourself:
+The same job on platform threads needs either 10,000 operating-system threads (about 10 GB of reserved stack, and often an `OutOfMemoryError: unable to create native thread`) or a pool, which then takes ten thousand seconds divided by the pool size. Here's that comparison measured. Run this one on your own computer: timings depend on the machine, and the online runner only lets a program start about ten platform threads, so its pool of 200 can't even start there.
 
-<Run title="3. Pool of 200 platform threads vs virtual threads" check="skip">
+<Run title="3. Pool of 200 platform threads vs virtual threads" check="skip local">
 
 ```java
 import java.util.concurrent.*;
