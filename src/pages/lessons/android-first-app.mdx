@@ -1,0 +1,662 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Android: your first app"
+track: u
+module: u6
+meta: about 60 minutes · 5 programs · a tip calculator app · 5-question quiz · 3 exercises
+lede: "Android runs more Java code than anywhere else, on billions of phones. You'll set up Android Studio, see where Java fits next to Kotlin, learn how an activity lives and dies as the user moves around, lay out a screen in XML, reach its views through view binding, and react to typing, sliding and tapping. The project is a tip calculator that splits a bill between friends and keeps working when the phone is rotated."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Android calls you
+
+<Fig name="u6-lifecycle" wide caption="An Android app has no main method you control. The system creates an activity, then moves it between states as the user opens other apps, rotates the phone or presses Back, calling a method of yours at each step." />
+
+Three ideas carry this lesson:
+
+1. **An activity is one screen.** It's a class the system creates and destroys for you. You fill in callbacks such as `onCreate` and `onPause`, and the system decides when they run.
+2. **Layouts are data, code reacts.** The screen's structure is an XML file; your Java code finds the views in it, listens for events, and updates text. View binding turns the layout into a class with one typed field per view.
+3. **Expect to be interrupted.** Rotating the phone destroys and recreates the activity, and Android can end a background app's whole process to free memory. Keep what matters in saved state (or, in the next lesson, a ViewModel and a database), and keep the calculations in plain Java classes you can test without a phone.
+
+## <span class="sec-tag">The theory</span>The pieces of an Android app
+
+### Tools and languages
+
+**Android Studio** (built on IntelliJ IDEA) is the official tool: it creates projects, edits layouts, runs the **emulator** (a virtual phone) and installs apps on a real phone over USB. Projects build with **Gradle** and the Android Gradle plugin, which compiles Java (or Kotlin) to class files, then converts them to Android's own **DEX** bytecode, run by the **ART** runtime instead of a JVM.
+
+Google has recommended **Kotlin** for new Android code since 2019, and newer screens are often written with **Jetpack Compose**, a Kotlin-only way to describe UI in code. Java is still fully supported: the platform APIs and the Jetpack libraries all work from Java, a lot of existing apps are Java, and Kotlin runs on the same platform and calls Java directly, so everything here carries over. This lesson uses Java with XML layouts, the classic and still very common style.
+
+### The parts of a project
+
+| File | What it holds |
+|---|---|
+| `AndroidManifest.xml` | the app's activities, which one starts from the launcher, permissions |
+| `res/layout/*.xml` | screen layouts |
+| `res/values/strings.xml` | all user-visible text, so it can be translated |
+| `src/main/java/...` | your code |
+| `build.gradle.kts` | SDK versions, features such as view binding, dependencies |
+
+`minSdk` is the oldest Android version the app runs on; `targetSdk` is the version it was tested against and whose behaviour it accepts; `compileSdk` is the version of the API it's compiled with.
+
+### Layouts and views
+
+Views are the widgets: `TextView`, `EditText`, `Button`, `CheckBox`, `SeekBar`, `ImageView`. Layouts arrange them: `LinearLayout` in a row or column, `FrameLayout` stacked, and `ConstraintLayout`, where each view is placed relative to others, for complex screens. Sizes are in **dp** (density-independent pixels), text sizes in **sp** (which also follow the user's font-size setting).
+
+### View binding
+
+With `viewBinding = true`, the build generates a class per layout: `activity_main.xml` becomes `ActivityMainBinding`, with a field for each view that has an id (`tip_percent` becomes `binding.tipPercent`), already of the right type. It replaces the older `findViewById(R.id.tip_percent)` calls and their casts, and a missing view becomes a compile error rather than a crash.
+
+### Events
+
+Views take listeners: `setOnClickListener` for taps, `addTextChangedListener` for typing, `setOnSeekBarChangeListener` for a slider, `setOnCheckedChangeListener` for a check box. Lambdas work for the single-method ones. As in JavaFX, all of this runs on one thread, the **main thread**, which also draws the screen; anything slow must go elsewhere, as the next lesson shows.
+
+<Callout kind="cs">
+Android with Java is close to .NET MAUI or Xamarin.Android with C#: an activity is a page, its lifecycle methods match <code>OnAppearing</code> and <code>OnDisappearing</code> plus more, and XML layouts with generated bindings play the part of XAML with <code>x:Name</code>. Kotlin is to Android roughly what C# is to .NET: the language the platform now prefers.
+</Callout>
+
+## <span class="sec-tag">The code</span>The logic first, then the lifecycle
+
+The calculations live in a plain Java class, so they can be checked here without a phone. Money uses `BigDecimal`, which counts in exact decimal digits:
+
+<Run title="1. The tip calculator's logic">
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Main {
+    public static void main(String[] args) {
+        System.out.println(TipCalculator.calculate("2400", 10, 4, false));
+        System.out.println(TipCalculator.calculate("18.50", 15, 3, false));
+        System.out.println(TipCalculator.calculate("18.50", 15, 3, true));
+        System.out.println(TipCalculator.calculate("", 10, 2, false));
+        for (String bad : new String[]{"12,50", "-5"}) {
+            try {
+                TipCalculator.calculate(bad, 10, 2, false);
+            } catch (IllegalArgumentException e) {
+                System.out.println("\"" + bad + "\" refused: " + e.getClass().getSimpleName());
+            }
+        }
+    }
+}
+
+/** The sums, kept apart from the screen so they can be tested on their own. */
+final class TipCalculator {
+    private TipCalculator() {}
+
+    public record Result(BigDecimal tip, BigDecimal total, BigDecimal perPerson) {}
+
+    public static Result calculate(String billText, int tipPercent, int people, boolean roundUp) {
+        BigDecimal bill = new BigDecimal(billText.isBlank() ? "0" : billText.trim());
+        if (bill.signum() < 0 || people < 1) throw new IllegalArgumentException("bill must be 0 or more, people at least 1");
+        BigDecimal tip = bill.multiply(BigDecimal.valueOf(tipPercent)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
+        BigDecimal total = bill.add(tip);
+        BigDecimal each = total.divide(BigDecimal.valueOf(people), 2, RoundingMode.HALF_UP);
+        if (roundUp) {
+            each = each.setScale(0, RoundingMode.CEILING).setScale(2);
+            total = each.multiply(BigDecimal.valueOf(people));
+            tip = total.subtract(bill);
+        }
+        return new Result(tip, total, each);
+    }
+}
+```
+
+```text
+Result[tip=240.00, total=2640.00, perPerson=660.00]
+Result[tip=2.78, total=21.28, perPerson=7.09]
+Result[tip=5.50, total=24.00, perPerson=8.00]
+Result[tip=0.00, total=0.00, perPerson=0.00]
+"12,50" refused: NumberFormatException
+"-5" refused: IllegalArgumentException
+```
+
+</Run>
+
+"Round each share up" makes everyone pay a whole number and puts the difference into the tip. A comma as the decimal separator is refused, which matters on a phone set to a language that writes `12,50`; the next exercise's ideas and Android's `inputType="numberDecimal"` keyboard help. An empty field counts as zero, so the screen shows 0.00 rather than an error while the user is still typing.
+
+What the system calls, and when. This program plays the part of Android moving one activity through its states:
+
+<Run title="2. An activity's life">
+
+```java
+import java.util.*;
+
+public class Main {
+    // what Android calls on an activity as the user moves around; the app only reacts
+    enum State { DESTROYED, CREATED, STARTED, RESUMED }
+
+    static class TipActivity {
+        State state = State.DESTROYED;
+        int people = 1;
+        void onCreate(Map<String, Integer> saved) { log("onCreate" + (saved == null ? "" : " (restoring " + saved + ")")); if (saved != null) people = saved.get("people"); state = State.CREATED; }
+        void onStart() { log("onStart"); state = State.STARTED; }
+        void onResume() { log("onResume  <- visible and taking input"); state = State.RESUMED; }
+        void onPause() { log("onPause"); state = State.STARTED; }
+        void onStop() { log("onStop    <- no longer visible"); state = State.CREATED; }
+        Map<String, Integer> onSaveInstanceState() { log("onSaveInstanceState"); return Map.of("people", people); }
+        void onDestroy() { log("onDestroy"); state = State.DESTROYED; }
+        void log(String s) { System.out.println("    " + s); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("user opens the app:");
+        TipActivity a = new TipActivity();
+        a.onCreate(null); a.onStart(); a.onResume();
+        a.people = 4;
+
+        System.out.println("user presses Home:");
+        a.onPause(); a.onStop();
+        Map<String, Integer> saved = a.onSaveInstanceState();
+        System.out.println("user comes back:");
+        a.onStart(); a.onResume();
+
+        System.out.println("user rotates the phone (the activity is destroyed and made again):");
+        a.onPause(); a.onStop(); saved = a.onSaveInstanceState(); a.onDestroy();
+        TipActivity b = new TipActivity();
+        b.onCreate(saved); b.onStart(); b.onResume();
+        System.out.println("people after rotation: " + b.people + (b == a ? "" : ", in a brand-new activity object"));
+
+        System.out.println("user presses Back:");
+        b.onPause(); b.onStop(); b.onDestroy();
+    }
+}
+```
+
+```text
+user opens the app:
+    onCreate
+    onStart
+    onResume  <- visible and taking input
+user presses Home:
+    onPause
+    onStop    <- no longer visible
+    onSaveInstanceState
+user comes back:
+    onStart
+    onResume  <- visible and taking input
+user rotates the phone (the activity is destroyed and made again):
+    onPause
+    onStop    <- no longer visible
+    onSaveInstanceState
+    onDestroy
+    onCreate (restoring {people=4})
+    onStart
+    onResume  <- visible and taking input
+people after rotation: 4, in a brand-new activity object
+user presses Back:
+    onPause
+    onStop    <- no longer visible
+    onDestroy
+```
+
+</Run>
+
+Rotation surprises everyone once: the activity object is thrown away and a new one built, because the screen's layout may differ in landscape. Anything kept only in a field of the old object is gone; values put in the saved-state bundle come back in `onCreate`. Android saves the text of views that have an id (such as the bill `EditText`) by itself, which is why the program only saves the count of people.
+
+## <span class="sec-tag">The project</span>A tip calculator app
+
+The app: type the bill, slide the tip percentage, set how many people with − and +, and optionally round each share up. Every change updates the result straight away.
+
+### The layout
+
+`res/layout/activity_main.xml`:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="24dp">
+
+    <EditText
+        android:id="@+id/bill"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="@string/bill_hint"
+        android:inputType="numberDecimal" />
+
+    <TextView
+        android:id="@+id/tip_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp" />
+
+    <SeekBar
+        android:id="@+id/tip_percent"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:max="30"
+        android:progress="10" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <Button
+            android:id="@+id/minus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/minus" />
+
+        <TextView
+            android:id="@+id/people_count"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:gravity="center" />
+
+        <Button
+            android:id="@+id/plus"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="@string/plus" />
+    </LinearLayout>
+
+    <CheckBox
+        android:id="@+id/round_up"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="@string/round_up" />
+
+    <TextView
+        android:id="@+id/result"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="24dp"
+        android:textSize="20sp" />
+</LinearLayout>
+```
+
+`res/values/strings.xml`. `%1$d` and `%1$s` are placeholders filled by `getString(id, values...)`; `%%` is a percent sign:
+
+```xml
+<resources>
+    <string name="app_name">Tip Split</string>
+    <string name="bill_hint">Bill amount</string>
+    <string name="tip_label">Tip: %1$d%%</string>
+    <string name="people_count">%1$d people</string>
+    <string name="minus">−</string>
+    <string name="plus">+</string>
+    <string name="round_up">Round each share up</string>
+    <string name="result">Tip %1$s\nTotal %2$s\nEach pays %3$s</string>
+    <string name="bad_bill">Enter the bill as a number, like 2400 or 18.50</string>
+</resources>
+```
+
+### The code
+
+`TipCalculator.java` is program 1's class, in the app's package:
+
+```java
+package com.example.tips;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+/** The sums, kept apart from the screen so they can be tested on their own. */
+public final class TipCalculator {
+    private TipCalculator() {}
+
+    public record Result(BigDecimal tip, BigDecimal total, BigDecimal perPerson) {}
+
+    public static Result calculate(String billText, int tipPercent, int people, boolean roundUp) {
+        BigDecimal bill = new BigDecimal(billText.isBlank() ? "0" : billText.trim());
+        if (bill.signum() < 0 || people < 1) throw new IllegalArgumentException("bill must be 0 or more, people at least 1");
+        BigDecimal tip = bill.multiply(BigDecimal.valueOf(tipPercent)).divide(BigDecimal.valueOf(100), 2, RoundingMode.HALF_UP);
+        BigDecimal total = bill.add(tip);
+        BigDecimal each = total.divide(BigDecimal.valueOf(people), 2, RoundingMode.HALF_UP);
+        if (roundUp) {
+            each = each.setScale(0, RoundingMode.CEILING).setScale(2);
+            total = each.multiply(BigDecimal.valueOf(people));
+            tip = total.subtract(bill);
+        }
+        return new Result(tip, total, each);
+    }
+}
+```
+
+`MainActivity.java`:
+
+```java
+package com.example.tips;
+
+import android.os.Bundle;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.util.Log;
+import android.widget.SeekBar;
+import androidx.appcompat.app.AppCompatActivity;
+import com.example.tips.databinding.ActivityMainBinding;
+
+public class MainActivity extends AppCompatActivity {
+    private static final String TAG = "Tips";
+    private static final String KEY_PEOPLE = "people";
+
+    private ActivityMainBinding binding;
+    private int people = 1;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        Log.d(TAG, "onCreate");
+        binding = ActivityMainBinding.inflate(getLayoutInflater());     // the layout's views, as typed fields
+        setContentView(binding.getRoot());
+
+        if (savedInstanceState != null) people = savedInstanceState.getInt(KEY_PEOPLE, 1);
+
+        binding.bill.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { update(); }
+        });
+        binding.tipPercent.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { update(); }
+            @Override public void onStartTrackingTouch(SeekBar bar) {}
+            @Override public void onStopTrackingTouch(SeekBar bar) {}
+        });
+        binding.roundUp.setOnCheckedChangeListener((button, checked) -> update());
+        binding.minus.setOnClickListener(v -> { if (people > 1) people--; update(); });
+        binding.plus.setOnClickListener(v -> { people++; update(); });
+        update();
+    }
+
+    private void update() {
+        binding.peopleCount.setText(getString(R.string.people_count, people));
+        binding.tipLabel.setText(getString(R.string.tip_label, binding.tipPercent.getProgress()));
+        try {
+            TipCalculator.Result r = TipCalculator.calculate(binding.bill.getText().toString(),
+                    binding.tipPercent.getProgress(), people, binding.roundUp.isChecked());
+            binding.result.setText(getString(R.string.result, r.tip().toPlainString(),
+                    r.total().toPlainString(), r.perPerson().toPlainString()));
+        } catch (IllegalArgumentException e) {                         // includes NumberFormatException
+            binding.result.setText(R.string.bad_bill);
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {          // survives rotation and process death
+        super.onSaveInstanceState(outState);
+        outState.putInt(KEY_PEOPLE, people);
+    }
+
+    @Override protected void onStart() { super.onStart(); Log.d(TAG, "onStart"); }
+    @Override protected void onResume() { super.onResume(); Log.d(TAG, "onResume"); }
+    @Override protected void onPause() { Log.d(TAG, "onPause"); super.onPause(); }
+    @Override protected void onStop() { Log.d(TAG, "onStop"); super.onStop(); }
+    @Override protected void onDestroy() { Log.d(TAG, "onDestroy"); super.onDestroy(); }
+}
+```
+
+Every listener calls one `update()` method, so the screen is always calculated the same way from the current inputs. The lifecycle methods only log, so you can watch them in Android Studio's **Logcat** window while you rotate the emulator or press Home: the same sequence program 2 printed.
+
+### Wiring it up
+
+`AndroidManifest.xml` names the activity and marks it as the one the launcher starts:
+
+```xml
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:label="@string/app_name"
+        android:theme="@style/Theme.AppCompat.DayNight">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+```
+
+and the app module's `build.gradle.kts` turns on view binding and adds AppCompat, which brings Material-style widgets and the same look on old and new Android versions:
+
+```kotlin
+plugins {
+    id("com.android.application")
+}
+
+android {
+    namespace = "com.example.tips"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.example.tips"
+        minSdk = 24
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildFeatures {
+        viewBinding = true                  // generates ActivityMainBinding from activity_main.xml
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.1")
+}
+```
+
+In Android Studio: **New Project**, choose **Empty Views Activity** with Java as the language, replace the generated files with these, and press **Run** to start it on the emulator or a phone. Change the language of the emulator to one that uses a decimal comma and try typing a bill: that's Ex 1's problem in real life.
+
+<Callout kind="core">
+How this was checked: Android's tools (the SDK, the emulator and Google's Maven repository) couldn't be downloaded in the workspace where this course was built, so the app hasn't been run on an emulator or a phone. <code>MainActivity</code> was compiled against the class files of the Android 16 framework, with stand-ins for the three generated or library classes (<code>R</code>, <code>ActivityMainBinding</code> and <code>AppCompatActivity</code>), and the XML files were checked to be well-formed. The calculations in program 1 are the app's real code and ran here.
+</Callout>
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Who calls onCreate, onStart and onResume?", o:["Your main method","The Android system, as the user moves around","The layout file","Gradle"], a:1, w:"An activity's lifecycle is driven by the system."},
+{q:"The user rotates the phone. What happens to the activity?", o:["Nothing","It's paused only","It's destroyed and a new one is created, getting the saved-state bundle","The app restarts from the launcher"], a:2, w:"Save small values in onSaveInstanceState and read them back in onCreate."},
+{q:"With view binding, what is binding.tipPercent?", o:["A string","The SeekBar with the id tip_percent, as a typed field","A resource number","A listener"], a:1, w:"The binding class is generated from the layout."},
+{q:"Why keep TipCalculator separate from MainActivity?", o:["Android requires it","So the calculations can be tested as plain Java without a phone or emulator","It runs faster","Activities can't use BigDecimal"], a:1, w:"Keep logic out of the activity; the activity only connects views to it."},
+{q:"Where should user-visible text such as \"Each pays\" go?", o:["In the Java code","In res/values/strings.xml, so it can be translated","In the manifest","In build.gradle.kts"], a:1, w:"Translations add files such as values-bn/strings.xml."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Why not double?
+
+Compare splitting 18.50 plus 15% between three people with `double` and with `BigDecimal`, and try four rounding modes. Then show `0.1 + 0.2` both ways, and what `new BigDecimal(0.1)` really holds.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="double and BigDecimal">
+
+```java
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Main {
+    public static void main(String[] args) {
+        double d = 18.50 * 1.15 / 3;
+        System.out.println("with double: " + d);
+        System.out.println("double, printed to 2 places: " + String.format("%.2f", d));
+        double cents = 0.1 + 0.2;
+        System.out.println("0.1 + 0.2 as double: " + cents);
+
+        BigDecimal bill = new BigDecimal("18.50");
+        BigDecimal total = bill.multiply(new BigDecimal("1.15"));
+        System.out.println("with BigDecimal, exact: " + total);
+        for (RoundingMode mode : new RoundingMode[]{RoundingMode.HALF_UP, RoundingMode.HALF_EVEN, RoundingMode.CEILING, RoundingMode.DOWN})
+            System.out.println("  each of 3, " + mode + ": " + total.divide(BigDecimal.valueOf(3), 2, mode));
+        System.out.println("0.1 + 0.2 as BigDecimal: " + new BigDecimal("0.1").add(new BigDecimal("0.2")));
+        System.out.println("careful: new BigDecimal(0.1) is " + new BigDecimal(0.1));
+    }
+}
+```
+
+```text
+with double: 7.091666666666666
+double, printed to 2 places: 7.09
+0.1 + 0.2 as double: 0.30000000000000004
+with BigDecimal, exact: 21.2750
+  each of 3, HALF_UP: 7.09
+  each of 3, HALF_EVEN: 7.09
+  each of 3, CEILING: 7.10
+  each of 3, DOWN: 7.09
+0.1 + 0.2 as BigDecimal: 0.3
+careful: new BigDecimal(0.1) is 0.1000000000000000055511151231257827021181583404541015625
+```
+
+</Run>
+
+`double` stores binary fractions, so 0.1 has no exact value; printing to two places hides the error until it adds up. `BigDecimal` from a **string** is exact, and you choose how to round. Building one from a `double` copies the double's error exactly, so always pass strings (or use `BigDecimal.valueOf`). For the comma problem, parse with `NumberFormat.getInstance(locale)`, or `DecimalFormatSymbols`, which know each language's separator.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Paused, not stopped
+
+A system dialog, such as a permission request, appears over the app. Using program 2's simulation, show which callbacks run when it appears and when it closes, and the activity's state in between.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A dialog on top">
+
+```java
+import java.util.*;
+
+public class Main {
+    // what Android calls on an activity as the user moves around; the app only reacts
+    enum State { DESTROYED, CREATED, STARTED, RESUMED }
+
+    static class TipActivity {
+        State state = State.DESTROYED;
+        int people = 1;
+        void onCreate(Map<String, Integer> saved) { log("onCreate" + (saved == null ? "" : " (restoring " + saved + ")")); if (saved != null) people = saved.get("people"); state = State.CREATED; }
+        void onStart() { log("onStart"); state = State.STARTED; }
+        void onResume() { log("onResume  <- visible and taking input"); state = State.RESUMED; }
+        void onPause() { log("onPause"); state = State.STARTED; }
+        void onStop() { log("onStop    <- no longer visible"); state = State.CREATED; }
+        Map<String, Integer> onSaveInstanceState() { log("onSaveInstanceState"); return Map.of("people", people); }
+        void onDestroy() { log("onDestroy"); state = State.DESTROYED; }
+        void log(String s) { System.out.println("    " + s); }
+    }
+
+    public static void main(String[] args) {
+        TipActivity a = new TipActivity();
+        a.onCreate(null); a.onStart(); a.onResume();
+        System.out.println("a permission dialog appears on top (the app is still partly visible):");
+        a.onPause();
+        System.out.println("  state: " + a.state);
+        System.out.println("the dialog closes:");
+        a.onResume();
+        System.out.println("  state: " + a.state);
+    }
+}
+```
+
+```text
+    onCreate
+    onStart
+    onResume  <- visible and taking input
+a permission dialog appears on top (the app is still partly visible):
+    onPause
+  state: STARTED
+the dialog closes:
+    onResume  <- visible and taking input
+  state: RESUMED
+```
+
+</Run>
+
+The app is still partly visible, so it's only paused, not stopped. This matters for a camera or a game: pause the action in `onPause` and resume it in `onResume`, but keep heavier resources until `onStop`. In split-screen mode, an activity can even be visible but not focused for long periods.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>What survives process death
+
+Android may end the app's process while it's in the background, without calling `onDestroy`. Add a field that isn't saved to the simulation and show what the user finds when they come back.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Process death">
+
+```java
+import java.util.*;
+
+public class Main {
+    // what Android calls on an activity as the user moves around; the app only reacts
+    enum State { DESTROYED, CREATED, STARTED, RESUMED }
+
+    static class TipActivity {
+        State state = State.DESTROYED;
+        int people = 1;
+        String note = "";                                      // not saved: lost if the process dies
+        void onCreate(Map<String, Integer> saved) { log("onCreate" + (saved == null ? "" : " (restoring " + saved + ")")); if (saved != null) people = saved.get("people"); state = State.CREATED; }
+        void onStart() { log("onStart"); state = State.STARTED; }
+        void onResume() { log("onResume  <- visible and taking input"); state = State.RESUMED; }
+        void onPause() { log("onPause"); state = State.STARTED; }
+        void onStop() { log("onStop    <- no longer visible"); state = State.CREATED; }
+        Map<String, Integer> onSaveInstanceState() { log("onSaveInstanceState"); return Map.of("people", people); }
+        void onDestroy() { log("onDestroy"); state = State.DESTROYED; }
+        void log(String s) { System.out.println("    " + s); }
+    }
+
+    public static void main(String[] args) {
+        TipActivity a = new TipActivity();
+        a.onCreate(null); a.onStart(); a.onResume();
+        a.people = 3;
+        a.note = "Mina's birthday";
+        System.out.println("user switches to the camera app for a long time:");
+        a.onPause(); a.onStop();
+        Map<String, Integer> saved = a.onSaveInstanceState();
+        System.out.println("Android needs memory and ends the whole process (no onDestroy is called)");
+        a = null;
+        System.out.println("user taps the app again: a new process, a new activity, the saved state:");
+        TipActivity b = new TipActivity();
+        b.onCreate(saved); b.onStart(); b.onResume();
+        System.out.println("people: " + b.people + ", note: \"" + b.note + "\"");
+    }
+}
+```
+
+```text
+    onCreate
+    onStart
+    onResume  <- visible and taking input
+user switches to the camera app for a long time:
+    onPause
+    onStop    <- no longer visible
+    onSaveInstanceState
+Android needs memory and ends the whole process (no onDestroy is called)
+user taps the app again: a new process, a new activity, the saved state:
+    onCreate (restoring {people=3})
+    onStart
+    onResume  <- visible and taking input
+people: 3, note: ""
+```
+
+</Run>
+
+The saved bundle survives because Android keeps it outside the app's process; the unsaved field doesn't. To try this on a real device, put the app in the background and run `adb shell am kill com.example.tips` in a terminal, then reopen it from the recent-apps list. The bundle is for small values; anything bigger belongs in a database or a file, which is the next lesson.
+
+</details>
+</div>
