@@ -1,0 +1,885 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Networking: sockets and HTTP"
+track: a
+module: a6
+meta: about 60 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every web request, chat message and database query is two programs exchanging bytes over a network. You'll learn what addresses, ports and connections are, parse URIs, write a TCP echo server and client with ServerSocket and Socket, send a UDP datagram, speak raw HTTP by hand, then use the JDK's HttpServer and HttpClient. The project is a small JSON menu API with a client that tests it. Every program talks to itself over the loopback address, so it runs anywhere."
+next:
+  href: lessons/what-the-jvm-is/
+  label: "Next: What the JVM actually is"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Two streams of bytes between two programs
+
+<Fig name="a6-socket" wide caption="A <b>server</b> listens on a <b>port</b>. A <b>client</b> connects to that address and port. From then on each side has an input stream and an output stream, and whatever one side writes, the other reads. HTTP is a set of rules for what those bytes say." />
+
+Three ideas carry this lesson:
+
+1. **An address finds the machine, a port finds the program.** `127.0.0.1` (also called `localhost`, the **loopback** address) always means "this machine". A port is a number from 0 to 65535; a web server usually listens on 80 or 443, and your test servers can ask for port 0 to get any free one.
+2. **TCP gives you a reliable, ordered stream of bytes; nothing more.** It doesn't know where one message ends and the next begins. Your program, or a protocol like HTTP, has to say that, for example "one message per line".
+3. **Networks fail and are slow.** Every network call can time out, be refused or be cut halfway. Always set timeouts, and always close sockets with try-with-resources.
+
+## <span class="sec-tag">The theory</span>Addresses, protocols and the JDK's networking classes
+
+### Names and addresses
+
+A **host name** like `example.com` is turned into an **IP address** by DNS. `InetAddress` holds an address; `InetAddress.getByName("example.com")` asks DNS. IPv4 addresses look like `93.184.215.14`, IPv6 ones like `2606:2800:21f:cb07::6`. An address plus a port is an `InetSocketAddress`.
+
+A **URI** names a resource: `https://shop.example.com:8443/api/menu?size=large#top` has a scheme (`https`), a host, a port, a path, a query and a fragment. `java.net.URI` parses and builds them. (`URL` is the older class; prefer `URI`, and call `uri.toURL()` only when an old API needs it.)
+
+### TCP and UDP
+
+| | TCP | UDP |
+|---|---|---|
+| Java classes | `ServerSocket`, `Socket` | `DatagramSocket`, `DatagramPacket` |
+| Connection | yes: connect first, then talk | no: each packet is on its own |
+| Delivery | every byte, in order, or an error | packets can be lost, duplicated or reordered |
+| Message boundaries | none, it's a stream | each packet is one message |
+| Used by | HTTP/1 and 2, databases, email, SSH | DNS, video calls, games, HTTP/3 (via QUIC) |
+
+### Sockets
+
+A server creates a `ServerSocket` on a port and calls `accept()`, which waits until a client connects and returns a `Socket` for that one connection. A client creates a `Socket` with the server's address and port. Each `Socket` has `getInputStream()` and `getOutputStream()`; wrap them in readers and writers exactly as in the files lesson.
+
+A server that handles one client at a time makes everyone else wait, so real servers handle each connection on its own thread. With virtual threads that's the simplest correct design: one virtual thread per connection.
+
+### HTTP in one screen
+
+HTTP/1.1 is text over TCP. A request is a line with the method, path and version, then headers, a blank line, and an optional body:
+
+```text
+POST /orders HTTP/1.1
+Host: localhost:8080
+Content-Type: application/json
+Content-Length: 27
+
+{"drink":"latte","size":2}
+```
+
+A response is a status line, headers, a blank line and a body:
+
+```text
+HTTP/1.1 201 Created
+Content-Type: application/json
+Content-Length: 12
+
+{"id":1042}
+```
+
+The common methods are `GET` (read), `POST` (create or act), `PUT` (replace), `PATCH` (change part) and `DELETE`. Status codes come in families: 2xx success (200 OK, 201 Created, 204 No Content), 3xx redirect, 4xx the client's fault (400 Bad Request, 401 Unauthorized, 404 Not Found), 5xx the server's fault (500, 503).
+
+### The JDK's HTTP classes
+
+- **`java.net.http.HttpClient`** (Java 11+) sends HTTP/1.1 and HTTP/2 requests, blocking with `send` or asynchronously with `sendAsync`, which returns a `CompletableFuture`.
+- **`com.sun.net.httpserver.HttpServer`** is a small HTTP server in the `jdk.httpserver` module. It's perfect for tests, tools and learning; for production APIs you'd use a framework such as Spring Boot (section 7).
+- Since Java 18 the JDK also has `jwebserver`, a command-line file server: `jwebserver -p 8000` serves the current folder.
+
+<Callout kind="cs">
+<code>HttpClient</code> works like C#'s <code>HttpClient</code>: build it once and reuse it. Java's version is immutable, and requests are separate immutable objects built with <code>HttpRequest.newBuilder()</code>. <code>Socket</code> and <code>ServerSocket</code> correspond to C#'s <code>TcpClient</code> and <code>TcpListener</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>From URIs to HTTP
+
+Taking a URI apart, and building one safely. Query values need **percent-encoding** so spaces and `&` don't break them:
+
+<Run title="1. URIs and addresses">
+
+```java
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        URI u = URI.create("https://shop.example.com:8443/api/menu?size=large&milk=oat#top");
+        System.out.println("scheme   " + u.getScheme());
+        System.out.println("host     " + u.getHost());
+        System.out.println("port     " + u.getPort());
+        System.out.println("path     " + u.getPath());
+        System.out.println("query    " + u.getQuery());
+        System.out.println("fragment " + u.getFragment());
+
+        URI base = URI.create("https://shop.example.com/api/v1/");
+        System.out.println("resolve  " + base.resolve("orders/42"));
+        System.out.println("resolve  " + base.resolve("../v2/menu"));
+
+        String search = "flat white & cake";
+        String q = URLEncoder.encode(search, StandardCharsets.UTF_8);
+        System.out.println("encoded  " + q);
+        System.out.println("decoded  " + URLDecoder.decode(q, StandardCharsets.UTF_8));
+
+        InetAddress loop = InetAddress.getLoopbackAddress();
+        System.out.println("loopback " + loop.getHostAddress() + " is loopback? " + loop.isLoopbackAddress());
+        InetAddress literal = InetAddress.getByName("192.168.1.20");   // a literal needs no DNS lookup
+        System.out.println("private  " + literal.getHostAddress() + " site-local? " + literal.isSiteLocalAddress());
+        try {
+            URI.create("https://bad host/");
+        } catch (IllegalArgumentException e) {
+            System.out.println("invalid  " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+scheme   https
+host     shop.example.com
+port     8443
+path     /api/menu
+query    size=large&milk=oat
+fragment top
+resolve  https://shop.example.com/api/v1/orders/42
+resolve  https://shop.example.com/api/v2/menu
+encoded  flat+white+%26+cake
+decoded  flat white & cake
+loopback 127.0.0.1 is loopback? true
+private  192.168.1.20 site-local? true
+invalid  Illegal character in authority at index 11: https://bad host/
+```
+
+</Run>
+
+A TCP echo server and client in one program. The server listens on port 0 (any free port), handles each connection on a virtual thread, and sends every line back in capitals. The protocol is "one message per line":
+
+<Run title="2. TCP echo server and client">
+
+```java
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    static void serve(ServerSocket server) {
+        while (!server.isClosed()) {
+            try {
+                Socket client = server.accept();               // waits for the next connection
+                Thread.ofVirtual().start(() -> handle(client));
+            } catch (IOException e) {
+                return;                                        // server was closed
+            }
+        }
+    }
+
+    static void handle(Socket client) {
+        try (client;
+             var in = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+             var out = new PrintWriter(new OutputStreamWriter(client.getOutputStream(), StandardCharsets.UTF_8), true)) {
+            String line;
+            while ((line = in.readLine()) != null) {
+                if (line.equals("bye")) { out.println("goodbye"); break; }
+                out.println(line.toUpperCase());
+            }
+        } catch (IOException e) {
+            System.out.println("server: " + e);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            int port = server.getLocalPort();
+            System.out.println("listening on a free port: " + (port > 0));
+            Thread.ofVirtual().start(() -> serve(server));
+
+            try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+                 var in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                 var out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                s.setSoTimeout(2_000);                           // never wait forever for a reply
+                for (String msg : new String[] {"one latte", "two teas", "bye"}) {
+                    out.println(msg);
+                    System.out.println("sent " + msg + "  got " + in.readLine());
+                }
+                System.out.println("after bye, readLine() gives " + in.readLine());
+            }
+        }
+    }
+}
+```
+
+```text
+listening on a free port: true
+sent one latte  got ONE LATTE
+sent two teas  got TWO TEAS
+sent bye  got goodbye
+after bye, readLine() gives null
+```
+
+</Run>
+
+`true` in `new PrintWriter(..., true)` turns on auto-flush, so each `println` is sent at once. Without it, the message could sit in a buffer while both sides wait for each other forever. After the server closes the connection, `readLine()` returns `null`: that's how a reader learns the other side has finished.
+
+TCP has no message boundaries. Two writes can arrive as one read, or one write as two reads. Here a sender writes three tiny messages with no separator, and the receiver can't tell where they end:
+
+<Run title="3. A stream, not messages">
+
+```java
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread sender = Thread.ofVirtual().start(() -> {
+                try (Socket s = new Socket(InetAddress.getLoopbackAddress(), server.getLocalPort());
+                     OutputStream out = s.getOutputStream()) {
+                    for (String m : new String[] {"tea", "latte", "mocha"}) out.write(m.getBytes(StandardCharsets.UTF_8));
+                } catch (IOException e) { throw new UncheckedIOException(e); }
+            });
+            try (Socket c = server.accept(); InputStream in = c.getInputStream()) {
+                sender.join();                                   // all three writes are done before we read
+                String all = new String(in.readAllBytes(), StandardCharsets.UTF_8);
+                System.out.println("received: " + all);
+                System.out.println("where does one message end? the bytes don't say");
+            }
+
+            // a length prefix fixes it: write the size, then the bytes
+            Thread framed = Thread.ofVirtual().start(() -> {
+                try (Socket s = new Socket(InetAddress.getLoopbackAddress(), server.getLocalPort());
+                     var out = new DataOutputStream(s.getOutputStream())) {
+                    for (String m : new String[] {"tea", "latte", "mocha"}) out.writeUTF(m);   // 2-byte length + bytes
+                } catch (IOException e) { throw new UncheckedIOException(e); }
+            });
+            try (Socket c = server.accept(); var in = new DataInputStream(c.getInputStream())) {
+                for (int i = 0; i < 3; i++) System.out.println("message " + (i + 1) + ": " + in.readUTF());
+            }
+            framed.join();
+        }
+    }
+}
+```
+
+```text
+received: tealattemocha
+where does one message end? the bytes don't say
+message 1: tea
+message 2: latte
+message 3: mocha
+```
+
+</Run>
+
+Every protocol frames its messages somehow: a newline (chat, SMTP), a length prefix (most binary protocols, `writeUTF`), or a header that says how long the body is (HTTP's `Content-Length`).
+
+UDP sends separate packets with no connection. Each `receive` gets exactly one packet, so boundaries are kept, but nothing guarantees delivery:
+
+<Run title="4. UDP datagrams">
+
+```java
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        InetAddress loop = InetAddress.getLoopbackAddress();
+        try (DatagramSocket receiver = new DatagramSocket(0, loop);
+             DatagramSocket sender = new DatagramSocket()) {
+            receiver.setSoTimeout(2_000);
+            for (String reading : new String[] {"temp 92.5", "temp 93.1", "temp 91.8"}) {
+                byte[] data = reading.getBytes(StandardCharsets.UTF_8);
+                sender.send(new DatagramPacket(data, data.length, loop, receiver.getLocalPort()));
+            }
+            byte[] buf = new byte[512];
+            for (int i = 0; i < 3; i++) {
+                DatagramPacket p = new DatagramPacket(buf, buf.length);
+                receiver.receive(p);
+                String text = new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8);
+                System.out.println("packet " + (i + 1) + " (" + p.getLength() + " bytes): " + text);
+            }
+            try {
+                receiver.receive(new DatagramPacket(buf, buf.length));
+            } catch (SocketTimeoutException e) {
+                System.out.println("no fourth packet: " + e.getMessage());
+            }
+        }
+    }
+}
+```
+
+```text
+packet 1 (9 bytes): temp 92.5
+packet 2 (9 bytes): temp 93.1
+packet 3 (9 bytes): temp 91.8
+no fourth packet: Receive timed out
+```
+
+</Run>
+
+On the loopback address packets don't get lost; across a real network some will, and a UDP protocol has to cope (resend, or simply not care, as a video call ignores a lost frame).
+
+HTTP is only text. Here's a GET written by hand over a plain socket, to the JDK's built-in server:
+
+<Run title="5. HTTP by hand">
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/hello", exchange -> {
+            byte[] body = "Hello from the café\n".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "text/plain; charset=utf-8");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) { os.write(body); }
+        });
+        server.start();
+        int port = server.getAddress().getPort();
+
+        try (Socket s = new Socket(InetAddress.getLoopbackAddress(), port)) {
+            s.setSoTimeout(2_000);
+            Writer w = new OutputStreamWriter(s.getOutputStream(), StandardCharsets.US_ASCII);
+            w.write("GET /hello HTTP/1.1\r\n");
+            w.write("Host: localhost\r\n");
+            w.write("Connection: close\r\n");
+            w.write("\r\n");                                   // blank line: end of headers
+            w.flush();
+            String response = new String(s.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            for (String line : response.split("\r\n")) {
+                if (line.startsWith("Date:")) line = "Date: (today's date)";
+                System.out.println("| " + line);
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+}
+```
+
+```text
+| HTTP/1.1 200 OK
+| Date: (today's date)
+| Content-type: text/plain; charset=utf-8
+| Content-length: 21
+| 
+| Hello from the café
+```
+
+</Run>
+
+Lines end with `\r\n` in HTTP, and the empty line separates headers from body. `Content-length: 21` (the server writes header names in its own capitalisation; HTTP header names aren't case-sensitive) says how many bytes the body has: "café" takes 5 bytes in UTF-8.
+
+The real way: `HttpClient` for requests, with timeouts, headers and status codes handled for you.
+
+<Run title="6. HttpClient: GET, POST and errors">
+
+```java
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.concurrent.Executors;
+
+public class Main {
+    static void send(HttpExchange ex, int status, String body) throws IOException {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, b.length == 0 ? -1 : b.length);    // -1 means no body
+        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());   // one virtual thread per request
+        server.createContext("/menu", ex -> send(ex, 200, "[\"latte\",\"tea\",\"mocha\"]"));
+        server.createContext("/orders", ex -> {
+            if (!ex.getRequestMethod().equals("POST")) { send(ex, 405, "{\"error\":\"use POST\"}"); return; }
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            send(ex, 201, "{\"id\":1042,\"received\":" + body + "}");
+        });
+        server.createContext("/slow", ex -> {
+            try { Thread.sleep(3_000); } catch (InterruptedException ignored) {}
+            send(ex, 200, "{}");
+        });
+        server.start();
+        URI base = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
+
+        HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
+        try {
+            HttpResponse<String> menu = client.send(
+                    HttpRequest.newBuilder(base.resolve("/menu")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString());
+            System.out.println("GET /menu      " + menu.statusCode() + " " + menu.body()
+                    + "  type " + menu.headers().firstValue("content-type").orElse("?"));
+
+            HttpResponse<String> order = client.send(
+                    HttpRequest.newBuilder(base.resolve("/orders"))
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString("{\"drink\":\"latte\"}"))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            System.out.println("POST /orders   " + order.statusCode() + " " + order.body());
+
+            HttpResponse<String> wrong = client.send(
+                    HttpRequest.newBuilder(base.resolve("/orders")).GET().build(), HttpResponse.BodyHandlers.ofString());
+            System.out.println("GET /orders    " + wrong.statusCode() + " " + wrong.body());
+
+            HttpResponse<String> missing = client.send(
+                    HttpRequest.newBuilder(base.resolve("/nothing")).build(), HttpResponse.BodyHandlers.ofString());
+            System.out.println("GET /nothing   " + missing.statusCode() + " (send() doesn't throw for 4xx/5xx)");
+
+            try {
+                client.send(HttpRequest.newBuilder(base.resolve("/slow")).timeout(Duration.ofMillis(300)).build(),
+                        HttpResponse.BodyHandlers.ofString());
+            } catch (HttpTimeoutException e) {
+                System.out.println("GET /slow      timed out: " + e.getMessage());
+            }
+        } finally {
+            server.stop(0);
+        }
+    }
+}
+```
+
+```text
+GET /menu      200 ["latte","tea","mocha"]  type application/json
+POST /orders   201 {"id":1042,"received":{"drink":"latte"}}
+GET /orders    405 {"error":"use POST"}
+GET /nothing   404 (send() doesn't throw for 4xx/5xx)
+GET /slow      timed out: request timed out
+```
+
+</Run>
+
+Two things surprise people. `send` returns normally for a 404 or a 500: an HTTP error is still a valid response, so check `statusCode()` yourself. And without a `timeout`, a request to a server that never answers waits forever.
+
+To fetch several URLs at once, `sendAsync` returns a `CompletableFuture`, or you can call `send` from virtual threads; both work well. Here's `sendAsync`:
+
+<Run title="7. Three requests at once with sendAsync">
+
+```java
+import com.sun.net.httpserver.HttpServer;
+import java.io.OutputStream;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/price", ex -> {
+            String drink = ex.getRequestURI().getPath().substring("/price/".length());
+            try { Thread.sleep(200); } catch (InterruptedException ignored) {}
+            byte[] b = String.valueOf(Map.of("latte", 320, "tea", 220, "mocha", 350).getOrDefault(drink, 0))
+                    .getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, b.length);
+            try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+        });
+        server.start();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort() + "/price/";
+        HttpClient client = HttpClient.newHttpClient();
+
+        long t0 = System.nanoTime();
+        List<CompletableFuture<String>> calls = new ArrayList<>();
+        for (String d : List.of("latte", "tea", "mocha")) {
+            calls.add(client.sendAsync(HttpRequest.newBuilder(URI.create(base + d)).build(),
+                            HttpResponse.BodyHandlers.ofString())
+                    .thenApply(r -> d + " = " + r.body()));
+        }
+        CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new)).join();
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        calls.forEach(c -> System.out.println(c.join()));
+        System.out.println("three 200 ms calls together, not 600 ms in a row: " + (ms < 500));
+        server.stop(0);
+    }
+}
+```
+
+```text
+latte = 320
+tea = 220
+mocha = 350
+three 200 ms calls together, not 600 ms in a row: true
+```
+
+</Run>
+
+<Callout kind="warn">
+These programs only ever talk to <code>127.0.0.1</code>, so they run in the browser sandbox. On your own machine the same code reaches the internet: change the URI to <code>https://example.com</code> and it works, with TLS handled by <code>HttpClient</code>. Never trust what comes back from a network: check the status, limit the size you read, and validate the body before you use it.
+</Callout>
+
+<Callout kind="core">
+A socket is a handle the operating system gives your process. The OS kernel keeps a send buffer and a receive buffer for each connection; <code>write</code> copies bytes into the send buffer and returns, and the kernel sends them when it can. That's why a write can "succeed" even though the other side never reads it, and why a <code>read</code> may return fewer bytes than were written in one go. <code>accept()</code> returns a new socket for each connection while the listening socket keeps waiting for more.
+</Callout>
+
+## <span class="sec-tag">The project</span>A JSON menu API and its client
+
+Build a small HTTP API for the café: `GET /menu` lists drinks, `GET /menu/{name}` gets one, `POST /orders` places an order and returns its id, and anything else returns a JSON error with the right status code. Then a client exercises every route and checks the answers, like an automated test.
+
+<Run title="8. Menu API">
+
+```java
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.*;
+
+public class Main {
+    record Drink(String name, int cents, boolean hot) {
+        String json() { return "{\"name\":\"" + name + "\",\"cents\":" + cents + ",\"hot\":" + hot + "}"; }
+    }
+
+    static final Map<String, Drink> MENU = new LinkedHashMap<>();
+    static final Map<Integer, String> ORDERS = new ConcurrentHashMap<>();
+    static final AtomicInteger nextId = new AtomicInteger(1000);
+    static final Pattern ORDER_BODY = Pattern.compile("\\{\\s*\"drink\"\\s*:\\s*\"([a-z ]+)\"\\s*,\\s*\"qty\"\\s*:\\s*(\\d+)\\s*}");
+
+    static void reply(HttpExchange ex, int status, String json) throws IOException {
+        byte[] b = json.getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+        ex.sendResponseHeaders(status, b.length);
+        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+    }
+
+    static String error(String msg) { return "{\"error\":\"" + msg + "\"}"; }
+
+    static void menu(HttpExchange ex) throws IOException {
+        if (!ex.getRequestMethod().equals("GET")) { reply(ex, 405, error("method not allowed")); return; }
+        String path = ex.getRequestURI().getPath();
+        if (path.equals("/menu") || path.equals("/menu/")) {
+            StringJoiner all = new StringJoiner(",", "[", "]");
+            MENU.values().forEach(d -> all.add(d.json()));
+            reply(ex, 200, all.toString());
+            return;
+        }
+        String name = URLDecoder.decode(path.substring("/menu/".length()), StandardCharsets.UTF_8);
+        Drink d = MENU.get(name);
+        if (d == null) reply(ex, 404, error("no drink called " + name));
+        else reply(ex, 200, d.json());
+    }
+
+    static void orders(HttpExchange ex) throws IOException {
+        if (!ex.getRequestMethod().equals("POST")) { reply(ex, 405, error("method not allowed")); return; }
+        byte[] raw = ex.getRequestBody().readNBytes(1_001);          // never read an unlimited body
+        if (raw.length > 1_000) { reply(ex, 413, error("body too large")); return; }
+        Matcher m = ORDER_BODY.matcher(new String(raw, StandardCharsets.UTF_8));
+        if (!m.matches()) { reply(ex, 400, error("expected {\\\"drink\\\":...,\\\"qty\\\":...}")); return; }
+        Drink d = MENU.get(m.group(1));
+        int qty = Integer.parseInt(m.group(2));
+        if (d == null) { reply(ex, 404, error("no drink called " + m.group(1))); return; }
+        if (qty < 1 || qty > 20) { reply(ex, 400, error("qty must be 1 to 20")); return; }
+        int id = nextId.incrementAndGet();
+        ORDERS.put(id, qty + " x " + d.name());
+        reply(ex, 201, "{\"id\":" + id + ",\"total\":" + (qty * d.cents()) + "}");
+    }
+
+    public static void main(String[] args) throws Exception {
+        for (Drink d : List.of(new Drink("latte", 320, true), new Drink("iced tea", 250, false), new Drink("mocha", 350, true)))
+            MENU.put(d.name(), d);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        server.createContext("/menu", Main::menu);
+        server.createContext("/orders", Main::orders);
+        server.createContext("/", ex -> reply(ex, 404, error("not found")));
+        server.start();
+
+        HttpClient client = HttpClient.newHttpClient();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort();
+        record Check(String method, String path, String body, int expect) {}
+        List<Check> checks = List.of(
+                new Check("GET", "/menu", null, 200),
+                new Check("GET", "/menu/iced%20tea", null, 200),
+                new Check("GET", "/menu/espresso", null, 404),
+                new Check("POST", "/orders", "{\"drink\":\"mocha\",\"qty\":3}", 201),
+                new Check("POST", "/orders", "{\"drink\":\"latte\",\"qty\":2}", 201),
+                new Check("POST", "/orders", "{\"drink\":\"latte\",\"qty\":99}", 400),
+                new Check("POST", "/orders", "not json", 400),
+                new Check("DELETE", "/menu/latte", null, 405),
+                new Check("GET", "/staff", null, 404));
+        int passed = 0;
+        try {
+            for (Check c : checks) {
+                HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(base + c.path()));
+                b.method(c.method(), c.body() == null ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofString(c.body()));
+                HttpResponse<String> r = client.send(b.build(), HttpResponse.BodyHandlers.ofString());
+                boolean ok = r.statusCode() == c.expect();
+                if (ok) passed++;
+                System.out.printf("%s %-7s %-17s %d %s%n", ok ? "PASS" : "FAIL", c.method(), c.path(), r.statusCode(), r.body());
+            }
+        } finally {
+            server.stop(0);
+        }
+        System.out.println(passed + " of " + checks.size() + " checks passed; orders stored: " + new TreeMap<>(ORDERS));
+    }
+}
+```
+
+```text
+PASS GET     /menu             200 [{"name":"latte","cents":320,"hot":true},{"name":"iced tea","cents":250,"hot":false},{"name":"mocha","cents":350,"hot":true}]
+PASS GET     /menu/iced%20tea  200 {"name":"iced tea","cents":250,"hot":false}
+PASS GET     /menu/espresso    404 {"error":"no drink called espresso"}
+PASS POST    /orders           201 {"id":1001,"total":1050}
+PASS POST    /orders           201 {"id":1002,"total":640}
+PASS POST    /orders           400 {"error":"qty must be 1 to 20"}
+PASS POST    /orders           400 {"error":"expected {\"drink\":...,\"qty\":...}"}
+PASS DELETE  /menu/latte       405 {"error":"method not allowed"}
+PASS GET     /staff            404 {"error":"not found"}
+9 of 9 checks passed; orders stored: {1001=3 x mocha, 1002=2 x latte}
+```
+
+</Run>
+
+What the server gets right:
+
+- **Each route checks the method** and answers 405 for the wrong one, instead of treating a `DELETE` as a `GET`.
+- **It never trusts the body.** `readNBytes(1_001)` caps how much it reads, the regex accepts exactly one shape, and the quantity is range-checked. Real code would use a JSON library such as Jackson, but the rule is the same: parse, then validate.
+- **Errors are JSON too**, with a status code a client can act on: 400 for a bad request, 404 for something missing, 413 for too large.
+- **Each request runs on a virtual thread**, and the shared order map is a `ConcurrentHashMap` with an `AtomicInteger` for ids, so many clients can order at once safely.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A client writes \"tea\" and then \"latte\" to a TCP socket. What might the server's first read return?", o:["Always exactly \"tea\"","\"tealatte\", \"te\", or any other split: TCP is a stream with no message boundaries","Always the two words in separate packets","An error, because there's no separator"], a:1, w:"TCP only promises the bytes arrive in order. Framing (newlines, length prefixes, Content-Length) is up to the protocol."},
+{q:"What does new ServerSocket(0) do?", o:["Listens on port 0, which nobody can reach","Asks the OS for any free port; getLocalPort() tells you which","Refuses all connections","Listens on every port"], a:1, w:"Port 0 means \"pick one for me\", which is ideal for tests."},
+{q:"HttpClient.send gets a 404 Not Found. What happens?", o:["It throws FileNotFoundException","It returns a response whose statusCode() is 404","It retries automatically","It returns null"], a:1, w:"An HTTP error status is still a valid response. Check statusCode() yourself."},
+{q:"Why set a timeout on a network call?", o:["To make it faster","Because without one, a server that never answers makes your thread wait forever","Timeouts are required by HTTP","To enable HTTP/2"], a:1, w:"Networks hang. A timeout turns a hang into an exception you can handle."},
+{q:"Which is a reason to choose UDP over TCP?", o:["You need every byte delivered in order","Each message must arrive, or the app breaks","Low latency matters more than delivery, as in a video call or a game","You're writing a REST API"], a:2, w:"UDP has no connection setup and no retransmission delays. Apps that can tolerate a lost packet use it for speed."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>A line-based calculator server
+
+Write a TCP server that reads lines like `add 3 4` or `mul 6 7` and replies with the result, or `error: ...` for anything else. Connect a client in the same program, send `add 3 4`, `mul 6 7`, `div 1 0` and `hello`, and print each reply.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Calculator server">
+
+```java
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    static String compute(String line) {
+        String[] p = line.trim().split("\\s+");
+        if (p.length != 3) return "error: expected op a b";
+        try {
+            long a = Long.parseLong(p[1]), b = Long.parseLong(p[2]);
+            return switch (p[0]) {
+                case "add" -> String.valueOf(a + b);
+                case "sub" -> String.valueOf(a - b);
+                case "mul" -> String.valueOf(a * b);
+                case "div" -> b == 0 ? "error: divide by zero" : String.valueOf(a / b);
+                default -> "error: unknown op " + p[0];
+            };
+        } catch (NumberFormatException e) {
+            return "error: not a number";
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> {
+                try (Socket c = server.accept();
+                     var in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+                     var out = new PrintWriter(new OutputStreamWriter(c.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                    String line;
+                    while ((line = in.readLine()) != null) out.println(compute(line));
+                } catch (IOException e) { System.out.println("server: " + e); }
+            });
+            try (Socket s = new Socket(InetAddress.getLoopbackAddress(), server.getLocalPort());
+                 var in = new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8));
+                 var out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true)) {
+                s.setSoTimeout(2_000);
+                for (String q : new String[] {"add 3 4", "mul 6 7", "div 1 0", "hello"}) {
+                    out.println(q);
+                    System.out.println(q + " -> " + in.readLine());
+                }
+            }
+        }
+    }
+}
+```
+
+```text
+add 3 4 -> 7
+mul 6 7 -> 42
+div 1 0 -> error: divide by zero
+hello -> error: expected op a b
+```
+
+</Run>
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Query parameters
+
+Add a route `/convert?cents=450&currency=BDT` to an `HttpServer` that replies with the price converted at 1 USD = 122 BDT (cents are US cents). Parse the query string yourself into a `Map`, return 400 if `cents` is missing or not a number, and test it with `HttpClient` for a good request, a missing parameter and a bad number.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Query parameters">
+
+```java
+import com.sun.net.httpserver.*;
+import java.io.*;
+import java.net.*;
+import java.net.http.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+public class Main {
+    static Map<String, String> query(URI uri) {
+        Map<String, String> m = new HashMap<>();
+        String q = uri.getRawQuery();
+        if (q == null) return m;
+        for (String pair : q.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq < 0) continue;
+            m.put(URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
+                  URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+        }
+        return m;
+    }
+
+    static void reply(HttpExchange ex, int status, String text) throws IOException {
+        byte[] b = text.getBytes(StandardCharsets.UTF_8);
+        ex.sendResponseHeaders(status, b.length);
+        try (OutputStream os = ex.getResponseBody()) { os.write(b); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/convert", ex -> {
+            Map<String, String> q = query(ex.getRequestURI());
+            String cents = q.get("cents");
+            if (cents == null) { reply(ex, 400, "missing cents"); return; }
+            long c;
+            try { c = Long.parseLong(cents); } catch (NumberFormatException e) { reply(ex, 400, "cents must be a number"); return; }
+            String cur = q.getOrDefault("currency", "BDT");
+            if (!cur.equals("BDT")) { reply(ex, 400, "only BDT for now"); return; }
+            reply(ex, 200, String.format("%d cents = %.2f BDT", c, c * 122 / 100.0));
+        });
+        server.start();
+        HttpClient client = HttpClient.newHttpClient();
+        String base = "http://127.0.0.1:" + server.getAddress().getPort() + "/convert";
+        for (String q : new String[] {"?cents=450&currency=BDT", "?currency=BDT", "?cents=lots"}) {
+            HttpResponse<String> r = client.send(HttpRequest.newBuilder(URI.create(base + q)).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            System.out.println(q + " -> " + r.statusCode() + " " + r.body());
+        }
+        server.stop(0);
+    }
+}
+```
+
+```text
+?cents=450&currency=BDT -> 200 450 cents = 549.00 BDT
+?currency=BDT -> 400 missing cents
+?cents=lots -> 400 cents must be a number
+```
+
+</Run>
+
+Use `getRawQuery()` and decode each part yourself: decoding the whole query first would turn an encoded `%26` inside a value into a real `&` and split it wrongly.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>A tiny chat relay
+
+Write a TCP server that keeps a list of connected clients and sends every line it receives from one client to all the others, prefixed with the sender's name (the first line each client sends). Connect three clients, Ana, Rafi and Nadia; have Ana and Rafi each send one message, then print what Nadia received.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Chat relay">
+
+```java
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class Main {
+    static final Set<PrintWriter> clients = ConcurrentHashMap.newKeySet();
+
+    static void handle(Socket c) {
+        try (c;
+             var in = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+             var out = new PrintWriter(new OutputStreamWriter(c.getOutputStream(), StandardCharsets.UTF_8), true)) {
+            String name = in.readLine();
+            clients.add(out);
+            String line;
+            while ((line = in.readLine()) != null) {
+                for (PrintWriter other : clients) if (other != out) other.println(name + ": " + line);
+            }
+            clients.remove(out);
+        } catch (IOException ignored) {}
+    }
+
+    record Client(Socket s, BufferedReader in, PrintWriter out) {
+        static Client join(int port, String name) throws IOException {
+            Socket s = new Socket(InetAddress.getLoopbackAddress(), port);
+            s.setSoTimeout(2_000);
+            var c = new Client(s, new BufferedReader(new InputStreamReader(s.getInputStream(), StandardCharsets.UTF_8)),
+                    new PrintWriter(new OutputStreamWriter(s.getOutputStream(), StandardCharsets.UTF_8), true));
+            c.out().println(name);
+            return c;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            Thread.ofVirtual().start(() -> {
+                while (true) {
+                    try { Socket c = server.accept(); Thread.ofVirtual().start(() -> handle(c)); }
+                    catch (IOException e) { return; }
+                }
+            });
+            int port = server.getLocalPort();
+            Client ana = Client.join(port, "Ana"), rafi = Client.join(port, "Rafi"), nadia = Client.join(port, "Nadia");
+            while (clients.size() < 3) Thread.sleep(10);            // wait until all three have joined
+            ana.out().println("anyone for coffee?");
+            System.out.println("Nadia got: " + nadia.in().readLine());
+            rafi.out().println("yes, a latte");
+            System.out.println("Nadia got: " + nadia.in().readLine());
+            System.out.println("Ana got:   " + ana.in().readLine());
+            for (Client c : List.of(ana, rafi, nadia)) c.s().close();
+        }
+    }
+}
+```
+
+```text
+Nadia got: Ana: anyone for coffee?
+Nadia got: Rafi: yes, a latte
+Ana got:   Rafi: yes, a latte
+```
+
+</Run>
+
+Waiting until all three are in `clients` before anyone speaks matters: a message sent before Nadia's name has been read would never reach her. Real chat servers have the same problem and solve it the same way, by only relaying to clients that have finished joining.
+
+</details>
+</div>
