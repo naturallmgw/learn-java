@@ -1,0 +1,774 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Spring Boot: data with JPA"
+track: u
+module: u3
+meta: about 65 minutes · 5 programs · scores in a real database · 5-question quiz · 3 exercises
+lede: "A list in memory forgets everything when the program stops. JPA maps Java classes to database tables, and Spring Data writes the code that saves and finds them, often from nothing more than a method's name. You'll see what an object-relational mapper does by writing a small one, meet entities, repositories, relationships and transactions, find and fix the N+1 query problem in real SQL logs, and check incoming data with Bean Validation. The project stores the high scores in an H2 database that survives restarts."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Objects on one side, tables on the other
+
+<Fig name="u3-jpa" wide caption="You write entity classes and repository interfaces. Hibernate, the JPA implementation Spring Boot uses, creates the tables, turns saves into INSERT statements and method names into SELECT queries, and turns rows back into objects." />
+
+Three ideas carry this lesson:
+
+1. **An entity is a class whose objects are rows.** Mark it `@Entity`, give it an `@Id`, and JPA knows how to store it, load it and keep track of changes to it. Relationships between entities become foreign keys.
+2. **A repository is an interface you don't implement.** Extend `JpaRepository<ScoreEntry, Long>` and you get `save`, `findById`, `findAll`, `delete` and paging for free; add methods such as `findTop3ByGameOrderByPointsDesc` and Spring Data writes their queries.
+3. **The SQL still matters.** JPA hides the queries, not their cost. Turn on SQL logging, read what runs, and watch for the N+1 problem, where one query for a list becomes one more query for every item in it.
+
+## <span class="sec-tag">The theory</span>Entities, repositories, transactions
+
+### Mapping annotations
+
+| Annotation | Meaning |
+|---|---|
+| `@Entity` | this class is stored in a table (named after the class: `ScoreEntry` becomes `score_entry`) |
+| `@Id`, `@GeneratedValue` | the primary key, filled in by the database or a sequence |
+| `@Column(nullable = false, unique = true)` | column rules, used when Hibernate creates the table |
+| `@ManyToOne` | many of these belong to one of those: a foreign key column |
+| `@OneToMany(mappedBy = "player")` | the other side of the same relationship, as a list |
+| `@Table(indexes = ...)` | table name and indexes |
+| `@Transient` | a field that isn't stored |
+
+JPA needs a no-argument constructor (it can be `protected`) and non-final fields, so entities are ordinary classes, not records. Records are perfect for the data that goes in and out of the API, which is why the project keeps the two apart.
+
+### Loading related data
+
+A `@ManyToOne` can be `EAGER` (load the player with every score) or `LAZY` (load it only when someone calls `getPlayer().getName()`). `@OneToMany` is lazy by default; mark `@ManyToOne` lazy too and fetch what each query needs explicitly. Lazy loading is where **N+1** comes from: 1 query for a list of N scores, then N more for their players. The fix is a query that fetches both at once, `join fetch` in JPQL or an `@EntityGraph`.
+
+### Transactions
+
+`@Transactional` on a service method makes everything inside it one database transaction: all of it is committed, or, if a runtime exception escapes, all of it is rolled back. Inside a transaction, JPA's **persistence context** remembers every entity it loaded, so loading the same row twice returns the same object without a second query, and changes to loaded entities are written back automatically at commit. `@Transactional(readOnly = true)` tells the database and Hibernate that nothing will change.
+
+### Schemas
+
+`spring.jpa.hibernate.ddl-auto=update` lets Hibernate create and alter tables to match the entities: handy while learning, risky in production, where a migration tool such as Flyway or Liquibase applies versioned SQL scripts instead (the database course covers migrations).
+
+### Bean Validation
+
+Annotations such as `@NotBlank`, `@Size`, `@Pattern`, `@Min`, `@Max`, `@PositiveOrZero` and `@Email` on a request record, and `@Valid` on the controller parameter, make Spring check the data before your method runs and answer 400 Bad Request if anything is wrong.
+
+<Callout kind="cs">
+JPA with Hibernate is Java's Entity Framework Core: <code>@Entity</code> classes are entity types, a repository is like a <code>DbSet</code> with queries attached, the persistence context is the <code>DbContext</code>'s change tracker, and <code>join fetch</code> is <code>Include</code>. Bean Validation is data annotations with <code>[ApiController]</code>'s automatic 400 response.
+</Callout>
+
+## <span class="sec-tag">The code</span>What JPA does, in miniature
+
+An object-relational mapper reads a class's structure and writes SQL from it. With a record's components and a naming rule, the table and the insert follow:
+
+<Run title="1. A tiny object-relational mapper">
+
+```java
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    record ScoreEntry(long id, String game, int points, String playerName) {}
+
+    static String column(String javaName) {                       // playerName -> player_name
+        return javaName.replaceAll("([a-z])([A-Z])", "$1_$2").toLowerCase();
+    }
+
+    static String sqlType(Class<?> t) {
+        if (t == long.class || t == Long.class) return "bigint";
+        if (t == int.class || t == Integer.class) return "integer";
+        return "varchar(255)";
+    }
+
+    static String createTable(Class<? extends Record> type) {
+        List<String> cols = new ArrayList<>();
+        for (RecordComponent c : type.getRecordComponents())
+            cols.add(column(c.getName()) + " " + sqlType(c.getType()) + (c.getName().equals("id") ? " primary key" : " not null"));
+        return "create table " + column(type.getSimpleName()) + " (" + String.join(", ", cols) + ")";
+    }
+
+    static String insert(Record entity) throws Exception {
+        List<String> cols = new ArrayList<>(), values = new ArrayList<>();
+        for (RecordComponent c : entity.getClass().getRecordComponents()) {
+            cols.add(column(c.getName()));
+            Object v = c.getAccessor().invoke(entity);
+            values.add(v instanceof String s ? "'" + s.replace("'", "''") + "'" : String.valueOf(v));
+        }
+        return "insert into " + column(entity.getClass().getSimpleName()) + " (" + String.join(", ", cols) + ") values (" + String.join(", ", values) + ")";
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(createTable(ScoreEntry.class));
+        System.out.println(insert(new ScoreEntry(1, "asteroids", 9_100, "tom")));
+        System.out.println(insert(new ScoreEntry(2, "o'neill's quiz", 40, "ana")));
+    }
+}
+```
+
+```text
+create table score_entry (id bigint primary key, game varchar(255) not null, points integer not null, player_name varchar(255) not null)
+insert into score_entry (id, game, points, player_name) values (1, 'asteroids', 9100, 'tom')
+insert into score_entry (id, game, points, player_name) values (2, 'o''neill''s quiz', 40, 'ana')
+```
+
+</Run>
+
+Even this small version has to deal with naming (`playerName` becomes `player_name`), types, and quoting values safely (the doubled quote in `o''neill''s`). Real code should never build SQL by pasting values in like this: JPA, like JDBC's `PreparedStatement`, sends values separately as parameters, which is what the `?` in the logs below means.
+
+Spring Data turns a method's name into a query by splitting it into parts. A sketch of that parsing:
+
+<Run title="2. Queries from method names">
+
+```java
+import java.util.*;
+import java.util.regex.*;
+
+public class Main {
+    // how Spring Data reads a repository method's name and turns it into a query
+    static String describe(String method) {
+        Matcher m = Pattern.compile("(find|count|exists|delete)(?:Top(\\d+)|First)?By(.+?)(?:OrderBy(.+))?").matcher(method);
+        if (!m.matches()) return method + ": not a query method";
+        String action = switch (m.group(1)) { case "count" -> "select count(*)"; case "exists" -> "select 1"; case "delete" -> "delete"; default -> "select *"; };
+        List<String> conditions = new ArrayList<>();
+        for (String part : m.group(3).split("And")) {
+            String op = " = ?";
+            for (String[] suffix : new String[][]{{"GreaterThan", " > ?"}, {"LessThan", " < ?"}, {"Containing", " like %?%"}, {"IgnoreCase", " = ? (ignoring case)"}})
+                if (part.endsWith(suffix[0])) { part = part.substring(0, part.length() - suffix[0].length()); op = suffix[1]; }
+            conditions.add(snake(part) + op);
+        }
+        String sql = action + " from score_entry where " + String.join(" and ", conditions);
+        if (m.group(4) != null) {
+            String order = m.group(4);
+            boolean desc = order.endsWith("Desc");
+            sql += " order by " + snake(order.replaceAll("(Desc|Asc)$", "")) + (desc ? " desc" : "");
+        }
+        if (m.group(2) != null) sql += " limit " + m.group(2);
+        return method + ":\n    " + sql;
+    }
+
+    static String snake(String s) { return s.replaceAll("([a-z])([A-Z])", "$1_$2").toLowerCase(); }
+
+    public static void main(String[] args) {
+        for (String name : List.of("findTop3ByGameOrderByPointsDesc", "countByGame", "findByGameAndPointsGreaterThan",
+                "existsByPlayerNameIgnoreCase", "findByGameContaining", "topScoresPlease"))
+            System.out.println(describe(name));
+    }
+}
+```
+
+```text
+findTop3ByGameOrderByPointsDesc:
+    select * from score_entry where game = ? order by points desc limit 3
+countByGame:
+    select count(*) from score_entry where game = ?
+findByGameAndPointsGreaterThan:
+    select * from score_entry where game = ? and points > ?
+existsByPlayerNameIgnoreCase:
+    select 1 from score_entry where player_name = ? (ignoring case)
+findByGameContaining:
+    select * from score_entry where game like %?%
+topScoresPlease: not a query method
+```
+
+</Run>
+
+Spring Data does this once, at start-up, and refuses to start if a name doesn't make sense for the entity (a misspelt property, say). For queries too complex for a name, write JPQL in an `@Query` annotation, as the project does.
+
+The N+1 problem, counted. Each score refers to its player lazily; asking for every name loads each player separately, unless the first query joined them in:
+
+<Run title="3. Counting the queries of N+1">
+
+```java
+import java.util.*;
+import java.util.function.Supplier;
+
+public class Main {
+    static int queries = 0;
+    static final Map<Long, String> PLAYER_TABLE = Map.of(1L, "ana", 2L, "rafi", 3L, "tom");
+    record Row(long id, int points, long playerId) {}
+    static final List<Row> SCORE_TABLE = List.of(new Row(1, 9100, 3), new Row(2, 7450, 2), new Row(3, 6100, 1), new Row(4, 5200, 1));
+
+    // a lazy reference: the player is loaded from the "database" only when first asked for
+    static class Lazy<T> {
+        private Supplier<T> load; private T value;
+        Lazy(Supplier<T> load) { this.load = load; }
+        T get() { if (load != null) { value = load.get(); load = null; } return value; }
+    }
+    record Score(int points, Lazy<String> player) {}
+
+    // like JPA's persistence context: a player already loaded in this transaction isn't loaded again
+    static Map<Long, String> loaded = new HashMap<>();
+
+    static String loadPlayer(long id) {
+        return loaded.computeIfAbsent(id, key -> { queries++; return PLAYER_TABLE.get(key); });   // select ... from player where id = ?
+    }
+
+    static List<Score> topScoresLazy(int n) {
+        loaded.clear();
+        queries++;                                                    // select ... from score_entry limit n
+        return SCORE_TABLE.stream().limit(n)
+                .map(r -> new Score(r.points(), new Lazy<>(() -> loadPlayer(r.playerId()))))
+                .toList();
+    }
+
+    static List<Score> topScoresJoined(int n) {
+        queries++;                                                    // select ... from score_entry join player ...
+        return SCORE_TABLE.stream().limit(n)
+                .map(r -> { String name = PLAYER_TABLE.get(r.playerId()); return new Score(r.points(), new Lazy<>(() -> name)); })
+                .toList();
+    }
+
+    public static void main(String[] args) {
+        for (int n : new int[]{3, 4}) {                               // in the top 4, ana appears twice
+            queries = 0;
+            topScoresLazy(n).forEach(s -> s.player().get());
+            int lazy = queries;
+            queries = 0;
+            topScoresJoined(n).forEach(s -> s.player().get());
+            System.out.println("top " + n + " with names: lazy loading ran " + lazy + " queries, a join ran " + queries);
+        }
+    }
+}
+```
+
+```text
+top 3 with names: lazy loading ran 4 queries, a join ran 1
+top 4 with names: lazy loading ran 4 queries, a join ran 1
+```
+
+</Run>
+
+With lazy loading, the number of queries grows with the length of the list: 1 for the scores, plus 1 for each different player (the persistence context saves a query for Ana's second score). With a join it's always 1. On a page of 50 scores from 50 players that's 51 queries against 1, and each is a round trip to the database.
+
+Bean Validation, in miniature: annotations on record components, read and checked by reflection:
+
+<Run title="4. Validation from annotations">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface NotBlank {}
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface Max { long value(); }
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface PositiveOrZero {}
+
+    record ScoreRequest(@NotBlank String game, @NotBlank String player, @PositiveOrZero @Max(1_000_000) int points) {}
+
+    // what Bean Validation does: read each component's annotations and check the value against them
+    static List<String> validate(Record r) throws Exception {
+        List<String> errors = new ArrayList<>();
+        for (RecordComponent c : r.getClass().getRecordComponents()) {
+            Object v = c.getAccessor().invoke(r);
+            if (c.isAnnotationPresent(NotBlank.class) && (v == null || v.toString().isBlank()))
+                errors.add(c.getName() + ": must not be blank");
+            if (c.isAnnotationPresent(PositiveOrZero.class) && ((Number) v).longValue() < 0)
+                errors.add(c.getName() + ": must be greater than or equal to 0");
+            Max max = c.getAnnotation(Max.class);
+            if (max != null && ((Number) v).longValue() > max.value())
+                errors.add(c.getName() + ": must be less than or equal to " + max.value());
+        }
+        return errors;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(validate(new ScoreRequest("asteroids", "ana", 5_200)));
+        System.out.println(validate(new ScoreRequest("", " ", -3)));
+        System.out.println(validate(new ScoreRequest("tetris", "mina", 2_000_000)));
+    }
+}
+```
+
+```text
+[]
+[game: must not be blank, player: must not be blank, points: must be greater than or equal to 0]
+[points: must be less than or equal to 1000000]
+```
+
+</Run>
+
+The real library (Hibernate Validator) has dozens of constraints, custom constraints, groups, and messages in many languages, but the idea is the same: rules written next to the data, checked in one place, every problem reported at once.
+
+## <span class="sec-tag">The project</span>Store the high scores in a real database
+
+The scores service gets a database. Three dependencies join the web starter in `pom.xml`: JPA, validation, and the H2 database (needed only when the program runs):
+
+```xml
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-validation</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.h2database</groupId>
+      <artifactId>h2</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+```
+
+`application.properties` keeps the data in a file, lets Hibernate create the tables, and prints every SQL statement so you can see what runs:
+
+```properties
+spring.application.name=scores
+spring.datasource.url=jdbc:h2:file:./data/scores
+spring.jpa.hibernate.ddl-auto=update
+spring.jpa.open-in-view=false
+spring.jpa.show-sql=true
+```
+
+`open-in-view=false` stops Spring from keeping a database session open while the JSON is written, so any lazy loading has to happen inside the service, where it can be seen and controlled.
+
+### Entities
+
+`Player.java`:
+
+```java
+package com.example.scores;
+
+import jakarta.persistence.*;
+import java.util.ArrayList;
+import java.util.List;
+
+@Entity
+public class Player {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @Column(nullable = false, unique = true)
+    private String name;
+
+    @OneToMany(mappedBy = "player")
+    private List<ScoreEntry> scores = new ArrayList<>();
+
+    protected Player() {}                        // JPA needs a no-argument constructor
+
+    public Player(String name) { this.name = name; }
+
+    public Long getId() { return id; }
+    public String getName() { return name; }
+    public List<ScoreEntry> getScores() { return scores; }
+}
+```
+
+`ScoreEntry.java`:
+
+```java
+package com.example.scores;
+
+import jakarta.persistence.*;
+import java.time.Instant;
+
+@Entity
+@Table(indexes = @Index(columnList = "game, points"))
+public class ScoreEntry {
+    @Id
+    @GeneratedValue
+    private Long id;
+
+    @Column(nullable = false)
+    private String game;
+
+    private int points;
+
+    private Instant createdAt = Instant.now();
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    private Player player;
+
+    protected ScoreEntry() {}
+
+    public ScoreEntry(Player player, String game, int points) {
+        this.player = player;
+        this.game = game;
+        this.points = points;
+    }
+
+    public Long getId() { return id; }
+    public String getGame() { return game; }
+    public int getPoints() { return points; }
+    public Instant getCreatedAt() { return createdAt; }
+    public Player getPlayer() { return player; }
+}
+```
+
+### Repositories
+
+No implementations: Spring Data creates them at start-up.
+
+```java
+package com.example.scores;
+
+import java.util.Optional;
+import org.springframework.data.jpa.repository.JpaRepository;
+
+public interface PlayerRepository extends JpaRepository<Player, Long> {
+    Optional<Player> findByName(String name);
+}
+```
+
+```java
+package com.example.scores;
+
+import java.util.List;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+
+public interface ScoreRepository extends JpaRepository<ScoreEntry, Long> {
+    // Spring Data writes the query from the method's name
+    List<ScoreEntry> findTop3ByGameOrderByPointsDesc(String game);
+
+    long countByGame(String game);
+
+    // the same top list, fetching each score's player in the same query
+    @Query("select s from ScoreEntry s join fetch s.player where s.game = :game order by s.points desc limit 3")
+    List<ScoreEntry> topWithPlayers(String game);
+}
+```
+
+### The data that crosses the API
+
+A request record with validation rules, and a view record for responses, so entities never leave the service:
+
+```java
+package com.example.scores;
+
+import jakarta.validation.constraints.*;
+
+public record ScoreRequest(
+        @NotBlank @Size(max = 30) String game,
+        @NotBlank @Pattern(regexp = "[a-z0-9_]{2,20}", message = "must be 2 to 20 lowercase letters, digits or _") String player,
+        @PositiveOrZero @Max(1_000_000) int points) {}
+```
+
+```java
+package com.example.scores;
+
+public record ScoreView(String game, String player, int points) {
+    static ScoreView of(ScoreEntry e) { return new ScoreView(e.getGame(), e.getPlayer().getName(), e.getPoints()); }
+}
+```
+
+### Service and controller
+
+The service finds or creates the player and saves the score in one transaction. It has two versions of the top list, to compare their SQL:
+
+```java
+package com.example.scores;
+
+import java.util.List;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class ScoreService {
+    private final PlayerRepository players;
+    private final ScoreRepository scores;
+
+    public ScoreService(PlayerRepository players, ScoreRepository scores) {
+        this.players = players;
+        this.scores = scores;
+    }
+
+    @Transactional                        // find-or-create the player and save the score: all or nothing
+    public ScoreView submit(ScoreRequest request) {
+        Player player = players.findByName(request.player())
+                .orElseGet(() -> players.save(new Player(request.player())));
+        ScoreEntry saved = scores.save(new ScoreEntry(player, request.game(), request.points()));
+        return ScoreView.of(saved);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ScoreView> topSlow(String game) {
+        return scores.findTop3ByGameOrderByPointsDesc(game).stream().map(ScoreView::of).toList();
+    }
+
+    @Transactional(readOnly = true)
+    public List<ScoreView> top(String game) {
+        return scores.topWithPlayers(game).stream().map(ScoreView::of).toList();
+    }
+}
+```
+
+```java
+package com.example.scores;
+
+import jakarta.validation.Valid;
+import java.net.URI;
+import java.util.List;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/scores")
+public class ScoreController {
+    private final ScoreService service;
+
+    public ScoreController(ScoreService service) { this.service = service; }
+
+    @GetMapping("/{game}/top")
+    public List<ScoreView> top(@PathVariable String game, @RequestParam(defaultValue = "false") boolean slow) {
+        return slow ? service.topSlow(game) : service.top(game);
+    }
+
+    @PostMapping
+    public ResponseEntity<ScoreView> add(@Valid @RequestBody ScoreRequest request) {
+        ScoreView saved = service.submit(request);
+        return ResponseEntity.created(URI.create("/scores/" + saved.game() + "/top")).body(saved);
+    }
+}
+```
+
+### Run it
+
+On the first start, Hibernate creates the schema from the entities (output trimmed to the statements):
+
+```shell
+$ java -jar target/scores-0.0.1-SNAPSHOT.jar
+...
+Hibernate: create table player (id bigint not null, name varchar(255) not null, primary key (id))
+Hibernate: create table score_entry (id bigint not null, created_at timestamp(6) with time zone, game varchar(255) not null, points integer not null, player_id bigint not null, primary key (id))
+Hibernate: alter table if exists player add constraint UK2stnb33bvtgrhglixsaf658kw unique (name)
+Hibernate: create index IDX1x5p3pin8yfvgc189eqc8iidi on score_entry (game, points)
+Hibernate: create sequence player_seq start with 1 increment by 50
+Hibernate: create sequence score_entry_seq start with 1 increment by 50
+Hibernate: alter table if exists score_entry add constraint FKc34ik22n1fkdohcxkhq5cp9lg foreign key (player_id) references player
+...
+Started ScoresApplication in 4.18 seconds (process running for 4.581)
+```
+
+Post four scores (Ana twice), then ask for the top three, first the slow way:
+
+```shell
+$ curl -X POST localhost:8080/scores -H 'Content-Type: application/json' -d '{"game":"asteroids","player":"ana","points":5200}'
+{"game":"asteroids","player":"ana","points":5200}
+...
+$ curl "localhost:8080/scores/asteroids/top?slow=true"
+[{"game":"asteroids","player":"tom","points":9100},{"game":"asteroids","player":"rafi","points":7450},{"game":"asteroids","player":"ana","points":6100}]
+```
+
+The server's log shows the N+1 problem exactly as program 3 counted it, one query for the scores and one per player:
+
+```text
+Hibernate: select se1_0.id,se1_0.created_at,se1_0.game,se1_0.player_id,se1_0.points from score_entry se1_0 where se1_0.game=? order by se1_0.points desc fetch first ? rows only
+Hibernate: select p1_0.id,p1_0.name from player p1_0 where p1_0.id=?
+Hibernate: select p1_0.id,p1_0.name from player p1_0 where p1_0.id=?
+Hibernate: select p1_0.id,p1_0.name from player p1_0 where p1_0.id=?
+```
+
+The same request without `slow=true` uses the `join fetch` query, and the same answer takes one statement:
+
+```text
+Hibernate: select se1_0.id,se1_0.created_at,se1_0.game,se1_0.player_id,p1_0.id,p1_0.name,se1_0.points from score_entry se1_0 join player p1_0 on p1_0.id=se1_0.player_id where se1_0.game=? order by se1_0.points desc fetch first 3 rows only
+```
+
+A score from a new player shows the transaction at work: look the player up, create them, save the score, all committed together:
+
+```text
+Hibernate: select p1_0.id,p1_0.name from player p1_0 where p1_0.name=?
+Hibernate: insert into player (name,id) values (?,?)
+Hibernate: insert into score_entry (created_at,game,player_id,points,id) values (?,?,?,?,?)
+```
+
+Invalid data never reaches the service. Spring answers 400 and logs all three problems (the next lesson sends them to the client too):
+
+```shell
+$ curl -i -X POST localhost:8080/scores -H 'Content-Type: application/json' -d '{"game":"","player":"Ana Smith","points":-3}'
+HTTP/1.1 400
+```
+
+```text
+WARN ... Resolved [org.springframework.web.bind.MethodArgumentNotValidException: Validation failed for argument [0] ... with 3 errors: [Field error in object 'scoreRequest' on field 'game': rejected value []; ... default message [must not be blank]] [Field error in object 'scoreRequest' on field 'player': rejected value [Ana Smith]; ... default message [must be 2 to 20 lowercase letters, digits or _]] [Field error in object 'scoreRequest' on field 'points': rejected value [-3] ...
+```
+
+Finally, stop the server and start it again. The scores are still there, and no tables were created this time:
+
+```shell
+$ curl localhost:8080/scores/asteroids/top
+[{"game":"asteroids","player":"tom","points":9100},{"game":"asteroids","player":"rafi","points":7450},{"game":"asteroids","player":"ana","points":6100}]
+$ ls data
+scores.mv.db
+```
+
+The controller didn't change shape from the last lesson, and the service kept its job. Only the repository layer changed from a list to a database, which is the payoff of the layers.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Why are JPA entities ordinary classes rather than records?", o:["Records are slower","JPA needs a no-argument constructor and changeable fields to load rows and track changes","Records can't have annotations","Spring forbids records"], a:1, w:"Records suit the API's request and response data instead."},
+{q:"What will Spring Data do with findTop3ByGameOrderByPointsDesc(String game)?", o:["Nothing; you must implement it","Generate a query: scores for that game, highest points first, at most 3","Fail at run time","Load all scores and sort them in Java"], a:1, w:"It parses the name at start-up and writes the query."},
+{q:"A page lists 50 scores with player names and the log shows 51 queries. What's happening?", o:["A slow disk","The N+1 problem: one query for the scores, then one per lazily loaded player","Validation","Transactions"], a:1, w:"Fetch the players in the same query with join fetch or an entity graph."},
+{q:"What does @Transactional on submit guarantee?", o:["The method is fast","Creating the player and saving the score are committed together or rolled back together","The method runs on its own thread","Validation runs"], a:1, w:"All or nothing."},
+{q:"Where should spring.jpa.hibernate.ddl-auto=update be used?", o:["Production","Learning and early development; production uses migrations such as Flyway","Nowhere","Only in tests"], a:1, w:"Automatic schema changes can't be reviewed or reversed."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Name the queries
+
+Write `ScoreRepository` method declarations for: every score of a player, highest first; whether a player has any score in a game; the number of scores above a given number of points; and the 10 newest scores of a game.
+
+<details>
+<summary>Show a solution</summary>
+
+```java
+List<ScoreEntry> findByPlayerNameOrderByPointsDesc(String name);
+
+boolean existsByPlayerNameAndGame(String name, String game);
+
+long countByPointsGreaterThan(int points);
+
+List<ScoreEntry> findTop10ByGameOrderByCreatedAtDesc(String game);
+```
+
+`PlayerName` follows the `player` relationship to the `name` property, so Spring Data joins the two tables for you. Return types matter too: `boolean` for `exists`, `long` for `count`, a `List` or `Optional` for `find`. A misspelt property such as `findByPlayerNmae` stops the application at start-up with a message naming the property it couldn't find, so mistakes show up at once.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A @Pattern constraint
+
+Add a `@Pattern(regexp, message)` annotation to the mini validator from program 4, put it on `player` with the same rule as the project, and test a few names.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Pattern constraint">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface NotBlank {}
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface Max { long value(); }
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT) @interface PositiveOrZero {}
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.RECORD_COMPONENT)
+    @interface Pattern { String regexp(); String message() default "must match the pattern"; }
+
+    record ScoreRequest(@NotBlank String game,
+                        @NotBlank @Pattern(regexp = "[a-z0-9_]{2,20}", message = "must be 2 to 20 lowercase letters, digits or _") String player, @PositiveOrZero @Max(1_000_000) int points) {}
+
+    // what Bean Validation does: read each component's annotations and check the value against them
+    static List<String> validate(Record r) throws Exception {
+        List<String> errors = new ArrayList<>();
+        for (RecordComponent c : r.getClass().getRecordComponents()) {
+            Object v = c.getAccessor().invoke(r);
+            if (c.isAnnotationPresent(NotBlank.class) && (v == null || v.toString().isBlank()))
+                errors.add(c.getName() + ": must not be blank");
+            if (c.isAnnotationPresent(PositiveOrZero.class) && ((Number) v).longValue() < 0)
+                errors.add(c.getName() + ": must be greater than or equal to 0");
+            Pattern pattern = c.getAnnotation(Pattern.class);
+            if (pattern != null && v != null && !v.toString().matches(pattern.regexp()))
+                errors.add(c.getName() + ": " + pattern.message());
+            Max max = c.getAnnotation(Max.class);
+            if (max != null && ((Number) v).longValue() > max.value())
+                errors.add(c.getName() + ": must be less than or equal to " + max.value());
+        }
+        return errors;
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(validate(new ScoreRequest("asteroids", "ana", 5_200)));
+        System.out.println(validate(new ScoreRequest("", " ", -3)));
+        System.out.println(validate(new ScoreRequest("tetris", "Mina Rahman", 12_000)));
+        System.out.println(validate(new ScoreRequest("tetris", "mina_r", 12_000)));
+    }
+}
+```
+
+```text
+[]
+[game: must not be blank, player: must not be blank, player: must be 2 to 20 lowercase letters, digits or _, points: must be greater than or equal to 0]
+[player: must be 2 to 20 lowercase letters, digits or _]
+[]
+```
+
+</Run>
+
+An annotation can carry values with defaults, here a regular expression and a message. A blank name now breaks two rules, and both are reported, which is what Bean Validation does too: a user gets every problem with their form at once, not one per attempt.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>All or nothing
+
+With plain JDBC and an in-memory H2 database, write `submit` so that adding a player and adding their score happen in one transaction. Show that a score that breaks a database rule also undoes the new player.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="A transaction by hand" lib="h2">
+
+```java
+import java.sql.*;
+
+public class Main {
+    static void submit(Connection db, String player, String game, int points) throws SQLException {
+        db.setAutoCommit(false);                                  // start a transaction
+        try (PreparedStatement p = db.prepareStatement("merge into player (name) key (name) values (?)");
+             PreparedStatement s = db.prepareStatement("insert into score_entry (player, game, points) values (?, ?, ?)")) {
+            p.setString(1, player);
+            p.executeUpdate();
+            s.setString(1, player);
+            s.setString(2, game);
+            s.setInt(3, points);
+            s.executeUpdate();
+            db.commit();                                          // both changes, or...
+        } catch (SQLException e) {
+            db.rollback();                                        // ...neither
+            System.out.println("rolled back: " + e.getMessage().lines().findFirst().orElse(""));
+        } finally {
+            db.setAutoCommit(true);
+        }
+    }
+
+    static void show(Connection db) throws SQLException {
+        try (Statement st = db.createStatement()) {
+            ResultSet players = st.executeQuery("select count(*) from player");
+            players.next();
+            int p = players.getInt(1);
+            ResultSet scores = st.executeQuery("select count(*) from score_entry");
+            scores.next();
+            System.out.println("  players: " + p + ", scores: " + scores.getInt(1));
+        }
+    }
+
+    public static void main(String[] args) throws SQLException {
+        try (Connection db = DriverManager.getConnection("jdbc:h2:mem:scores")) {
+            try (Statement st = db.createStatement()) {
+                st.execute("create table player (name varchar(20) primary key)");
+                st.execute("create table score_entry (player varchar(20) references player(name), game varchar(30) not null, points int constraint points_not_negative check (points >= 0))");
+            }
+            submit(db, "ana", "asteroids", 5_200);
+            show(db);
+            submit(db, "rafi", "asteroids", -10);                 // the score breaks a rule, after rafi was added
+            show(db);
+        }
+    }
+}
+```
+
+```text
+  players: 1, scores: 1
+rolled back: Check constraint violation: "POINTS_NOT_NEGATIVE: "; SQL statement:
+  players: 1, scores: 1
+```
+
+</Run>
+
+Rafi was added first, then the negative score broke the check, and the rollback removed Rafi too: the counts are unchanged. This is what Spring's `@Transactional` does around a method, with `setAutoCommit(false)` before, `commit` after, and `rollback` if a runtime exception escapes. By default Spring does not roll back for checked exceptions, so code that throws them should say `@Transactional(rollbackFor = Exception.class)`.
+
+</details>
+</div>
