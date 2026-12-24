@@ -1,0 +1,637 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Building with Maven"
+track: t
+module: t1
+meta: about 55 minutes · 3 programs · a real Maven project · 5-question quiz · 3 exercises
+lede: "Real Java projects aren't compiled with javac by hand. Maven describes a project in one file, pom.xml: its name, the libraries it needs and how to build it. It downloads those libraries, compiles, runs the tests and packages a JAR with one command. You'll see what a JAR really is, how Maven picks one version when two libraries ask for different ones, and build a small tool with a library dependency into a runnable JAR."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A project described, not scripted
+
+<Fig name="t1-maven" wide caption="Maven's lifecycle is a fixed list of phases. Asking for one runs all the phases before it, and plugins bound to each phase do the work: the compiler plugin compiles, Surefire runs the tests, the JAR plugin packages. Libraries are named by three coordinates and downloaded from Maven Central." />
+
+Three ideas carry this lesson:
+
+1. **Convention over configuration.** Put sources in `src/main/java` and tests in `src/test/java`, and Maven already knows how to build them. A small `pom.xml` says only what's special about your project.
+2. **Dependencies are declared, not downloaded by hand.** You name a library by its coordinates; Maven fetches it and everything it needs in turn (its **transitive** dependencies), and puts the right JARs on the class path for compiling, testing and running.
+3. **The lifecycle makes every build the same.** `mvn package` on your laptop, a teammate's and the CI server compiles, tests and packages in exactly the same steps, using the exact library versions written in the POM.
+
+## <span class="sec-tag">The theory</span>POMs, scopes and the lifecycle
+
+### The parts of a pom.xml
+
+| Element | Meaning |
+|---|---|
+| `groupId`, `artifactId`, `version` | this project's coordinates; usually a reversed domain, a name and a version |
+| `packaging` | what to build: `jar` (the default), `war`, or `pom` for a parent of several modules |
+| `properties` | settings such as `maven.compiler.release` (the Java version to compile for) |
+| `dependencies` | libraries, each with coordinates and a scope |
+| `build/plugins` | plugins and their settings, to change or add to what a phase does |
+| `dependencyManagement` | versions decided once, for dependencies declared elsewhere |
+
+### Scopes
+
+| Scope | Compile | Test | Packaged or run | Typical use |
+|---|---|---|---|---|
+| `compile` (default) | yes | yes | yes | libraries your code calls |
+| `test` | no | yes | no | JUnit, Mockito |
+| `provided` | yes | yes | no | APIs the server supplies, such as the servlet API |
+| `runtime` | no | yes | yes | a JDBC driver used only through interfaces |
+
+### Where JARs come from
+
+Maven looks first in your **local repository**, `~/.m2/repository`, and downloads anything missing from **Maven Central**, the public repository that almost every open-source Java library publishes to. Companies often run their own repository too. Versions ending in `-SNAPSHOT` mean "still in development" and can change; release versions never do, which is what makes builds repeatable.
+
+### Choosing between versions
+
+When two libraries need different versions of a third, only one can be on the class path. Maven picks the **nearest** to your project in the dependency tree; at equal depth, the one declared first wins. To decide yourself, declare the version directly in your POM or in `dependencyManagement`. `mvn dependency:tree` shows what was chosen.
+
+### The wrapper and multi-module builds
+
+`mvn wrapper:wrapper` adds a small `mvnw` script and a properties file naming the Maven version. Anyone who clones the project runs `./mvnw package`, and the right Maven is downloaded for them. A large project is split into **modules**: a parent POM with `<packaging>pom</packaging>` lists them, and Maven builds them in dependency order (the **reactor**).
+
+<Callout kind="cs">
+Maven plays the part of MSBuild plus NuGet: a <code>.csproj</code> is like a POM, <code>PackageReference</code> is like a dependency, and Maven Central is like nuget.org. A parent POM with modules is like a solution with several projects.
+</Callout>
+
+## <span class="sec-tag">The code</span>What Maven makes, and how it decides
+
+Everything Maven builds ends up in a **JAR**. A JAR is a zip file with a `META-INF/MANIFEST.MF` that can name the main class and the version. Here one is made and read back in memory:
+
+<Run title="1. A JAR is a zip with a manifest">
+
+```java
+import java.io.*;
+import java.util.jar.*;
+import java.util.zip.*;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        // build a small JAR in memory, the way the jar tool or Maven's jar plugin does
+        Manifest manifest = new Manifest();
+        manifest.getMainAttributes().put(Attributes.Name.MANIFEST_VERSION, "1.0");
+        manifest.getMainAttributes().put(Attributes.Name.MAIN_CLASS, "cafe.MenuTool");
+        manifest.getMainAttributes().put(Attributes.Name.IMPLEMENTATION_VERSION, "1.0.0");
+
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (JarOutputStream jar = new JarOutputStream(bytes, manifest)) {
+            jar.putNextEntry(new JarEntry("cafe/MenuTool.class"));
+            jar.write(new byte[]{(byte) 0xCA, (byte) 0xFE, (byte) 0xBA, (byte) 0xBE});   // a stand-in for real class bytes
+            jar.closeEntry();
+            jar.putNextEntry(new JarEntry("menu.json"));
+            jar.write("[\"latte\",\"chai\"]".getBytes());
+            jar.closeEntry();
+        }
+
+        // read it back as a plain zip file: a JAR is a zip with a manifest
+        System.out.println("entries:");
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            for (ZipEntry e; (e = zip.getNextEntry()) != null; ) System.out.println("  " + e.getName());
+        }
+        try (JarInputStream jar = new JarInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            Attributes main = jar.getManifest().getMainAttributes();
+            System.out.println("Main-Class: " + main.getValue(Attributes.Name.MAIN_CLASS));
+            System.out.println("Implementation-Version: " + main.getValue(Attributes.Name.IMPLEMENTATION_VERSION));
+        }
+    }
+}
+```
+
+```text
+entries:
+  META-INF/MANIFEST.MF
+  cafe/MenuTool.class
+  menu.json
+Main-Class: cafe.MenuTool
+Implementation-Version: 1.0.0
+```
+
+</Run>
+
+`java -jar` reads `Main-Class` from the manifest to know where to start. The JAR plugin writes the manifest for you, and the shade plugin you'll use below adds `Main-Class` and copies your libraries' classes into the same JAR.
+
+How "nearest wins" plays out. Two libraries need the `annotations` artifact in different versions, and a third needs it deeper down:
+
+<Run title="2. Nearest wins">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a dependency graph: each artifact lists what it needs, as name:version
+    static final Map<String, List<String>> NEEDS = Map.of(
+            "menu-tool:1.0", List.of("gson:2.13.2", "http-client:4.0"),
+            "gson:2.13.2", List.of("annotations:2.41"),
+            "http-client:4.0", List.of("json-lib:1.2", "annotations:2.30"),
+            "json-lib:1.2", List.of("annotations:2.10"));
+
+    public static void main(String[] args) {
+        // breadth-first from the project: the first version met for a name wins ("nearest wins")
+        Map<String, String> chosen = new LinkedHashMap<>();
+        Map<String, Integer> depth = new HashMap<>();
+        Deque<String[]> queue = new ArrayDeque<>();
+        queue.add(new String[]{"menu-tool:1.0", "0"});
+        while (!queue.isEmpty()) {
+            String[] next = queue.poll();
+            String artifact = next[0];
+            int d = Integer.parseInt(next[1]);
+            String name = artifact.split(":")[0], version = artifact.split(":")[1];
+            if (chosen.containsKey(name)) {
+                if (!chosen.get(name).equals(version))
+                    System.out.println("  " + name + " " + version + " at depth " + d + " loses to " + chosen.get(name) + " at depth " + depth.get(name));
+                continue;
+            }
+            chosen.put(name, version);
+            depth.put(name, d);
+            for (String child : NEEDS.getOrDefault(artifact, List.of())) queue.add(new String[]{child, String.valueOf(d + 1)});
+        }
+        System.out.println("class path:");
+        chosen.forEach((name, version) -> System.out.println("  " + name + "-" + version + ".jar"));
+    }
+}
+```
+
+```text
+  annotations 2.30 at depth 2 loses to 2.41 at depth 2
+  annotations 2.10 at depth 3 loses to 2.41 at depth 2
+class path:
+  menu-tool-1.0.jar
+  gson-2.13.2.jar
+  http-client-4.0.jar
+  annotations-2.41.jar
+  json-lib-1.2.jar
+```
+
+</Run>
+
+Only one `annotations` JAR ends up on the class path. If `http-client` really needs something only in 2.30, it may fail at run time with a `NoSuchMethodError`, the classic sign of a version conflict. Real Maven works on the same breadth-first idea.
+
+Maven compares versions by their parts, not as text, which matters when it decides that a newer version is available:
+
+<Run title="3. Comparing versions">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a simplified version of how Maven orders versions: numbers compare as numbers,
+    // and a qualifier such as -beta or -SNAPSHOT comes before the plain release
+    static final List<String> QUALIFIERS = List.of("alpha", "beta", "milestone", "rc", "snapshot");
+
+    static int compare(String a, String b) {
+        String[] pa = a.split("-", 2), pb = b.split("-", 2);
+        String[] na = pa[0].split("\\."), nb = pb[0].split("\\.");
+        for (int i = 0; i < Math.max(na.length, nb.length); i++) {
+            int x = i < na.length ? Integer.parseInt(na[i]) : 0;
+            int y = i < nb.length ? Integer.parseInt(nb[i]) : 0;
+            if (x != y) return Integer.compare(x, y);
+        }
+        boolean qa = pa.length > 1, qb = pb.length > 1;
+        if (qa != qb) return qa ? -1 : 1;              // 2.0-SNAPSHOT comes before 2.0
+        return qa ? Integer.compare(QUALIFIERS.indexOf(pa[1].toLowerCase()), QUALIFIERS.indexOf(pb[1].toLowerCase())) : 0;
+    }
+
+    public static void main(String[] args) {
+        List<String> versions = new ArrayList<>(List.of("1.10", "1.9", "2.0", "2.0-SNAPSHOT", "1.9.1", "2.0-beta", "1.2"));
+        List<String> asText = new ArrayList<>(versions);
+        Collections.sort(asText);
+        versions.sort(Main::compare);
+        System.out.println("sorted as text:     " + asText);
+        System.out.println("sorted as versions: " + versions);
+        System.out.println("1.10 is newer than 1.9: " + (compare("1.10", "1.9") > 0));
+        System.out.println("2.0 equals 2.0.0: " + (compare("2.0", "2.0.0") == 0));
+    }
+}
+```
+
+```text
+sorted as text:     [1.10, 1.2, 1.9, 1.9.1, 2.0, 2.0-SNAPSHOT, 2.0-beta]
+sorted as versions: [1.2, 1.9, 1.9.1, 1.10, 2.0-beta, 2.0-SNAPSHOT, 2.0]
+1.10 is newer than 1.9: true
+2.0 equals 2.0.0: true
+```
+
+</Run>
+
+Sorted as text, `1.10` lands before `1.9`; as versions, it comes after. A qualifier such as `-beta` or `-SNAPSHOT` marks something before the release itself. Real Maven knows more qualifiers (`alpha`, `rc`, `sp`) and corner cases, but the idea is this.
+
+## <span class="sec-tag">The project</span>A Maven project with a library and a runnable JAR
+
+A small tool that prints the café's menu as JSON using Google's Gson library, with one JUnit test. Three files, in the standard layout:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.example.cafe</groupId>
+  <artifactId>menu-tool</artifactId>
+  <version>1.0.0</version>
+  <packaging>jar</packaging>
+
+  <properties>
+    <maven.compiler.release>25</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>com.google.code.gson</groupId>
+      <artifactId>gson</artifactId>
+      <version>2.13.2</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.13.4</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.4</version>
+      </plugin>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <version>3.6.1</version>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals><goal>shade</goal></goals>
+            <configuration>
+              <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                  <mainClass>cafe.MenuTool</mainClass>
+                </transformer>
+              </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+```
+
+`src/main/java/cafe/MenuTool.java`:
+
+```java
+package cafe;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import java.util.List;
+
+public class MenuTool {
+    public record Item(String name, int cents) {}
+
+    public static String toJson(List<Item> items) {
+        Gson gson = new GsonBuilder().setPrettyPrinting().create();
+        return gson.toJson(items);
+    }
+
+    public static void main(String[] args) {
+        List<Item> menu = List.of(new Item("latte", 380), new Item("chai", 340));
+        System.out.println(toJson(menu));
+    }
+}
+```
+
+`src/test/java/cafe/MenuToolTest.java`:
+
+```java
+package cafe;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class MenuToolTest {
+    @Test
+    void jsonContainsEveryItem() {
+        String json = MenuTool.toJson(List.of(new MenuTool.Item("mocha", 410)));
+        assertTrue(json.contains("\"name\": \"mocha\""));
+        assertTrue(json.contains("\"cents\": 410"));
+    }
+}
+```
+
+Build it. Maven downloads what it needs the first time; the output below is from a run with most plugins already cached:
+
+```shell
+$ mvn clean package
+[INFO] Scanning for projects...
+[INFO]
+[INFO] ---------------------< com.example.cafe:menu-tool >---------------------
+[INFO] Building menu-tool 1.0.0
+[INFO]   from pom.xml
+[INFO] --------------------------------[ jar ]---------------------------------
+[INFO]
+[INFO] --- clean:3.2.0:clean (default-clean) @ menu-tool ---
+[INFO] Deleting /tmp/t1/menu-tool/target
+[INFO]
+[INFO] --- resources:3.3.1:resources (default-resources) @ menu-tool ---
+[INFO] skip non existing resourceDirectory /tmp/t1/menu-tool/src/main/resources
+[INFO]
+[INFO] --- compiler:3.13.0:compile (default-compile) @ menu-tool ---
+[INFO] Recompiling the module because of changed source code.
+[INFO] Compiling 1 source file with javac [debug release 25] to target/classes
+[INFO]
+[INFO] --- resources:3.3.1:testResources (default-testResources) @ menu-tool ---
+[INFO] skip non existing resourceDirectory /tmp/t1/menu-tool/src/test/resources
+[INFO]
+[INFO] --- compiler:3.13.0:testCompile (default-testCompile) @ menu-tool ---
+[INFO] Recompiling the module because of changed dependency.
+[INFO] Compiling 1 source file with javac [debug release 25] to target/test-classes
+[INFO]
+[INFO] --- surefire:3.5.4:test (default-test) @ menu-tool ---
+[INFO] Using auto detected provider org.apache.maven.surefire.junitplatform.JUnitPlatformProvider
+[INFO]
+[INFO] -------------------------------------------------------
+[INFO]  T E S T S
+[INFO] -------------------------------------------------------
+[INFO] Running cafe.MenuToolTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.054 s -- in cafe.MenuToolTest
+[INFO]
+[INFO] Results:
+[INFO]
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0
+[INFO]
+[INFO] --- jar:3.4.1:jar (default-jar) @ menu-tool ---
+[INFO] Building jar: /tmp/t1/menu-tool/target/menu-tool-1.0.0.jar
+[INFO]
+[INFO] --- shade:3.6.1:shade (default) @ menu-tool ---
+[INFO] Dependency-reduced POM written at: /tmp/t1/menu-tool/dependency-reduced-pom.xml
+[WARNING] error_prone_annotations-2.41.0.jar, gson-2.13.2.jar, menu-tool-1.0.0.jar define 1 overlapping resource:
+[WARNING]   - META-INF/MANIFEST.MF
+[WARNING] error_prone_annotations-2.41.0.jar, gson-2.13.2.jar define 1 overlapping classes:
+[WARNING]   - META-INF.versions.9.module-info
+...
+[INFO] Replacing original artifact with shaded artifact.
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+[INFO] ------------------------------------------------------------------------
+[INFO] Total time:  1.844 s
+$ java -jar target/menu-tool-1.0.0.jar
+[
+  {
+    "name": "latte",
+    "cents": 380
+  },
+  {
+    "name": "chai",
+    "cents": 340
+  }
+]
+```
+
+Each `--- plugin:version:goal ---` line is one plugin goal, in lifecycle order. The shade plugin's warnings are about files that several JARs contain (every JAR has a manifest); they're harmless here. The finished JAR holds 269 files, Gson's classes included, so `java -jar` needs nothing else. Maven 3.9 on JDK 25 may also print a warning about `sun.misc.Unsafe` from Maven's own code; that's Maven's, not yours.
+
+What Gson brought with it, and what JUnit's test scope pulled in:
+
+```shell
+$ mvn dependency:tree
+[INFO] --- dependency:3.7.0:tree (default-cli) @ menu-tool ---
+[INFO] com.example.cafe:menu-tool:jar:1.0.0
+[INFO] +- com.google.code.gson:gson:jar:2.13.2:compile
+[INFO] |  \- com.google.errorprone:error_prone_annotations:jar:2.41.0:compile
+[INFO] \- org.junit.jupiter:junit-jupiter:jar:5.13.4:test
+[INFO]    +- org.junit.jupiter:junit-jupiter-api:jar:5.13.4:test
+[INFO]    |  +- org.opentest4j:opentest4j:jar:1.3.0:test
+[INFO]    |  +- org.junit.platform:junit-platform-commons:jar:1.13.4:test
+[INFO]    |  \- org.apiguardian:apiguardian-api:jar:1.1.2:test
+[INFO]    +- org.junit.jupiter:junit-jupiter-params:jar:5.13.4:test
+[INFO]    \- org.junit.jupiter:junit-jupiter-engine:jar:5.13.4:test
+[INFO]       \- org.junit.platform:junit-platform-engine:jar:1.13.4:test
+```
+
+Two things Maven stops you from doing. Using a test-scoped library in main code fails to compile, because JUnit isn't on the main class path:
+
+```shell
+$ mvn compile
+[ERROR] COMPILATION ERROR :
+[ERROR] /tmp/t1/scope/src/main/java/cafe/MenuTool.java:[6,29] package org.junit.jupiter.api does not exist
+```
+
+And a failing test stops the build before anything is packaged:
+
+```shell
+$ mvn package
+[INFO] Running cafe.MenuToolTest
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.058 s <<< FAILURE! -- in cafe.MenuToolTest
+[ERROR] cafe.MenuToolTest.jsonContainsEveryItem -- Time elapsed: 0.037 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <true> but was: <false>
+...
+[ERROR] Failures:
+[ERROR]   MenuToolTest.jsonContainsEveryItem:13 expected: <true> but was: <false>
+[INFO]
+[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0
+[INFO]
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD FAILURE
+```
+
+Add the wrapper so nobody needs Maven installed:
+
+```shell
+$ mvn wrapper:wrapper
+$ ls
+dependency-reduced-pom.xml  mvnw  mvnw.cmd  pom.xml  src  target
+$ cat .mvn/wrapper/maven-wrapper.properties
+wrapperVersion=3.3.4
+distributionType=only-script
+distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.11/apache-maven-3.9.11-bin.zip
+```
+
+Commit `mvnw`, `mvnw.cmd` and `.mvn/`; leave `target/` and `dependency-reduced-pom.xml` out of version control.
+
+### Splitting into modules
+
+A parent POM lists the modules; `app` depends on `core` with `<version>${project.version}</version>`. Maven works out the order:
+
+```shell
+$ mvn clean install
+[INFO] Reactor Build Order:
+[INFO]
+[INFO] cafe-parent                                                        [pom]
+[INFO] cafe-core                                                          [jar]
+[INFO] cafe-app                                                           [jar]
+...
+[INFO] Reactor Summary for cafe-parent 1.0.0:
+[INFO]
+[INFO] cafe-parent ........................................ SUCCESS [  0.145 s]
+[INFO] cafe-core .......................................... SUCCESS [  0.744 s]
+[INFO] cafe-app ........................................... SUCCESS [  0.107 s]
+[INFO] ------------------------------------------------------------------------
+[INFO] BUILD SUCCESS
+$ java -cp core/target/cafe-core-1.0.0.jar:app/target/cafe-app-1.0.0.jar cafe.app.Till
+latte with tax: 437
+```
+
+Settings in the parent, such as the Java release and encoding, apply to every module, so each module's POM stays a few lines long.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does mvn package do?", o:["Only creates the JAR","Runs every lifecycle phase up to package: compile, test-compile, test, then package","Uploads the JAR to Maven Central","Installs Maven"], a:1, w:"Asking for a phase runs all the phases before it, in order."},
+{q:"Which scope should JUnit have?", o:["compile","provided","test","runtime"], a:2, w:"Test scope puts it on the class path only for compiling and running tests, and keeps it out of the package."},
+{q:"Library A needs log-lib 2.0 (depth 2) and library B needs log-lib 1.5 (depth 3). Which does Maven use, unless you say otherwise?", o:["2.0, because it's nearer to your project","1.5, because it's older","Both","The build fails"], a:0, w:"Nearest wins. To choose yourself, declare the version in your POM or in dependencyManagement."},
+{q:"Why commit mvnw and .mvn/wrapper to the repository?", o:["They contain your compiled classes","So anyone can build with the exact Maven version the project expects, without installing it","They make Maven faster","They're required by Git"], a:1, w:"The wrapper downloads the named Maven version on first use."},
+{q:"Your app fails at run time with NoSuchMethodError in a library. What's the likely cause?", o:["A typo in your code","A version conflict: a different version of a library was chosen than the one the caller was built against","The JVM is too old","The test scope"], a:1, w:"Check mvn dependency:tree and pin the version the library needs."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Add AssertJ for tests
+
+AssertJ (`org.assertj:assertj-core`, version 3.27.6) makes test assertions read like sentences. Write the `<dependency>` element that adds it only for tests, and say where in `pom.xml` it goes.
+
+<details>
+<summary>Show a solution</summary>
+
+Inside `<dependencies>`, next to JUnit:
+
+```xml
+<dependency>
+  <groupId>org.assertj</groupId>
+  <artifactId>assertj-core</artifactId>
+  <version>3.27.6</version>
+  <scope>test</scope>
+</dependency>
+```
+
+With `test` scope it's available in `src/test/java` but not in main code and not in the packaged JAR, exactly like JUnit. The next lesson but one uses AssertJ.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Managed versions
+
+Extend program 2 with a map `MANAGED` that plays the part of `<dependencyManagement>`: when an artifact's name is in it, use that version wherever the artifact appears. Manage `annotations` at 2.30 and show the class path.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Managed versions">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a dependency graph: each artifact lists what it needs, as name:version
+    static final Map<String, List<String>> NEEDS = Map.of(
+            "menu-tool:1.0", List.of("gson:2.13.2", "http-client:4.0"),
+            "gson:2.13.2", List.of("annotations:2.41"),
+            "http-client:4.0", List.of("json-lib:1.2", "annotations:2.30"),
+            "json-lib:1.2", List.of("annotations:2.10"));
+
+    // like <dependencyManagement>: a version chosen by the project, whoever asks for the artifact
+    static final Map<String, String> MANAGED = Map.of("annotations", "2.30");
+
+    static String name(String artifact) { return artifact.split(":")[0]; }
+
+    public static void main(String[] args) {
+        // breadth-first from the project: the first version met for a name wins ("nearest wins")
+        Map<String, String> chosen = new LinkedHashMap<>();
+        Map<String, Integer> depth = new HashMap<>();
+        Deque<String[]> queue = new ArrayDeque<>();
+        queue.add(new String[]{"menu-tool:1.0", "0"});
+        while (!queue.isEmpty()) {
+            String[] next = queue.poll();
+            String artifact = next[0];
+            int d = Integer.parseInt(next[1]);
+            String name = name(artifact);
+            String version = MANAGED.getOrDefault(name, artifact.split(":")[1]);    // the managed version wins
+            if (chosen.containsKey(name)) {
+                if (!chosen.get(name).equals(version))
+                    System.out.println("  " + name + " " + version + " at depth " + d + " loses to " + chosen.get(name) + " at depth " + depth.get(name));
+                continue;
+            }
+            chosen.put(name, version);
+            depth.put(name, d);
+            for (String child : NEEDS.getOrDefault(name + ":" + version, List.of())) queue.add(new String[]{child, String.valueOf(d + 1)});
+        }
+        System.out.println("class path:");
+        chosen.forEach((name, version) -> System.out.println("  " + name + "-" + version + ".jar"));
+    }
+}
+```
+
+```text
+class path:
+  menu-tool-1.0.jar
+  gson-2.13.2.jar
+  http-client-4.0.jar
+  annotations-2.30.jar
+  json-lib-1.2.jar
+```
+
+</Run>
+
+Now every request for `annotations` gets 2.30, so there's no conflict to report. That's what `dependencyManagement` (and a "bill of materials" POM, which is a published list of managed versions) is for: one place decides the versions of libraries that many others use.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Find duplicate classes
+
+When two JARs contain the same class, the JVM uses the first on the class path and silently ignores the other. Given a map from JAR names to the class files inside them, print each class that appears in more than one JAR, and which JAR the JVM would load it from.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Duplicate classes">
+
+```java
+import java.util.*;
+
+public class Main {
+    public static void main(String[] args) {
+        // the class files inside each JAR on a class path (a small, made-up example)
+        Map<String, List<String>> jars = new LinkedHashMap<>();
+        jars.put("menu-tool-1.0.jar", List.of("cafe/MenuTool.class", "cafe/Item.class"));
+        jars.put("json-lib-1.2.jar", List.of("json/Parser.class", "json/Writer.class", "util/Strings.class"));
+        jars.put("text-utils-3.1.jar", List.of("util/Strings.class", "util/Numbers.class"));
+        jars.put("old-json-1.0.jar", List.of("json/Parser.class"));
+
+        Map<String, List<String>> where = new TreeMap<>();
+        jars.forEach((jar, classes) -> classes.forEach(c -> where.computeIfAbsent(c, k -> new ArrayList<>()).add(jar)));
+
+        where.forEach((cls, inJars) -> {
+            if (inJars.size() > 1)
+                System.out.println(cls + " is in " + inJars + "; the JVM loads it from " + inJars.get(0));
+        });
+    }
+}
+```
+
+```text
+json/Parser.class is in [json-lib-1.2.jar, old-json-1.0.jar]; the JVM loads it from json-lib-1.2.jar
+util/Strings.class is in [json-lib-1.2.jar, text-utils-3.1.jar]; the JVM loads it from json-lib-1.2.jar
+```
+
+</Run>
+
+`old-json` duplicates a class from `json-lib`, which usually means two versions of one library under different names. Which copy wins depends only on class path order, so the program might work on one machine and fail on another. Tools such as the Maven Enforcer plugin's duplicate-class rule catch this in the build.
+
+</details>
+</div>
