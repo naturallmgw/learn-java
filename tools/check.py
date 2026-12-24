@@ -11,7 +11,7 @@ the word public is dropped from top-level types, the file is saved as example.ja
 the class with public static void main(String[]) is found with javap and run. "example.java" in the output
 becomes "Main.java", as on the site.
 Props read here: stdin ("\\n" between lines), args (space separated), check ("skip" to only compile,
-"local" to run here although the site shows no Run button, lib="h2,junit" adds tools/lib/<name>/*.jar to the classpath (the site then shows no Run button), "nowarn" to allow javac warnings, "error" for a program that must fail to compile: its output fence holds javac's messages).
+"local" to run here although the site shows no Run button, lib="h2,junit" adds tools/lib/<name>/*.jar to the classpath (the site then shows no Run button); a lib="junit" program with no main is run as a test suite by JUnit's console launcher, "nowarn" to allow javac warnings, "error" for a program that must fail to compile: its output fence holds javac's messages).
 Also checks figures, quiz answers, braces in callouts and captions, and counts exercises and solutions.
 """
 import json, os, re, subprocess, sys, tempfile, pathlib, concurrent.futures as cf
@@ -38,6 +38,27 @@ def main_class(d):
             if m: return m.group(1)
     return 'Main'
 
+def has_main(d):
+    cls = [f for f in os.listdir(d) if f.endswith('.class')]
+    out = subprocess.run([f'{JDK}/javap'] + cls, capture_output=True, text=True, cwd=d, env=ENV).stdout
+    return bool(MAIN.search(out))
+
+def run_tests(d, cp):
+    """A JUnit program with no main: run its tests with the console launcher, keep the tree,
+    the failures and the test counts, and drop timings and container counts, which vary."""
+    jar = next((ROOT / 'tools/lib/junit').glob('junit-platform-console-standalone-*.jar'))
+    p = subprocess.run([f'{JDK}/java', '-jar', str(jar), 'execute', '--class-path', cp, '--scan-class-path',
+                        '--disable-banner', '--disable-ansi-colors', '--details=tree', '--include-engine=junit-jupiter'],
+                       capture_output=True, text=True, timeout=120, cwd=d, env=ENV)
+    keep = []
+    for line in (p.stdout + p.stderr).splitlines():
+        if re.match(r'Test run finished after \d+ ms', line) or 'containers' in line: continue
+        if re.match(r'\[\s+\d+ tests (found|started|skipped|aborted)\s+\]', line) and not re.search(r'[1-9]\d* tests (skipped|aborted)', line): continue
+        keep.append(line.rstrip())
+    got = '\n'.join(keep).strip().replace('example.java', 'Main.java').replace(d + '/', '')
+    got = re.sub(r'\n{3,}', '\n\n', got)
+    return (None, got, p.returncode)
+
 def run_one(code, props):
     """Returns (error or None, output text or None, exit code)."""
     chk = props.get('check', '')
@@ -57,6 +78,8 @@ def run_one(code, props):
             return ('warnings\n' + msgs[-2000:], None, 0)
         if chk.startswith('skip'):
             return (None, None, 0)
+        if 'junit' in props.get('lib', '') and not has_main(d):
+            return run_tests(d, cp)
         try:
             p = subprocess.run([f'{JDK}/java', '-Xshare:auto', '-cp', cp, main_class(d)] + props.get('args', '').split(),
                                input=props.get('stdin', '').replace('\\n', '\n'), capture_output=True, text=True, timeout=120, cwd=d, env=ENV)
