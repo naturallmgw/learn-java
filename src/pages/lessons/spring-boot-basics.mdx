@@ -1,0 +1,582 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Spring Boot: your first web service"
+track: u
+module: u1
+meta: about 60 minutes · 2 programs · a real Spring Boot service · 5-question quiz · 3 exercises
+lede: "Spring Boot is how most Java web services are built. With a few annotations, a plain Java class becomes a web API that answers HTTP requests with JSON. You'll see what Spring does for you by writing a tiny version of its request routing and JSON conversion yourself, then build a real high-score API for a game with Spring Boot 4, run it, and call it with curl: listing scores, the top scores per game and adding new ones."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>From an HTTP request to a Java method
+
+<Fig name="u1-spring" wide caption="Spring Boot starts an embedded web server, Tomcat, inside your program. Each request is matched to a method by its path and HTTP method; parts of the path and the query string become method arguments; whatever the method returns is turned into JSON." />
+
+Three ideas carry this lesson:
+
+1. **A web API is a set of routes.** Each route is an HTTP method plus a path, such as `GET /scores/{game}/top`, and it answers with a status code and a body. Clients (a browser, a phone app, a game, another server) only see those routes.
+2. **Spring does the plumbing.** You write ordinary methods and mark them with annotations. Spring reads the annotations when the program starts, connects requests to methods, converts JSON to and from Java objects, and picks the status code.
+3. **Spring Boot makes the choices for you.** Plain Spring needs a lot of setup. Spring Boot's **starters** bring in compatible libraries, and its **auto-configuration** sets them up with sensible defaults, so a working service is two small classes.
+
+## <span class="sec-tag">The theory</span>HTTP, REST and Spring's annotations
+
+### HTTP in a nutshell
+
+A request has a **method** (`GET` reads, `POST` creates, `PUT` replaces, `PATCH` changes part, `DELETE` removes), a **path** with an optional **query string** (`?limit=1`), headers such as `Content-Type`, and sometimes a body. A response has a **status code** and usually a body.
+
+| Status | Meaning |
+|---|---|
+| 200 OK | here's what you asked for |
+| 201 Created | made it; the `Location` header says where |
+| 204 No Content | done, nothing to send back |
+| 400 Bad Request | the request itself was wrong |
+| 401 / 403 | not signed in / not allowed |
+| 404 Not Found | no such thing |
+| 500 Internal Server Error | the server failed |
+
+A **REST** API names things with paths (`/scores`, `/scores/asteroids/top`) and uses the HTTP methods for what to do with them. Data usually travels as **JSON**.
+
+### The annotations you'll use first
+
+| Annotation | Meaning |
+|---|---|
+| `@SpringBootApplication` | the main class; turns on component scanning and auto-configuration |
+| `@RestController` | this class handles requests; return values become the response body |
+| `@RequestMapping("/scores")` | a path prefix for every route in the class |
+| `@GetMapping`, `@PostMapping`, `@PutMapping`, `@DeleteMapping` | a route for one HTTP method |
+| `@PathVariable` | a `{part}` of the path as an argument |
+| `@RequestParam` | a query-string value, with an optional default |
+| `@RequestBody` | the JSON body, converted to a Java object |
+| `ResponseEntity<T>` | a return type that also sets the status and headers |
+
+Records make ideal JSON types: their components become the JSON fields, in both directions, through the Jackson library that Spring Boot includes.
+
+### Spring Boot 4
+
+Spring Boot 4 (from November 2025) is built on Spring Framework 7 and needs Java 17 or newer; this lesson uses Spring Boot 4.2 on Java 25. Its starters were split into smaller modules, so a web service uses `spring-boot-starter-webmvc` (older tutorials write `spring-boot-starter-web`, which still works). You can create a project on [start.spring.io](https://start.spring.io) or in IntelliJ IDEA, or write the `pom.xml` below by hand.
+
+<Callout kind="cs">
+Spring Boot is Java's ASP.NET Core. <code>@RestController</code> is <code>[ApiController]</code> on a controller class, <code>@GetMapping("/&#123;game&#125;/top")</code> is <code>[HttpGet("&#123;game&#125;/top")]</code>, <code>ResponseEntity</code> plays the part of <code>IActionResult</code>, and Tomcat is to Spring Boot what Kestrel is to ASP.NET Core.
+</Callout>
+
+## <span class="sec-tag">The code</span>What Spring does, in miniature
+
+Spring's routing isn't magic. At start-up it finds methods with mapping annotations; for each request it compares the path, piece by piece, with each route, and passes the `{variables}` as arguments. A tiny version:
+
+<Run title="1. A small router">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+    @interface Get { String value(); }
+
+    // a "controller": methods marked with the path they answer
+    static class ScoreController {
+        Map<String, List<Integer>> scores = new TreeMap<>(Map.of("asteroids", List.of(5200, 7450), "tetris", List.of(12000)));
+
+        @Get("/scores")
+        String all() { return scores.toString(); }
+
+        @Get("/scores/{game}/top")
+        String top(String game) {
+            return scores.getOrDefault(game, List.of()).stream().max(Integer::compare).map(String::valueOf).orElse("none");
+        }
+    }
+
+    // the "framework": finds the annotated methods once, then matches each request path against them
+    record Route(String[] parts, Method method) {}
+
+    static List<Route> routes(Class<?> type) {
+        List<Route> found = new ArrayList<>();
+        for (Method m : type.getDeclaredMethods())
+            if (m.isAnnotationPresent(Get.class)) found.add(new Route(m.getAnnotation(Get.class).value().split("/"), m));
+        return found;
+    }
+
+    static String handle(Object controller, List<Route> routes, String path) throws Exception {
+        String[] given = path.split("/");
+        for (Route r : routes) {
+            if (r.parts().length != given.length) continue;
+            List<Object> pathVariables = new ArrayList<>();
+            boolean match = true;
+            for (int i = 0; i < given.length && match; i++) {
+                if (r.parts()[i].startsWith("{")) pathVariables.add(given[i]);     // {game} matches anything
+                else match = r.parts()[i].equals(given[i]);
+            }
+            if (match) return "200 " + r.method().invoke(controller, pathVariables.toArray());
+        }
+        return "404 no route for " + path;
+    }
+
+    public static void main(String[] args) throws Exception {
+        ScoreController controller = new ScoreController();
+        List<Route> table = routes(ScoreController.class);
+        for (String path : List.of("/scores", "/scores/asteroids/top", "/scores/chess/top", "/players"))
+            System.out.println("GET " + path + " -> " + handle(controller, table, path));
+    }
+}
+```
+
+```text
+GET /scores -> 200 {asteroids=[5200, 7450], tetris=[12000]}
+GET /scores/asteroids/top -> 200 7450
+GET /scores/chess/top -> 200 none
+GET /players -> 404 no route for /players
+```
+
+</Run>
+
+Real Spring does much more (HTTP methods, query parameters, type conversion, headers, content negotiation), but the core is this: annotations read by reflection, a table of routes, and a match for each request. When no route matches, the answer is 404.
+
+And JSON. A record knows its own components, so a JSON library can turn any record into JSON without being told its fields:
+
+<Run title="2. Records to JSON">
+
+```java
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    record Score(String game, String player, int points) {}
+
+    // what a JSON library such as Jackson does for a record: read each component by reflection
+    static String toJson(Object value) throws Exception {
+        if (value instanceof String s) return "\"" + s + "\"";
+        if (value instanceof Number || value instanceof Boolean) return value.toString();
+        if (value instanceof List<?> list) {
+            List<String> items = new ArrayList<>();
+            for (Object item : list) items.add(toJson(item));
+            return "[" + String.join(",", items) + "]";
+        }
+        if (value.getClass().isRecord()) {
+            List<String> fields = new ArrayList<>();
+            for (RecordComponent c : value.getClass().getRecordComponents())
+                fields.add("\"" + c.getName() + "\":" + toJson(c.getAccessor().invoke(value)));
+            return "{" + String.join(",", fields) + "}";
+        }
+        throw new IllegalArgumentException("can't write " + value.getClass());
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(toJson(new Score("tetris", "mina", 12_000)));
+        System.out.println(toJson(List.of(new Score("asteroids", "ana", 5_200), new Score("asteroids", "rafi", 7_450))));
+    }
+}
+```
+
+```text
+{"game":"tetris","player":"mina","points":12000}
+[{"game":"asteroids","player":"ana","points":5200},{"game":"asteroids","player":"rafi","points":7450}]
+```
+
+</Run>
+
+Jackson does this, and the reverse: it builds a record from JSON by calling its constructor with the values found under each name. That's why a `@RequestBody Score score` parameter just works.
+
+## <span class="sec-tag">The project</span>A high-score REST API for a game
+
+A Spring Boot service that keeps high scores for several games. For now the scores live in a list in memory; the data lesson stores them in a database.
+
+### The files
+
+```text
+scores/
+  pom.xml
+  src/main/java/com/example/scores/ScoresApplication.java
+  src/main/java/com/example/scores/ScoreController.java
+  src/main/resources/application.properties     spring.application.name=scores
+```
+
+`pom.xml` inherits versions from Spring Boot's parent POM, so the starters need none of their own:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>4.2.1</version>
+  </parent>
+
+  <groupId>com.example</groupId>
+  <artifactId>scores</artifactId>
+  <version>0.0.1-SNAPSHOT</version>
+
+  <properties>
+    <java.version>25</java.version>
+  </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-webmvc</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-webmvc-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-maven-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+```
+
+The main class. `SpringApplication.run` starts Spring, which scans this package and the ones below it for components:
+
+```java
+package com.example.scores;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class ScoresApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(ScoresApplication.class, args);
+    }
+}
+```
+
+The controller. A record for a score, a thread-safe list (many requests can arrive at once), and three routes:
+
+```java
+package com.example.scores;
+
+import java.net.URI;
+import java.util.*;
+import java.util.concurrent.CopyOnWriteArrayList;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/scores")
+public class ScoreController {
+
+    public record Score(String game, String player, int points) {}
+
+    private final List<Score> scores = new CopyOnWriteArrayList<>(List.of(
+            new Score("asteroids", "ana", 5_200),
+            new Score("asteroids", "rafi", 7_450),
+            new Score("tetris", "mina", 12_000)));
+
+    @GetMapping
+    public List<Score> all() {
+        return scores;
+    }
+
+    @GetMapping("/{game}/top")
+    public List<Score> top(@PathVariable String game, @RequestParam(defaultValue = "3") int limit) {
+        return scores.stream()
+                .filter(s -> s.game().equals(game))
+                .sorted(Comparator.comparingInt(Score::points).reversed())
+                .limit(limit)
+                .toList();
+    }
+
+    @PostMapping
+    public ResponseEntity<Score> add(@RequestBody Score score) {
+        if (score.points() < 0) return ResponseEntity.badRequest().build();
+        scores.add(score);
+        return ResponseEntity.created(URI.create("/scores/" + score.game() + "/top")).body(score);
+    }
+}
+```
+
+### Run it
+
+`mvn package` builds one runnable JAR of about 20 MB with Tomcat inside; `mvn spring-boot:run` starts the app straight from the source. Start-up prints a banner and a few log lines:
+
+```shell
+$ mvn package
+$ java -jar target/scores-0.0.1-SNAPSHOT.jar
+  .   ____          _            __ _ _
+ /\\ / ___'_ __ _ _(_)_ __  __ _ \ \ \ \
+( ( )\___ | '_ | '_| | '_ \/ _` | \ \ \ \
+ \\/  ___)| |_)| | | | | || (_| |  ) ) ) )
+  '  |____| .__|_| |_|_| |_\__, | / / / /
+ =========|_|==============|___/=/_/_/_/
+
+ :: Spring Boot ::                (v4.2.1)
+
+2026-12-24T12:14:15.906Z  INFO 8928 --- [scores] [           main] com.example.scores.ScoresApplication     : Starting ScoresApplication v0.0.1-SNAPSHOT using Java 25.0.5.1 with PID 8928
+...
+2026-12-24T12:14:16.566Z  INFO 8928 --- [scores] [           main] o.s.boot.tomcat.TomcatWebServer          : Tomcat initialized with port 8080 (http)
+...
+2026-12-24T12:14:16.900Z  INFO 8928 --- [scores] [           main] o.s.boot.tomcat.TomcatWebServer          : Tomcat started on port 8080 (http) with context path '/'
+2026-12-24T12:14:16.924Z  INFO 8928 --- [scores] [           main] com.example.scores.ScoresApplication     : Started ScoresApplication in 1.573 seconds (process running for 1.906)
+```
+
+### Call it
+
+From a second terminal, with `curl` (a browser works for the `GET` routes too):
+
+```shell
+$ curl localhost:8080/scores
+[{"game":"asteroids","player":"ana","points":5200},{"game":"asteroids","player":"rafi","points":7450},{"game":"tetris","player":"mina","points":12000}]
+
+$ curl "localhost:8080/scores/asteroids/top?limit=1"
+[{"game":"asteroids","player":"rafi","points":7450}]
+
+$ curl -i -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"asteroids","player":"tom","points":9100}'
+HTTP/1.1 201
+Location: /scores/asteroids/top
+Content-Type: application/json
+Transfer-Encoding: chunked
+Date: Thu, 24 Dec 2026 12:14:22 GMT
+
+{"game":"asteroids","player":"tom","points":9100}
+
+$ curl localhost:8080/scores/asteroids/top
+[{"game":"asteroids","player":"tom","points":9100},{"game":"asteroids","player":"rafi","points":7450},{"game":"asteroids","player":"ana","points":5200}]
+```
+
+The new score went in and leads the table. Now the error cases:
+
+```shell
+$ curl -i -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"tetris","player":"x","points":-5}'
+HTTP/1.1 400
+$ curl localhost:8080/nothing
+{"timestamp":"2026-12-24T12:14:22.226Z","status":404,"error":"Not Found","path":"/nothing"}
+$ curl -i -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"tetris","points":"lots"}'
+HTTP/1.1 400
+```
+
+Negative points are refused by our own check. An unknown path gets Spring's standard 404 body. Text where a number should be fails JSON conversion, and Spring answers 400 before our method is called. Notice what's missing: the scores vanish when the program stops, there's no check that `player` was given, and anyone can post a score. The next three lessons fix exactly those.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"What does @RestController add to a class?", o:["A database","It marks the class as handling web requests, with return values written to the response body as JSON","It makes the class a record","It starts Tomcat"], a:1, w:"Spring finds it at start-up and routes requests to its mapped methods."},
+{q:"In @GetMapping(\"/{game}/top\"), how does the method receive game?", o:["As a field","Through a parameter marked @PathVariable","From @RequestBody","From the query string"], a:1, w:"{game} is part of the path; @RequestParam reads the query string."},
+{q:"A client POSTs a new score and it is saved. Which status fits best?", o:["200 OK","201 Created, with a Location header","204 No Content","302 Found"], a:1, w:"201 says something was created and where to find it."},
+{q:"Why are records a good fit for request and response bodies?", o:["They're faster over the network","Their components map directly to JSON fields in both directions, and they're immutable","Spring requires them","They can't be null"], a:1, w:"Jackson reads components to write JSON and calls the constructor to read it."},
+{q:"What does Spring Boot add on top of the Spring Framework?", o:["Nothing","Starters with compatible libraries and auto-configuration with sensible defaults, including an embedded server","A new language","A database"], a:1, w:"That's why the whole service is two small classes."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>The best score, or 404
+
+Add `GET /scores/{game}/best`, which returns the single highest score for a game, or 404 Not Found if the game has no scores. Use `ResponseEntity.of(Optional)`.
+
+<details>
+<summary>Show a solution</summary>
+
+Add to `ScoreController`:
+
+```java
+    @GetMapping("/{game}/best")
+    public ResponseEntity<Score> best(@PathVariable String game) {
+        Optional<Score> best = scores.stream()
+                .filter(s -> s.game().equals(game))
+                .max(Comparator.comparingInt(Score::points));
+        return ResponseEntity.of(best);                     // 200 with the score, or 404 if there is none
+    }
+```
+
+```shell
+$ curl localhost:8080/scores/tetris/best
+{"game":"tetris","player":"mina","points":12000}
+$ curl -i localhost:8080/scores/chess/best
+HTTP/1.1 404
+```
+
+`ResponseEntity.of` turns an empty `Optional` into a 404 and a present one into a 200 with the value as its body, which is exactly the meaning a client expects from a "get one thing" route.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Query parameters in the tiny router
+
+Extend program 1 so the router also reads the query string (`?limit=1`), passes it to every handler as a `Map<String, String>`, and make `top` return the best `limit` scores, 3 by default.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Router with query parameters">
+
+```java
+import java.lang.annotation.*;
+import java.lang.reflect.*;
+import java.util.*;
+
+public class Main {
+    @Retention(RetentionPolicy.RUNTIME) @Target(ElementType.METHOD)
+    @interface Get { String value(); }
+
+    // a "controller": methods marked with the path they answer
+    static class ScoreController {
+        Map<String, List<Integer>> scores = new TreeMap<>(Map.of("asteroids", List.of(5200, 7450), "tetris", List.of(12000)));
+
+        @Get("/scores")
+        String all(Map<String, String> query) { return scores.toString(); }
+
+        @Get("/scores/{game}/top")
+        String top(String game, Map<String, String> query) {
+            int limit = Integer.parseInt(query.getOrDefault("limit", "3"));     // like @RequestParam(defaultValue = "3")
+            return scores.getOrDefault(game, List.of()).stream().sorted(Comparator.reverseOrder()).limit(limit).toList().toString();
+        }
+    }
+
+    // the "framework": finds the annotated methods once, then matches each request path against them
+    record Route(String[] parts, Method method) {}
+
+    static List<Route> routes(Class<?> type) {
+        List<Route> found = new ArrayList<>();
+        for (Method m : type.getDeclaredMethods())
+            if (m.isAnnotationPresent(Get.class)) found.add(new Route(m.getAnnotation(Get.class).value().split("/"), m));
+        return found;
+    }
+
+    static Map<String, String> query(String text) {
+        Map<String, String> q = new HashMap<>();
+        if (text != null)
+            for (String pair : text.split("&")) {
+                String[] kv = pair.split("=", 2);
+                q.put(kv[0], kv.length > 1 ? kv[1] : "");
+            }
+        return q;
+    }
+
+    static String handle(Object controller, List<Route> routes, String url) throws Exception {
+        String path = url.contains("?") ? url.substring(0, url.indexOf('?')) : url;
+        Map<String, String> q = query(url.contains("?") ? url.substring(url.indexOf('?') + 1) : null);
+        String[] given = path.split("/");
+        for (Route r : routes) {
+            if (r.parts().length != given.length) continue;
+            List<Object> pathVariables = new ArrayList<>();
+            boolean match = true;
+            for (int i = 0; i < given.length && match; i++) {
+                if (r.parts()[i].startsWith("{")) pathVariables.add(given[i]);     // {game} matches anything
+                else match = r.parts()[i].equals(given[i]);
+            }
+            if (match) {
+                pathVariables.add(q);                                            // the query parameters come last
+                return "200 " + r.method().invoke(controller, pathVariables.toArray());
+            }
+        }
+        return "404 no route for " + path;
+    }
+
+    public static void main(String[] args) throws Exception {
+        ScoreController controller = new ScoreController();
+        List<Route> table = routes(ScoreController.class);
+        for (String path : List.of("/scores/asteroids/top", "/scores/asteroids/top?limit=1", "/scores?sort=name"))
+            System.out.println("GET " + path + " -> " + handle(controller, table, path));
+    }
+}
+```
+
+```text
+GET /scores/asteroids/top -> 200 [7450, 5200]
+GET /scores/asteroids/top?limit=1 -> 200 [7450]
+GET /scores?sort=name -> 200 {asteroids=[5200, 7450], tetris=[12000]}
+```
+
+</Run>
+
+The path and the query string are separated at the first `?`, and the query is split into `name=value` pairs at each `&`. A real framework also decodes `%20` and similar escapes (`URLDecoder.decode` does it) and converts each value to the parameter's type, which is how Spring turns `limit=1` into an `int`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Escaping strings in JSON
+
+Program 2 breaks if a player's name contains a quote or a line break. Add a `quote` method that escapes `"`, backslash, newline and tab, writes other control characters as `\uXXXX`, and write `null` for a missing value.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="JSON escaping">
+
+```java
+import java.lang.reflect.RecordComponent;
+import java.util.*;
+
+public class Main {
+    record Score(String game, String player, int points) {}
+
+    static String quote(String s) {
+        StringBuilder out = new StringBuilder("\"");
+        for (char ch : s.toCharArray()) {
+            switch (ch) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (ch < 0x20) out.append(String.format("\\u%04x", (int) ch));
+                    else out.append(ch);
+                }
+            }
+        }
+        return out.append('"').toString();
+    }
+
+    // what a JSON library such as Jackson does for a record: read each component by reflection
+    static String toJson(Object value) throws Exception {
+        if (value == null) return "null";
+        if (value instanceof String s) return quote(s);
+        if (value instanceof Number || value instanceof Boolean) return value.toString();
+        if (value instanceof List<?> list) {
+            List<String> items = new ArrayList<>();
+            for (Object item : list) items.add(toJson(item));
+            return "[" + String.join(",", items) + "]";
+        }
+        if (value.getClass().isRecord()) {
+            List<String> fields = new ArrayList<>();
+            for (RecordComponent c : value.getClass().getRecordComponents())
+                fields.add("\"" + c.getName() + "\":" + toJson(c.getAccessor().invoke(value)));
+            return "{" + String.join(",", fields) + "}";
+        }
+        throw new IllegalArgumentException("can't write " + value.getClass());
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println(toJson(new Score("tetris", "mina \"the wall\"", 12_000)));
+        System.out.println(toJson(new Score("notes", "line one\nline two\\end", 0)));
+        System.out.println(toJson(new Score("chess", null, 1)));
+    }
+}
+```
+
+```text
+{"game":"tetris","player":"mina \"the wall\"","points":12000}
+{"game":"notes","player":"line one\nline two\\end","points":0}
+{"game":"chess","player":null,"points":1}
+```
+
+</Run>
+
+Without escaping, a name like `mina "the wall"` would end the JSON string early and break every client that reads the response, or worse, let someone inject fields of their own. This is one of many details a real JSON library gets right, which is why nobody writes their own for production.
+
+</details>
+</div>
