@@ -5,6 +5,9 @@ track: u
 module: u3
 meta: about 65 minutes · 5 programs · scores in a real database · 5-question quiz · 3 exercises
 lede: "A list in memory forgets everything when the program stops. JPA maps Java classes to database tables, and Spring Data writes the code that saves and finds them, often from nothing more than a method's name. You'll see what an object-relational mapper does by writing a small one, meet entities, repositories, relationships and transactions, find and fix the N+1 query problem in real SQL logs, and check incoming data with Bean Validation. The project stores the high scores in an H2 database that survives restarts."
+next:
+  href: lessons/spring-testing-security/
+  label: "Next: Spring Boot: testing, errors and security"
 ---
 import Fig from '../../components/Fig.astro';
 import Run from '../../components/Run.astro';
@@ -627,7 +630,7 @@ long countByPointsGreaterThan(int points);
 List<ScoreEntry> findTop10ByGameOrderByCreatedAtDesc(String game);
 ```
 
-`PlayerName` follows the `player` relationship to the `name` property, so Spring Data joins the two tables for you. Return types matter too: `boolean` for `exists`, `long` for `count`, a `List` or `Optional` for `find`. A misspelt property such as `findByPlayerNmae` stops the application at start-up with a message naming the property it couldn't find, so mistakes show up at once.
+`PlayerName` follows the `player` relationship to the `name` property, so Spring Data joins the two tables for you. Return types matter too: `boolean` for `exists`, `long` for `count`, a `List` or `Optional` for `find`. A misspelt property such as `findByPlayerNmaeOrderByPointsDesc` stops the application at start-up with "No property 'nmae' found for type 'Player'", so mistakes show up at once.
 
 </details>
 </div>

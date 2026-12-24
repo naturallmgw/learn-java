@@ -1,0 +1,737 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Spring Boot: testing, errors and security"
+track: u
+module: u4
+meta: about 65 minutes · 3 programs · a locked-down, fully tested API · 5-question quiz · 3 exercises
+lede: "An API on the internet needs three more things: clear error messages, a guard at the door, and tests that prove both work. You'll hash passwords the way real systems do, see why a signed token can't be forged, write a tiny version of Spring Security's rules, then turn errors into standard problem details with @RestControllerAdvice, lock the high-score API so only players can post and only admins can delete, and test every endpoint with MockMvc."
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>A guard at the door, a clear answer at every step
+
+<Fig name="u4-security" wide caption="Spring Security's filters run before any controller: first they work out who is asking (authentication), then whether that person may do this (authorization). A request that gets through is validated, handled, and answered with JSON, or with a standard problem document when something went wrong." />
+
+Three ideas carry this lesson:
+
+1. **Authentication, then authorization.** 401 means "I don't know who you are"; 403 means "I know who you are, and you may not". Rules are written per HTTP method and path, and anything not mentioned should be refused.
+2. **Never store passwords, only slow salted hashes.** If the user table leaks, a hash made with bcrypt or PBKDF2 can't be reversed, and each guess costs enough time that trying millions is impractical.
+3. **Errors are part of the API.** A client should get the same well-formed answer for every kind of failure: a status code, a title, a human-readable detail, and the fields that were wrong. Tests check these answers as carefully as the happy path.
+
+## <span class="sec-tag">The theory</span>Errors, security and tests in Spring
+
+### Problem details
+
+**RFC 9457** defines a standard JSON body for errors, served as `application/problem+json`, with `type`, `title`, `status`, `detail` and `instance`, plus any extra fields you add. Spring's `ProblemDetail` class builds one. A class marked `@RestControllerAdvice` holds `@ExceptionHandler` methods that apply to every controller, so each kind of exception is turned into a response in one place, and controllers just throw.
+
+### Spring Security
+
+Adding `spring-boot-starter-security` locks everything by default (with a generated password printed at start-up). You then declare a `SecurityFilterChain` bean that says which requests need what:
+
+| Piece | What it does |
+|---|---|
+| `authorizeHttpRequests` | rules by method and path: `permitAll()`, `authenticated()`, `hasRole("ADMIN")`, `denyAll()` |
+| `httpBasic()` | accept a name and password in the `Authorization` header on every request |
+| `oauth2ResourceServer().jwt()` | accept signed tokens (JWTs) from an identity provider instead |
+| `UserDetailsService` | where users and their roles come from: memory for learning, a database or a provider for real |
+| `PasswordEncoder` | hashes and checks passwords; the default delegating encoder uses bcrypt |
+| `csrf` | protection for browser sessions with cookies; a stateless token API can turn it off |
+
+Rules are checked in order, and the first match decides, so specific rules go before general ones and the last rule should refuse whatever is left.
+
+### Tokens
+
+Real APIs rarely ask for a password on every call. A user signs in once, often through an identity provider such as Keycloak, Auth0, Okta, Google or Microsoft, and receives a short-lived **token**. A **JSON Web Token (JWT)** carries claims such as the user and their roles, signed by the issuer so it can't be changed, and expires after minutes. Its contents are only encoded, not encrypted: never put secrets in one. Basic authentication and tokens are both only safe over HTTPS.
+
+### Testing a Spring app
+
+| Annotation | Starts | Use for |
+|---|---|---|
+| `@SpringBootTest` with `@AutoConfigureMockMvc` | the whole application, without a real server | testing endpoints end to end, security included |
+| `@WebMvcTest(ScoreController.class)` | only the web layer; other beans must be mocked | fast controller tests |
+| `@DataJpaTest` | only JPA and an in-memory database | repository queries |
+| `@WithMockUser(roles = "ADMIN")` | runs a test as a pretend signed-in user | authorization rules |
+
+**MockMvc** sends requests straight into Spring's request handling and lets you check status, headers and JSON (with `jsonPath`), in milliseconds and with no network. Spring caches the application context between test classes, so the second test class starts almost instantly.
+
+<Callout kind="cs">
+Spring Security plays the part of ASP.NET Core's authentication and authorization middleware: <code>hasRole("ADMIN")</code> is <code>[Authorize(Roles = "Admin")]</code>, <code>permitAll()</code> is <code>[AllowAnonymous]</code>, and <code>ProblemDetail</code> is the same RFC as ASP.NET Core's <code>ProblemDetails</code>. MockMvc is like <code>WebApplicationFactory</code> with an in-memory test server.
+</Callout>
+
+## <span class="sec-tag">The code</span>The ideas without the framework
+
+Password hashing with the JDK's own PBKDF2. Each password gets a random salt, so two people with the same password get different stored values, and the hash is run 210,000 times so that each guess is slow:
+
+<Run title="1. Hashing passwords properly">
+
+```java
+import java.security.SecureRandom;
+import java.security.spec.KeySpec;
+import java.util.*;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
+public class Main {
+    static final int ITERATIONS = 210_000;                       // deliberately slow: that's the point
+
+    static String hash(String password) throws Exception {
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);                      // a new random salt for every password
+        return ITERATIONS + ":" + b64(salt) + ":" + b64(derive(password, salt, ITERATIONS));
+    }
+
+    static boolean matches(String password, String stored) throws Exception {
+        String[] parts = stored.split(":");
+        byte[] salt = Base64.getDecoder().decode(parts[1]);
+        byte[] expected = Base64.getDecoder().decode(parts[2]);
+        byte[] actual = derive(password, salt, Integer.parseInt(parts[0]));
+        return java.security.MessageDigest.isEqual(expected, actual);   // takes the same time whatever differs
+    }
+
+    static byte[] derive(String password, byte[] salt, int iterations) throws Exception {
+        KeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, 256);
+        return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+    }
+
+    static String b64(byte[] b) { return Base64.getEncoder().withoutPadding().encodeToString(b); }
+
+    public static void main(String[] args) throws Exception {
+        String a = hash("correct-horse-battery");
+        String b = hash("correct-horse-battery");
+        System.out.println("stored form: iterations:salt:hash, " + a.length() + " characters");
+        System.out.println("same password, different stored values: " + !a.equals(b));
+        System.out.println("right password matches: " + matches("correct-horse-battery", a));
+        System.out.println("wrong password matches: " + matches("correct-horse-batter", a));
+
+        long t0 = System.nanoTime();
+        matches("guess", a);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        System.out.println("one guess takes over 20 ms: " + (ms > 20) + " (a million guesses: hours, not seconds)");
+    }
+}
+```
+
+```text
+stored form: iterations:salt:hash, 73 characters
+same password, different stored values: true
+right password matches: true
+wrong password matches: false
+one guess takes over 20 ms: true (a million guesses: hours, not seconds)
+```
+
+</Run>
+
+The stored string carries everything needed to check a password later (the iteration count, the salt and the hash), but not the password. Comparing with `MessageDigest.isEqual` takes the same time however many bytes match, so an attacker can't learn the hash by timing. Spring's bcrypt encoder works the same way, with the algorithm's name at the front of the stored value so it can be upgraded later.
+
+A signed token. The server signs the header and payload with a key only it knows; anyone can read the payload, but nobody can change it without the signature breaking:
+
+<Run title="2. A signed token, and a forgery">
+
+```java
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class Main {
+    static final byte[] SERVER_KEY = "a-long-random-secret-only-the-server-knows".getBytes(StandardCharsets.UTF_8);
+
+    static String b64(byte[] b) { return Base64.getUrlEncoder().withoutPadding().encodeToString(b); }
+
+    static String sign(String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(SERVER_KEY, "HmacSHA256"));
+        return b64(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    // the shape of a JSON Web Token: header.payload.signature, each part base64url-encoded
+    static String issue(String user, String roles) throws Exception {
+        String header = b64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = b64(("{\"sub\":\"" + user + "\",\"roles\":\"" + roles + "\"}").getBytes(StandardCharsets.UTF_8));
+        return header + "." + payload + "." + sign(header + "." + payload);
+    }
+
+    static String check(String token) throws Exception {
+        String[] parts = token.split("\\.");
+        if (parts.length != 3 || !sign(parts[0] + "." + parts[1]).equals(parts[2])) return "rejected: bad signature";
+        return "accepted: " + new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] args) throws Exception {
+        String token = issue("ana", "PLAYER");
+        System.out.println("token has 3 parts: " + (token.split("\\.").length == 3));
+        System.out.println(check(token));
+
+        // someone edits the payload to claim ADMIN, but can't make a matching signature without the key
+        String[] p = token.split("\\.");
+        String forged = p[0] + "." + b64("{\"sub\":\"ana\",\"roles\":\"ADMIN\"}".getBytes(StandardCharsets.UTF_8)) + "." + p[2];
+        System.out.println(check(forged));
+
+        // the payload is only encoded, not encrypted: anyone can read it
+        System.out.println("anyone can read the payload: " + new String(Base64.getUrlDecoder().decode(p[1]), StandardCharsets.UTF_8));
+
+        // and basic auth is just the name and password, encoded: only safe over HTTPS
+        String basic = Base64.getEncoder().encodeToString("ana:correct-horse-battery".getBytes(StandardCharsets.UTF_8));
+        System.out.println("Authorization: Basic " + basic);
+        System.out.println("decoded: " + new String(Base64.getDecoder().decode(basic), StandardCharsets.UTF_8));
+    }
+}
+```
+
+```text
+token has 3 parts: true
+accepted: {"sub":"ana","roles":"PLAYER"}
+rejected: bad signature
+anyone can read the payload: {"sub":"ana","roles":"PLAYER"}
+Authorization: Basic YW5hOmNvcnJlY3QtaG9yc2UtYmF0dGVyeQ==
+decoded: ana:correct-horse-battery
+```
+
+</Run>
+
+The forged token claims ADMIN, but its signature was made for the original payload, so the check fails. The last lines show why Basic authentication must only travel over HTTPS: the password is merely Base64-encoded, which anyone can decode.
+
+Spring Security's rules, in miniature: the first rule that matches the method and path decides, and the answer depends on whether anyone is signed in:
+
+<Run title="3. Rules in order">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a security rule: an HTTP method, a path pattern, and who may pass
+    record Rule(String method, String pattern, String needs) {
+        boolean matches(String m, String path) {
+            if (!method.equals("*") && !method.equals(m)) return false;
+            if (pattern.endsWith("/**")) return path.startsWith(pattern.substring(0, pattern.length() - 3));
+            return pattern.equals(path);
+        }
+    }
+
+    record User(String name, Set<String> roles) {}
+
+    // like Spring Security's authorizeHttpRequests: the first matching rule decides
+    static final List<Rule> RULES = List.of(
+            new Rule("GET", "/scores/**", "anyone"),
+            new Rule("POST", "/scores", "PLAYER"),
+            new Rule("DELETE", "/scores/**", "ADMIN"),
+            new Rule("*", "/**", "nobody"));
+
+    static int decide(String method, String path, User user) {
+        for (Rule r : RULES) {
+            if (!r.matches(method, path)) continue;
+            if (r.needs().equals("anyone")) return 200;
+            if (user == null) return 401;                          // not signed in: who are you?
+            if (r.needs().equals("nobody") || !user.roles().contains(r.needs())) return 403;   // signed in, not allowed
+            return 200;
+        }
+        return 403;
+    }
+
+    public static void main(String[] args) {
+        User ana = new User("ana", Set.of("PLAYER"));
+        User admin = new User("admin", Set.of("PLAYER", "ADMIN"));
+        Object[][] requests = {
+                {"GET", "/scores/asteroids/top", null}, {"POST", "/scores", null}, {"POST", "/scores", ana},
+                {"DELETE", "/scores/1", ana}, {"DELETE", "/scores/1", admin}, {"GET", "/players", admin}};
+        for (Object[] r : requests) {
+            User u = (User) r[2];
+            System.out.printf("%-6s %-22s as %-9s -> %d%n", r[0], r[1], u == null ? "nobody" : u.name(), decide((String) r[0], (String) r[1], u));
+        }
+    }
+}
+```
+
+```text
+GET    /scores/asteroids/top  as nobody    -> 200
+POST   /scores                as nobody    -> 401
+POST   /scores                as ana       -> 200
+DELETE /scores/1              as ana       -> 403
+DELETE /scores/1              as admin     -> 200
+GET    /players               as admin     -> 403
+```
+
+</Run>
+
+Nobody posting gets 401: the server can't decide until it knows who's asking. Ana deleting gets 403: she's known, and not allowed. `/players` isn't a route anyone thought about, so the catch-all rule refuses it, which is far safer than allowing whatever was forgotten.
+
+## <span class="sec-tag">The project</span>Lock down the API and test every endpoint
+
+The service from the data lesson gains error handling, security, a `DELETE` route, and a test suite. In `pom.xml`, two more dependencies:
+
+```xml
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-security</artifactId>
+</dependency>
+<dependency>
+  <groupId>org.springframework.boot</groupId>
+  <artifactId>spring-boot-starter-security-test</artifactId>
+  <scope>test</scope>
+</dependency>
+```
+
+### Errors as problem details
+
+```java
+package com.example.scores;
+
+import java.util.Map;
+import java.util.TreeMap;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ProblemDetail;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+@RestControllerAdvice                          // applies to every controller
+public class ApiErrors {
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ProblemDetail invalid(MethodArgumentNotValidException e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "The score has invalid fields.");
+        problem.setTitle("Invalid score");
+        Map<String, String> fields = new TreeMap<>();
+        e.getBindingResult().getFieldErrors().forEach(f -> fields.put(f.getField(), f.getDefaultMessage()));
+        problem.setProperty("fields", fields);
+        return problem;
+    }
+
+    @ExceptionHandler(ScoreNotFound.class)
+    public ProblemDetail notFound(ScoreNotFound e) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        problem.setTitle("No such score");
+        return problem;
+    }
+}
+```
+
+```java
+package com.example.scores;
+
+public class ScoreNotFound extends RuntimeException {
+    public ScoreNotFound(long id) { super("There is no score with id " + id + "."); }
+}
+```
+
+The service throws `ScoreNotFound` when asked to delete a missing score; the controller's new route is:
+
+```java
+@DeleteMapping("/{id}")
+public ResponseEntity<Void> delete(@PathVariable long id) {
+    service.delete(id);
+    return ResponseEntity.noContent().build();
+}
+```
+
+### Security
+
+```java
+package com.example.scores;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.Customizer;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.userdetails.User;
+import org.springframework.security.core.userdetails.UserDetailsService;
+import org.springframework.security.crypto.factory.PasswordEncoderFactories;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.provisioning.InMemoryUserDetailsManager;
+import org.springframework.security.web.SecurityFilterChain;
+
+@Configuration
+public class SecurityConfig {
+
+    @Bean
+    SecurityFilterChain api(HttpSecurity http) throws Exception {
+        return http
+                .authorizeHttpRequests(rules -> rules
+                        .requestMatchers(HttpMethod.GET, "/scores/**").permitAll()          // anyone can read
+                        .requestMatchers(HttpMethod.POST, "/scores").hasRole("PLAYER")      // players submit
+                        .requestMatchers(HttpMethod.DELETE, "/scores/**").hasRole("ADMIN")  // admins remove
+                        .anyRequest().denyAll())
+                .httpBasic(Customizer.withDefaults())
+                .csrf(csrf -> csrf.disable())          // no browser sessions or cookies: nothing for CSRF to abuse
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .build();
+    }
+
+    @Bean
+    PasswordEncoder passwordEncoder() {
+        return PasswordEncoderFactories.createDelegatingPasswordEncoder();          // bcrypt by default
+    }
+
+    @Bean
+    UserDetailsService users(PasswordEncoder encoder) {   // for learning only: real apps keep users in a database
+        return new InMemoryUserDetailsManager(
+                User.withUsername("ana").password(encoder.encode("correct-horse-battery")).roles("PLAYER").build(),
+                User.withUsername("admin").password(encoder.encode("staple-moon-lamp")).roles("PLAYER", "ADMIN").build());
+    }
+}
+```
+
+The two users live in memory with their passwords hashed at start-up. That's fine for learning; a real service reads users from a database, or accepts tokens from an identity provider and keeps no passwords at all.
+
+### Try it with curl
+
+```shell
+$ curl -i -X POST localhost:8080/scores -H 'Content-Type: application/json' -d '{"game":"asteroids","player":"ana","points":5200}'
+HTTP/1.1 401
+WWW-Authenticate: Basic realm="Realm", charset="UTF-8"
+
+$ curl -i -u ana:correct-horse-battery -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"asteroids","player":"ana","points":5200}'
+HTTP/1.1 201
+{"id":1,"game":"asteroids","player":"ana","points":5200}
+
+$ curl -u ana:correct-horse-battery -X POST localhost:8080/scores -H 'Content-Type: application/json' \
+       -d '{"game":"","player":"Ana Smith","points":-3}'
+{"detail":"The score has invalid fields.","status":400,"title":"Invalid score","fields":{"game":"must not be blank","player":"must be 2 to 20 lowercase letters, digits or _","points":"must be greater than or equal to 0"}}
+
+$ curl -i -u ana:correct-horse-battery -X DELETE localhost:8080/scores/1
+HTTP/1.1 403
+$ curl -i -u admin:staple-moon-lamp -X DELETE localhost:8080/scores/1
+HTTP/1.1 204
+$ curl -u admin:staple-moon-lamp -X DELETE localhost:8080/scores/1
+{"detail":"There is no score with id 1.","status":404,"title":"No such score"}
+$ curl -i localhost:8080/players
+HTTP/1.1 401
+```
+
+Every outcome in the picture appears: 401 with a `WWW-Authenticate` header telling the client how to sign in, 201, a 400 that lists every bad field, 403, 204, and a 404 problem. `/players` was never given a rule, so the catch-all refuses it.
+
+### Tests for every endpoint
+
+The tests use their own in-memory database, from `src/test/resources/application.properties`:
+
+```properties
+spring.datasource.url=jdbc:h2:mem:test
+spring.jpa.hibernate.ddl-auto=create-drop
+spring.jpa.open-in-view=false
+```
+
+`src/test/java/com/example/scores/ScoreApiTest.java`:
+
+```java
+package com.example.scores;
+
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.security.test.context.support.WithMockUser;
+import org.springframework.test.web.servlet.MockMvc;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class ScoreApiTest {
+    @Autowired MockMvc mvc;
+
+    static final String SCORE = """
+            {"game":"asteroids","player":"ana","points":5200}""";
+
+    @Test
+    void anyoneCanReadTheTopList() throws Exception {
+        mvc.perform(get("/scores/asteroids/top"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON));
+    }
+
+    @Test
+    void postingWithoutSigningInIsRefused() throws Exception {
+        mvc.perform(post("/scores").contentType(MediaType.APPLICATION_JSON).content(SCORE))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void aWrongPasswordIsRefused() throws Exception {
+        mvc.perform(post("/scores").with(httpBasic("ana", "guess")).contentType(MediaType.APPLICATION_JSON).content(SCORE))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test
+    void aPlayerCanPostAScore() throws Exception {
+        mvc.perform(post("/scores").with(httpBasic("ana", "correct-horse-battery"))
+                        .contentType(MediaType.APPLICATION_JSON).content(SCORE))
+                .andExpect(status().isCreated())
+                .andExpect(header().string("Location", "/scores/asteroids/top"))
+                .andExpect(jsonPath("$.player").value("ana"))
+                .andExpect(jsonPath("$.points").value(5200));
+    }
+
+    @Test
+    @WithMockUser(roles = "PLAYER")
+    void invalidFieldsComeBackAsProblemDetails() throws Exception {
+        mvc.perform(post("/scores").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"game":"","player":"Ana Smith","points":-3}"""))
+                .andExpect(status().isBadRequest())
+                .andExpect(content().contentType(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.title").value("Invalid score"))
+                .andExpect(jsonPath("$.fields.game").value("must not be blank"))
+                .andExpect(jsonPath("$.fields.points").value("must be greater than or equal to 0"));
+    }
+
+    @Test
+    @WithMockUser(roles = "PLAYER")
+    void playersCannotDeleteScores() throws Exception {
+        mvc.perform(delete("/scores/1")).andExpect(status().isForbidden());
+    }
+
+    @Test
+    @WithMockUser(roles = {"PLAYER", "ADMIN"})
+    void deletingAMissingScoreIsANotFoundProblem() throws Exception {
+        mvc.perform(delete("/scores/999"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.detail").value("There is no score with id 999."));
+    }
+}
+```
+
+```shell
+$ mvn test
+...
+[INFO] Running com.example.scores.ScoreApiTest
+...
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.287 s -- in com.example.scores.ScoreApiTest
+[INFO]
+[INFO] Results:
+[INFO]
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0
+[INFO]
+[INFO] BUILD SUCCESS
+```
+
+Two tests sign in with real names and passwords through `httpBasic(...)`, which checks the whole chain including password hashing; the others use `@WithMockUser` to skip straight to the role being tested. Most of the 4 seconds is starting Spring once; the seven requests themselves take milliseconds. The suite now proves the rules: change `hasRole("ADMIN")` to `authenticated()` by mistake and `playersCannotDeleteScores` fails at once.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"A signed-in player tries an admin-only route. Which status?", o:["401 Unauthorized","403 Forbidden","404 Not Found","500"], a:1, w:"401 means not signed in; 403 means signed in but not allowed."},
+{q:"Why hash passwords with a random salt and many iterations?", o:["To save space","So equal passwords store differently, nothing can be reversed, and each guess is slow","To make sign-in faster","Because the database requires it"], a:1, w:"A leaked table then gives attackers almost nothing."},
+{q:"What does the signature in a JWT protect?", o:["The payload's secrecy","The payload from being changed without the server's key","The password","The HTTPS connection"], a:1, w:"Anyone can read a JWT's payload; only the key holder can make a valid signature."},
+{q:"Where do @ExceptionHandler methods in a @RestControllerAdvice class apply?", o:["Only to that class","To every controller","Only to tests","Only to security errors"], a:1, w:"One place turns each kind of exception into a response."},
+{q:"What does @WithMockUser(roles = \"PLAYER\") do in a test?", o:["Creates a user in the database","Runs the test as if a user with that role were signed in","Disables security","Mocks the controller"], a:1, w:"It tests authorization without going through a real sign-in."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>An admin area
+
+Add a rule to program 3 so that `GET /admin/**` needs the ADMIN role, and check it for nobody, a player and an admin. What happens to `POST /admin/stats`, and why is that right?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Admin rule">
+
+```java
+import java.util.*;
+
+public class Main {
+    // a security rule: an HTTP method, a path pattern, and who may pass
+    record Rule(String method, String pattern, String needs) {
+        boolean matches(String m, String path) {
+            if (!method.equals("*") && !method.equals(m)) return false;
+            if (pattern.endsWith("/**")) return path.startsWith(pattern.substring(0, pattern.length() - 3));
+            return pattern.equals(path);
+        }
+    }
+
+    record User(String name, Set<String> roles) {}
+
+    // like Spring Security's authorizeHttpRequests: the first matching rule decides
+    static final List<Rule> RULES = List.of(
+            new Rule("GET", "/scores/**", "anyone"),
+            new Rule("POST", "/scores", "PLAYER"),
+            new Rule("DELETE", "/scores/**", "ADMIN"),
+            new Rule("GET", "/admin/**", "ADMIN"),
+            new Rule("*", "/**", "nobody"));
+
+    static int decide(String method, String path, User user) {
+        for (Rule r : RULES) {
+            if (!r.matches(method, path)) continue;
+            if (r.needs().equals("anyone")) return 200;
+            if (user == null) return 401;                          // not signed in: who are you?
+            if (r.needs().equals("nobody") || !user.roles().contains(r.needs())) return 403;   // signed in, not allowed
+            return 200;
+        }
+        return 403;
+    }
+
+    public static void main(String[] args) {
+        User ana = new User("ana", Set.of("PLAYER"));
+        User admin = new User("admin", Set.of("PLAYER", "ADMIN"));
+        Object[][] requests = {
+                {"GET", "/admin/stats", null}, {"GET", "/admin/stats", ana}, {"GET", "/admin/stats", admin},
+                {"POST", "/admin/stats", admin}};
+        for (Object[] r : requests) {
+            User u = (User) r[2];
+            System.out.printf("%-6s %-22s as %-9s -> %d%n", r[0], r[1], u == null ? "nobody" : u.name(), decide((String) r[0], (String) r[1], u));
+        }
+    }
+}
+```
+
+```text
+GET    /admin/stats           as nobody    -> 401
+GET    /admin/stats           as ana       -> 403
+GET    /admin/stats           as admin     -> 200
+POST   /admin/stats           as admin     -> 403
+```
+
+</Run>
+
+The new rule sits before the catch-all, so it gets a chance to match. `POST /admin/stats` matches no specific rule and falls through to `denyAll`, which refuses even an admin: nobody wrote a route for it, so nobody should be able to call it. In Spring the rule is one more line: `.requestMatchers(HttpMethod.GET, "/admin/**").hasRole("ADMIN")`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Tokens that expire
+
+Add an `exp` claim (seconds since 1970) to the token from program 2, and reject tokens that have expired. Use a fixed "now" so the program gives the same result every run.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Expiring tokens">
+
+```java
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
+public class Main {
+    static final byte[] SERVER_KEY = "a-long-random-secret-only-the-server-knows".getBytes(StandardCharsets.UTF_8);
+
+    static String b64(byte[] b) { return Base64.getUrlEncoder().withoutPadding().encodeToString(b); }
+
+    static String sign(String data) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(SERVER_KEY, "HmacSHA256"));
+        return b64(mac.doFinal(data.getBytes(StandardCharsets.UTF_8)));
+    }
+
+    // the shape of a JSON Web Token: header.payload.signature, each part base64url-encoded
+    static String issue(String user, String roles, long expiresAtSecond) throws Exception {
+        String header = b64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String payload = b64(("{\"sub\":\"" + user + "\",\"roles\":\"" + roles + "\",\"exp\":" + expiresAtSecond + "}").getBytes(StandardCharsets.UTF_8));
+        return header + "." + payload + "." + sign(header + "." + payload);
+    }
+
+    static String check(String token, long nowSecond) throws Exception {
+        String[] parts = token.split("\\.");
+        if (parts.length != 3 || !sign(parts[0] + "." + parts[1]).equals(parts[2])) return "rejected: bad signature";
+        String payload = new String(Base64.getUrlDecoder().decode(parts[1]), StandardCharsets.UTF_8);
+        java.util.regex.Matcher exp = java.util.regex.Pattern.compile("\"exp\":(\\d+)").matcher(payload);
+        if (!exp.find()) return "rejected: no expiry";
+        if (nowSecond >= Long.parseLong(exp.group(1))) return "rejected: expired";
+        return "accepted: " + payload;
+    }
+
+    public static void main(String[] args) throws Exception {
+        long issuedAt = 1_800_000_000L;                                  // a fixed "now", in seconds, so the run repeats
+        String token = issue("ana", "PLAYER", issuedAt + 15 * 60);       // valid for 15 minutes
+        System.out.println("at issue:          " + check(token, issuedAt));
+        System.out.println("14 minutes later:  " + check(token, issuedAt + 14 * 60));
+        System.out.println("15 minutes later:  " + check(token, issuedAt + 15 * 60));
+        String noExpiry = issue("ana", "PLAYER", 0).replaceFirst("\\.[^.]*\\.", ".");    // broken on purpose
+        System.out.println("a mangled token:   " + check(noExpiry, issuedAt));
+    }
+}
+```
+
+```text
+at issue:          accepted: {"sub":"ana","roles":"PLAYER","exp":1800000900}
+14 minutes later:  accepted: {"sub":"ana","roles":"PLAYER","exp":1800000900}
+15 minutes later:  rejected: expired
+a mangled token:   rejected: bad signature
+```
+
+</Run>
+
+The signature check comes first: an expiry date can only be trusted once you know nobody changed it. Short lifetimes limit the damage if a token is stolen, which is why access tokens usually last minutes and are renewed with a separate refresh token. Passing the time in, as the testing lesson did with `Clock`, keeps the test repeatable.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Test the admin's delete
+
+Write a MockMvc test that signs in as Ana and posts a score, reads its `id` from the response, deletes it as the admin, and checks that the game's top list is empty afterwards.
+
+<details>
+<summary>Show a solution</summary>
+
+`src/test/java/com/example/scores/AdminDeleteTest.java`:
+
+```java
+package com.example.scores;
+
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import com.jayway.jsonpath.JsonPath;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class AdminDeleteTest {
+    @Autowired MockMvc mvc;
+
+    @Test
+    void anAdminCanDeleteAScoreAndItIsGone() throws Exception {
+        String created = mvc.perform(post("/scores").with(httpBasic("ana", "correct-horse-battery"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"game":"pinball","player":"ana","points":800}"""))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        int id = JsonPath.read(created, "$.id");
+
+        mvc.perform(get("/scores/pinball/top")).andExpect(jsonPath("$.length()").value(1));
+
+        mvc.perform(delete("/scores/" + id).with(httpBasic("admin", "staple-moon-lamp")))
+                .andExpect(status().isNoContent());
+
+        mvc.perform(get("/scores/pinball/top")).andExpect(jsonPath("$.length()").value(0));
+    }
+}
+```
+
+```shell
+$ mvn test
+...
+[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 4.208 s -- in com.example.scores.ScoreApiTest
+[INFO] Tests run: 1, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.168 s -- in com.example.scores.AdminDeleteTest
+[INFO] Tests run: 8, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+`andReturn()` gives the raw response, and `JsonPath.read` (the library behind `jsonPath(...)`) pulls the id out of it. The test uses its own game name, `pinball`, because both test classes share the same cached application and database; tests that share state should never depend on each other's data. The second class ran in 0.17 seconds because Spring reused the context.
+
+</details>
+</div>
