@@ -1,0 +1,733 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Class loading and linking"
+track: k
+module: k3
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "The JVM doesn't load your whole program at start-up. It loads each class the first time it's needed, checks it, links it and runs its static initialisers exactly once. You'll see which class loader loads what, watch the exact moment a static block runs, tell ClassNotFoundException from NoClassDefFoundError, discover why the same class loaded twice can't be cast to itself, and write your own class loader. The project is a plugin host that loads plugins it has never seen at run time."
+next:
+  href: lessons/jit-compiler/
+  label: "Next: The JIT compiler"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Load, link, initialise
+
+<Fig name="k3-loading" wide caption="A class goes through <b>loading</b> (find its bytes, make a Class object), <b>linking</b> (verify, prepare, resolve) and <b>initialisation</b> (run its static initialisers). Loading is done by a <b>class loader</b>; loaders form a chain and each one asks its parent first." />
+
+Three ideas carry this lesson:
+
+1. **Classes load lazily.** A class is loaded when the program first needs it, and initialised (its `static` blocks run) on its first *active use*: creating an instance, calling a static method, or touching a static field that isn't a compile-time constant. A class you never use is never loaded.
+2. **A class is its name plus its loader.** Two loaders can each load a class called `Plugin`, and the JVM treats them as two unrelated types. This is how application servers run several apps side by side, and the source of some baffling errors.
+3. **Loaders delegate upwards.** Asked for a class, a loader asks its parent first and only looks itself if the parent can't find it. That's why your own `java.lang.String` can never replace the real one.
+
+## <span class="sec-tag">The theory</span>The stages, the loaders and the errors
+
+### Loading, linking, initialisation
+
+- **Loading:** a class loader finds the bytes (in a jar, a directory, the JDK's runtime image, the network or memory), and the JVM parses them into a `Class` object. Its superclass and interfaces are loaded too.
+- **Linking:**
+  - **verification** checks the bytecode is well formed and type-safe (the previous lesson);
+  - **preparation** allocates static fields and sets them to default values (0, `false`, `null`);
+  - **resolution** turns symbolic references (`java/lang/Math.min:(II)I`) into direct ones. HotSpot does this lazily, the first time each instruction runs.
+- **Initialisation:** runs the class's `<clinit>` method: the static field initialisers and `static {}` blocks, in source order. The JVM guarantees it happens **once**, even if many threads race to use the class, and that the superclass is initialised first.
+
+### What triggers initialisation
+
+| Triggers it | Doesn't trigger it |
+|---|---|
+| `new Cafe()` | declaring a variable of type `Cafe` |
+| calling a static method `Cafe.open()` | reading a compile-time constant `static final int SEATS = 40` |
+| reading or writing a non-constant static field | creating an array `new Cafe[10]` |
+| `Class.forName("Cafe")` | `Cafe.class` or `Class.forName("Cafe", false, loader)` |
+| initialising a subclass | using the class only through a subclass's static field declared in the superclass (initialises only the superclass) |
+| reflection that calls a method or constructor | |
+
+### The loader chain
+
+| Loader | Loads | `getClassLoader()` shows |
+|---|---|---|
+| bootstrap | the core module `java.base` and a few others | `null` |
+| platform | the rest of the JDK's modules, such as `java.sql` | `jdk.internal.loader.ClassLoaders$PlatformClassLoader` |
+| application (system) | your classpath and module path | `jdk.internal.loader.ClassLoaders$AppClassLoader` |
+| your own | whatever you decide: plugins, generated code, hot-reloaded classes | your class |
+
+To write a loader, extend `ClassLoader` and override `findClass(String name)`: find the bytes and call `defineClass`. The inherited `loadClass` already does the delegation: check if the class is already loaded, ask the parent, and only then call your `findClass`.
+
+### Two errors that sound alike
+
+- **`ClassNotFoundException`** is a checked exception thrown when *you* asked for a class by name (`Class.forName`, `loadClass`) and no loader found it. It's often expected and handled, as in optional plugins.
+- **`NoClassDefFoundError`** is an `Error`: a class that *was there when the code was compiled* is missing at run time, or its initialisation failed earlier. It means the deployment is broken: a jar missing from the classpath, a version mismatch, or a static initialiser that threw.
+
+A static initialiser that throws produces **`ExceptionInInitializerError`** the first time; every later attempt to use that class gets `NoClassDefFoundError`, because the class is marked as failed for the life of its loader.
+
+### Watching it happen
+
+`java -Xlog:class+load` (or the older `-verbose:class`) prints every class as it loads. Even "Hello" loads a few hundred classes, almost all from the CDS archive that the startup lesson explains:
+
+```shell
+$ java -Xlog:class+load -cp . Hello
+[0.007s][info][class,load] java.lang.Object source: shared objects file
+[0.008s][info][class,load] java.io.Serializable source: shared objects file
+[0.008s][info][class,load] java.lang.Comparable source: shared objects file
+...
+[0.017s][info][class,load] Hello source: file:/tmp/k3/
+Hello
+$ java -Xlog:class+load -cp . Hello | grep -c 'class,load'
+428
+```
+
+Classes are **unloaded** only when their loader, every class it loaded, and every object of those classes are all unreachable. Classes from the bootstrap, platform and app loaders therefore stay for the whole run.
+
+<Callout kind="cs">
+.NET loads assemblies rather than individual classes, and since .NET Core uses <code>AssemblyLoadContext</code> where Java uses class loaders. The rule that a type's identity includes where it was loaded from is the same: a type loaded into two load contexts is two different types.
+</Callout>
+
+## <span class="sec-tag">The code</span>Watching loaders and initialisers
+
+Who loaded what. Core classes show `null` because the bootstrap loader is part of the JVM and has no Java object:
+
+<Run title="1. The loader chain">
+
+```java
+import java.sql.Connection;
+import java.net.http.HttpClient;
+
+public class Main {
+    static String who(Class<?> c) {
+        ClassLoader l = c.getClassLoader();
+        return l == null ? "bootstrap" : l.getName();
+    }
+
+    public static void main(String[] args) {
+        for (Class<?> c : new Class<?>[] {String.class, java.util.List.class, Connection.class, HttpClient.class, Main.class})
+            System.out.printf("%-26s %-10s module %s%n", c.getName(), who(c), c.getModule().getName());
+
+        ClassLoader l = Main.class.getClassLoader();
+        StringBuilder chain = new StringBuilder();
+        while (l != null) { chain.append(l.getName()).append(" -> "); l = l.getParent(); }
+        System.out.println("chain: " + chain + "bootstrap");
+        System.out.println("system loader is the app loader: " + (ClassLoader.getSystemClassLoader() == Main.class.getClassLoader()));
+        System.out.println("an array's loader is its element's: " + who(Main[].class) + ", " + who(int[].class));
+    }
+}
+```
+
+```text
+java.lang.String           bootstrap  module java.base
+java.util.List             bootstrap  module java.base
+java.sql.Connection        platform   module java.sql
+java.net.http.HttpClient   platform   module java.net.http
+Main                       app        module null
+chain: app -> platform -> bootstrap
+system loader is the app loader: true
+an array's loader is its element's: app, bootstrap
+```
+
+</Run>
+
+`java.sql` and `java.net.http` aren't in `java.base`, so the platform loader handles them. Your own class comes from the `app` loader, whose parent is `platform`, whose parent is the bootstrap loader.
+
+The exact moment a static initialiser runs. Each class prints a line when it initialises:
+
+<Run title="2. When does static {} run?">
+
+```java
+public class Main {
+    static class Menu {
+        static final int ITEMS = 12;                         // compile-time constant
+        static final String NAME = "Morning menu";           // also a constant
+        static final long OPENED = System.nanoTime();        // not a constant: computed at run time
+        static { System.out.println("  [Menu initialised]"); }
+        static void show() { System.out.println("  Menu.show()"); }
+    }
+
+    static class Barista {
+        static { System.out.println("  [Barista initialised]"); }
+        Barista() { System.out.println("  new Barista()"); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("1. read constants ITEMS and NAME");
+        System.out.println("  " + Menu.ITEMS + " items, " + Menu.NAME);
+        System.out.println("2. declare a variable and make an array");
+        Barista b = null;
+        Barista[] team = new Barista[3];
+        System.out.println("  team has " + team.length + " empty seats, b is " + b);
+        System.out.println("3. Class.forName without initialising");
+        Class<?> c = Class.forName("Main$Barista", false, Main.class.getClassLoader());
+        System.out.println("  got " + c.getSimpleName());
+        System.out.println("4. read a non-constant static field");
+        System.out.println("  opened > 0: " + (Menu.OPENED > 0));
+        System.out.println("5. call a static method");
+        Menu.show();
+        System.out.println("6. new Barista() twice");
+        new Barista();
+        new Barista();
+    }
+}
+```
+
+```text
+1. read constants ITEMS and NAME
+  12 items, Morning menu
+2. declare a variable and make an array
+  team has 3 empty seats, b is null
+3. Class.forName without initialising
+  got Barista
+4. read a non-constant static field
+  [Menu initialised]
+  opened > 0: true
+5. call a static method
+  Menu.show()
+6. new Barista() twice
+  [Barista initialised]
+  new Barista()
+  new Barista()
+```
+
+</Run>
+
+Steps 1 to 3 don't initialise anything. Reading `ITEMS` and `NAME` doesn't even touch the `Menu` class: javac copies compile-time constants into the code that uses them, which is also why changing a constant in a library means recompiling the code that reads it. `Menu` initialises at step 4, the first active use, and only once: step 5 just calls the method. `Barista` was loaded at step 3 but initialised only at its first `new`.
+
+Initialisation order with inheritance: the superclass first, and only the class that declares a static field is initialised when you read it:
+
+<Run title="3. Superclasses first">
+
+```java
+public class Main {
+    static class Drink {
+        static String origin = log("Drink.origin set");
+        static { log("Drink static block"); }
+        static String log(String s) { System.out.println("  " + s); return s; }
+    }
+
+    static class Latte extends Drink {
+        static int shots = 2;
+        static { log("Latte static block"); }
+    }
+
+    static class Mocha extends Drink {
+        static { log("Mocha static block"); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("read Mocha.origin (declared in Drink):");
+        System.out.println("  = " + Mocha.origin);
+        System.out.println("read Latte.shots (declared in Latte):");
+        System.out.println("  = " + Latte.shots);
+        System.out.println("read Mocha.origin again:");
+        System.out.println("  = " + Mocha.origin);
+    }
+}
+```
+
+```text
+read Mocha.origin (declared in Drink):
+  Drink.origin set
+  Drink static block
+  = Drink.origin set
+read Latte.shots (declared in Latte):
+  Latte static block
+  = 2
+read Mocha.origin again:
+  = Drink.origin set
+```
+
+</Run>
+
+Reading `Mocha.origin` initialises only `Drink`, because that's where `origin` lives; `Mocha`'s block never runs in this program. Within one class, static initialisers run top to bottom: the field `origin` before the block that follows it.
+
+The two errors, and what a failed initialiser leaves behind:
+
+<Run title="4. ClassNotFoundException, ExceptionInInitializerError, NoClassDefFoundError">
+
+```java
+public class Main {
+    static class Config {
+        static final int PORT = Integer.parseInt(System.getProperty("cafe.port", "not-a-number"));
+        static String describe() { return "port " + PORT; }
+    }
+
+    public static void main(String[] args) {
+        try {
+            Class.forName("com.example.plugins.LoyaltyPlugin");
+        } catch (ClassNotFoundException e) {
+            System.out.println("1. " + e.getClass().getSimpleName() + ": " + e.getMessage());
+        }
+        for (int attempt = 2; attempt <= 3; attempt++) {
+            try {
+                System.out.println(Config.describe());
+            } catch (Throwable e) {
+                System.out.println(attempt + ". " + e.getClass().getSimpleName() + ": " + e.getMessage());
+                if (e.getCause() != null) System.out.println("   caused by " + e.getCause());
+            }
+        }
+    }
+}
+```
+
+```text
+1. ClassNotFoundException: com.example.plugins.LoyaltyPlugin
+2. ExceptionInInitializerError: null
+   caused by java.lang.NumberFormatException: For input string: "not-a-number"
+3. NoClassDefFoundError: Could not initialize class Main$Config
+   caused by java.lang.ExceptionInInitializerError: Exception java.lang.NumberFormatException: For input string: "not-a-number" [in thread "main"]
+```
+
+</Run>
+
+The first use of `Config` runs its initialiser, which throws `NumberFormatException`; the JVM wraps it in `ExceptionInInitializerError`. The class is now marked as failed, so the second use doesn't retry: it gets `NoClassDefFoundError` with a message pointing back at the original failure. In a server log, the first error is the one to look for.
+
+A class loader of your own, loading the same bytes twice. The two `Class` objects have the same name, but they are different types:
+
+<Run title="5. Same name, different classes">
+
+```java
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.util.Map;
+import static java.lang.constant.ConstantDescs.*;
+
+public class Main {
+    static class BytesLoader extends ClassLoader {
+        private final Map<String, byte[]> classes;
+        BytesLoader(String name, Map<String, byte[]> classes) {
+            super(name, Main.class.getClassLoader());       // parent: the app loader
+            this.classes = classes;
+        }
+        @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] b = classes.get(name);
+            if (b == null) throw new ClassNotFoundException(name);
+            System.out.println("  " + getName() + " defines " + name);
+            return defineClass(name, b, 0, b.length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        byte[] counter = ClassFile.of().build(ClassDesc.of("Counter"), cls -> cls
+                .withFlags(ClassFile.ACC_PUBLIC)
+                .withField("count", CD_int, ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC));
+
+        BytesLoader a = new BytesLoader("loader-a", Map.of("Counter", counter));
+        BytesLoader b = new BytesLoader("loader-b", Map.of("Counter", counter));
+        Class<?> ca = a.loadClass("Counter");
+        Class<?> ca2 = a.loadClass("Counter");                 // already loaded: findClass isn't called again
+        Class<?> cb = b.loadClass("Counter");
+
+        System.out.println("same name: " + ca.getName().equals(cb.getName()));
+        System.out.println("same class from one loader: " + (ca == ca2));
+        System.out.println("same class from two loaders: " + (ca == cb));
+        ca.getField("count").setInt(null, 5);
+        System.out.println("static count: a sees " + ca.getField("count").getInt(null) + ", b sees " + cb.getField("count").getInt(null));
+        System.out.println("b's Counter accepts an a-Counter? " + cb.isAssignableFrom(ca));
+        try {
+            Class.forName("Counter");
+        } catch (ClassNotFoundException e) {
+            System.out.println("the app loader can't see either: " + e.getMessage());
+        }
+    }
+}
+```
+
+```text
+  loader-a defines Counter
+  loader-b defines Counter
+same name: true
+same class from one loader: true
+same class from two loaders: false
+static count: a sees 5, b sees 0
+b's Counter accepts an a-Counter? false
+the app loader can't see either: Counter
+```
+
+</Run>
+
+Each loader has its own `Counter` with its own static fields, so setting `count` through one doesn't change the other. If one part of a program had an object of the first `Counter` and tried to cast it to the second, it would get the infamous `ClassCastException: class Counter cannot be cast to class Counter`, and the message would name the two loaders. Delegation also works only upwards: the app loader, the parent, can't see classes defined by its children.
+
+The JVM's "exactly once, thread-safe" guarantee for initialisation gives a neat idiom for lazy singletons, the **holder** class:
+
+<Run title="6. The lazy holder idiom">
+
+```java
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class Main {
+    static final AtomicInteger built = new AtomicInteger();
+
+    static class PriceList {
+        private PriceList() {
+            built.incrementAndGet();
+            System.out.println("  building the price list (expensive)");
+        }
+        private static class Holder {
+            static final PriceList INSTANCE = new PriceList();   // runs when Holder initialises
+        }
+        static PriceList get() { return Holder.INSTANCE; }
+        static String version() { return "v3"; }                  // doesn't touch Holder
+        int price(String drink) { return drink.length() * 50; }
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.out.println("version " + PriceList.version() + ", built so far: " + built.get());
+        ConcurrentHashMap<PriceList, Boolean> seen = new ConcurrentHashMap<>();
+        try (ExecutorService exec = Executors.newVirtualThreadPerTaskExecutor()) {
+            for (int i = 0; i < 500; i++) exec.submit(() -> seen.put(PriceList.get(), true));
+        }
+        System.out.println("500 threads asked; distinct instances " + seen.size() + ", built " + built.get() + " time(s)");
+        System.out.println("latte costs " + PriceList.get().price("latte"));
+    }
+}
+```
+
+```text
+version v3, built so far: 0
+  building the price list (expensive)
+500 threads asked; distinct instances 1, built 1 time(s)
+latte costs 250
+```
+
+</Run>
+
+`PriceList` itself initialises when `version()` is called, but the price list is only built when `Holder` initialises, on the first `get()`. The JVM locks class initialisation, so 500 threads racing to call `get()` still build exactly one instance, with no `synchronized` or `volatile` in sight.
+
+Resources come through class loaders too. A loader finds `.class` files and any other files on the classpath the same way:
+
+<Run title="7. Resources and the class path">
+
+```java
+import java.io.*;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+public class Main {
+    public static void main(String[] args) throws IOException {
+        URL own = Main.class.getResource("Main.class");
+        System.out.println("my own class file: " + own.getProtocol() + ": ..." + own.getPath().substring(own.getPath().lastIndexOf('/')));
+        URL str = String.class.getResource("String.class");
+        System.out.println("String's class file: " + str.getProtocol() + ":" + str.getPath());
+        System.out.println("a missing resource: " + Main.class.getResource("menu.json"));
+
+        ClassLoader loader = new ClassLoader(Main.class.getClassLoader()) {
+            @Override public InputStream getResourceAsStream(String name) {
+                if (name.equals("menu.json"))
+                    return new ByteArrayInputStream("{\"latte\": 320}".getBytes(StandardCharsets.UTF_8));
+                return super.getResourceAsStream(name);
+            }
+        };
+        try (InputStream in = loader.getResourceAsStream("menu.json")) {
+            System.out.println("menu.json via a custom loader: " + new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        }
+    }
+}
+```
+
+```text
+my own class file: file: .../Main.class
+String's class file: jrt:/java.base/java/lang/String.class
+a missing resource: null
+menu.json via a custom loader: {"latte": 320}
+```
+
+</Run>
+
+Core classes come from `jrt:`, the JDK's runtime image; your classes come from a directory or a jar (`file:` or `jar:file:`). `getResource` returns `null` rather than throwing when nothing is found. In real projects, files you put in Maven's or Gradle's `src/main/resources` end up on the classpath and are read exactly this way.
+
+<Callout kind="core">
+Initialisation is guarded by a per-class lock with states: not initialised, being initialised by thread T, initialised, or erroneous. A thread that finds the class "being initialised" by another thread waits; if it finds it being initialised by itself (a static initialiser that indirectly uses its own class), it carries on and can see default values in fields that aren't set yet. That's the source of rare but confusing bugs where a <code>static final</code> field reads as <code>null</code>: two classes whose static initialisers use each other.
+</Callout>
+
+## <span class="sec-tag">The project</span>A plugin host
+
+The café's till supports plugins: pricing rules written by other people, delivered as class files at run time. The host knows only the `Plugin` interface. Each plugin gets its own class loader, so two plugins can contain classes with the same name, and a plugin that fails to load or to initialise is reported without taking the host down. Here the plugins' class files are generated in memory with the ClassFile API, standing in for jars downloaded from somewhere.
+
+<Run title="8. Plugin host">
+
+```java
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.util.*;
+import static java.lang.constant.ConstantDescs.*;
+
+public class Main {
+    public interface Plugin {
+        String name();
+        int apply(int cents);
+    }
+
+    // stands in for a plugin author's jar: a class Rule implementing Plugin that adds `delta` cents
+    static byte[] pluginClass(String className, String displayName, int delta, boolean brokenInit) {
+        return ClassFile.of().build(ClassDesc.of(className), cls -> {
+            cls.withFlags(ClassFile.ACC_PUBLIC).withInterfaceSymbols(ClassDesc.of("Main$Plugin"));
+            cls.withMethodBody("<init>", MethodTypeDesc.of(CD_void), ClassFile.ACC_PUBLIC,
+                    c -> c.aload(0).invokespecial(CD_Object, "<init>", MethodTypeDesc.of(CD_void)).return_());
+            cls.withMethodBody("name", MethodTypeDesc.of(CD_String), ClassFile.ACC_PUBLIC, c -> c.ldc(displayName).areturn());
+            cls.withMethodBody("apply", MethodTypeDesc.of(CD_int, CD_int), ClassFile.ACC_PUBLIC,
+                    c -> c.iload(1).ldc(delta).iadd().ireturn());
+            if (brokenInit)                                    // a static block that divides by zero
+                cls.withMethodBody("<clinit>", MethodTypeDesc.of(CD_void), ClassFile.ACC_STATIC,
+                        c -> c.iconst_1().iconst_0().idiv().pop().return_());
+        });
+    }
+
+    static final class PluginLoader extends ClassLoader {
+        private final Map<String, byte[]> jar;
+        PluginLoader(String name, Map<String, byte[]> jar) {
+            super(name, Main.class.getClassLoader());
+            this.jar = jar;
+        }
+        @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] b = jar.get(name);
+            if (b == null) throw new ClassNotFoundException(name + " is not in " + getName());
+            return defineClass(name, b, 0, b.length);
+        }
+    }
+
+    record Loaded(Plugin plugin, ClassLoader loader) {}
+
+    static Optional<Loaded> load(String jarName, Map<String, byte[]> jar, String mainClass) {
+        PluginLoader loader = new PluginLoader(jarName, jar);
+        try {
+            Class<?> c = loader.loadClass(mainClass);
+            if (!Plugin.class.isAssignableFrom(c)) {
+                System.out.println("  " + jarName + ": " + mainClass + " does not implement Plugin");
+                return Optional.empty();
+            }
+            Plugin p = (Plugin) c.getDeclaredConstructor().newInstance();
+            System.out.println("  " + jarName + ": loaded \"" + p.name() + "\"");
+            return Optional.of(new Loaded(p, loader));
+        } catch (ClassNotFoundException e) {
+            System.out.println("  " + jarName + ": missing class (" + e.getMessage() + ")");
+        } catch (ExceptionInInitializerError e) {
+            System.out.println("  " + jarName + ": static initialiser failed (" + e.getCause() + ")");
+        } catch (ReflectiveOperationException | LinkageError e) {
+            System.out.println("  " + jarName + ": " + e.getClass().getSimpleName());
+        }
+        return Optional.empty();
+    }
+
+    public static void main(String[] args) {
+        Map<String, Map<String, byte[]>> jars = new LinkedHashMap<>();
+        jars.put("happy-hour.jar", Map.of("Rule", pluginClass("Rule", "happy hour -50", -50, false)));
+        jars.put("oat-milk.jar", Map.of("Rule", pluginClass("Rule", "oat milk +40", 40, false)));   // same class name!
+        jars.put("broken.jar", Map.of("Rule", pluginClass("Rule", "broken", 0, true)));
+        jars.put("empty.jar", Map.of());
+
+        System.out.println("loading plugins:");
+        List<Loaded> plugins = new ArrayList<>();
+        jars.forEach((jarName, jar) -> load(jarName, jar, "Rule").ifPresent(plugins::add));
+
+        System.out.println("two classes called Rule, different classes: "
+                + (plugins.get(0).plugin().getClass() != plugins.get(1).plugin().getClass()));
+
+        int price = 320;
+        for (Loaded l : plugins) {
+            int before = price;
+            price = l.plugin().apply(price);
+            System.out.printf("  %-16s %d -> %d   (loader %s)%n", l.plugin().name(), before, price, l.loader().getName());
+        }
+        System.out.println("final price " + price + " with " + plugins.size() + " of " + jars.size() + " plugins active");
+    }
+}
+```
+
+```text
+loading plugins:
+  happy-hour.jar: loaded "happy hour -50"
+  oat-milk.jar: loaded "oat milk +40"
+  broken.jar: static initialiser failed (java.lang.ArithmeticException: / by zero)
+  empty.jar: missing class (Rule is not in empty.jar)
+two classes called Rule, different classes: true
+  happy hour -50   320 -> 270   (loader happy-hour.jar)
+  oat milk +40     270 -> 310   (loader oat-milk.jar)
+final price 310 with 2 of 4 plugins active
+```
+
+</Run>
+
+What the host gets right:
+
+- **One loader per plugin.** Both working plugins contain a class called `Rule`, and they coexist because each was defined by a different loader. Dropping every reference to a plugin and its loader lets the JVM unload its classes.
+- **The shared type comes from the parent.** Each `PluginLoader`'s parent is the host's loader, so when a plugin class names `Main$Plugin`, delegation finds the host's own interface. That's what makes the cast to `Plugin` work. If a plugin bundled its own copy of the interface and its loader looked locally first, the cast would fail with a `ClassCastException`.
+- **Failures are contained.** A missing class is a `ClassNotFoundException`; a plugin whose static initialiser throws surfaces as `ExceptionInInitializerError` when it's first instantiated. The host reports both and carries on with the plugins that work.
+- This is a small version of how application servers, IDEs, Minecraft mod loaders and build tools like Gradle load code they didn't ship with.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Which of these initialises class Cafe (runs its static blocks)?", o:["Cafe[] cafes = new Cafe[5];","Reading Cafe.SEATS where static final int SEATS = 40;","Calling the static method Cafe.open()","Cafe c = null;"], a:2, w:"Calling a static method is an active use. Arrays, constants and declarations don't initialise the class."},
+{q:"String.class.getClassLoader() returns...", o:["The application class loader","The platform class loader","null, because String is loaded by the bootstrap loader","A new loader each time"], a:2, w:"The bootstrap loader is part of the JVM and has no Java object, so it shows as null."},
+{q:"A library jar was present at compile time but is missing when the program runs. Which error appears when the code uses it?", o:["ClassNotFoundException","NoClassDefFoundError","ClassCastException","UnsupportedClassVersionError"], a:1, w:"NoClassDefFoundError means a class the compiled code depends on can't be found (or failed to initialise) at run time."},
+{q:"Two class loaders each load the same Counter.class bytes. What is true?", o:["The JVM shares one Counter class between them","They are two different classes with separate static fields","The second load throws an error","They share static fields but not methods"], a:1, w:"A class's identity is its name plus its defining loader."},
+{q:"Why is the lazy holder idiom thread-safe without synchronized?", o:["Because static fields are volatile","Because the JVM runs each class's initialisation exactly once, holding a lock while it does","Because virtual threads can't race","It isn't thread-safe"], a:1, w:"Class initialisation is guarded by the JVM; other threads wait until it finishes."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Predict the order
+
+Before running, write down what this prints: class `A` has a static field set by a method that prints "A field", then a static block printing "A block"; class `B extends A` has a static block printing "B block" and an instance constructor printing "B()"; `main` creates two `B`s. Then run it.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Initialisation order">
+
+```java
+public class Main {
+    static class A {
+        static int x = make();
+        static { System.out.println("A block"); }
+        A() { System.out.println("A()"); }
+        static int make() { System.out.println("A field"); return 1; }
+    }
+
+    static class B extends A {
+        static { System.out.println("B block"); }
+        B() { System.out.println("B()"); }
+    }
+
+    public static void main(String[] args) {
+        System.out.println("main starts");
+        new B();
+        new B();
+    }
+}
+```
+
+```text
+main starts
+A field
+A block
+B block
+A()
+B()
+A()
+B()
+```
+
+</Run>
+
+Static initialisation happens once, superclass first, fields and blocks in source order. Constructors run for every object, also superclass first: `A()` before `B()`.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>A loader that logs
+
+Write a class loader whose `loadClass(String, boolean)` prints every class name it's asked for, then delegates normally. Use it to load a generated class whose method uses `java.util.ArrayList`, call the method, and see which names it's asked for.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Logging loader">
+
+```java
+import java.lang.classfile.*;
+import java.lang.constant.*;
+import java.util.*;
+import static java.lang.constant.ConstantDescs.*;
+
+public class Main {
+    static class LoggingLoader extends ClassLoader {
+        private final Map<String, byte[]> own;
+        LoggingLoader(Map<String, byte[]> own) { super("logger", Main.class.getClassLoader()); this.own = own; }
+        @Override protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            System.out.println("  asked for " + name);
+            return super.loadClass(name, resolve);
+        }
+        @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+            byte[] b = own.get(name);
+            if (b == null) throw new ClassNotFoundException(name);
+            return defineClass(name, b, 0, b.length);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ClassDesc list = ClassDesc.of("java.util.ArrayList");
+        byte[] bytes = ClassFile.of().build(ClassDesc.of("Basket"), cls -> cls
+                .withFlags(ClassFile.ACC_PUBLIC)
+                .withMethodBody("size", MethodTypeDesc.of(CD_int), ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC, c -> c
+                        .new_(list).dup().invokespecial(list, "<init>", MethodTypeDesc.of(CD_void))
+                        .invokevirtual(list, "size", MethodTypeDesc.of(CD_int))
+                        .ireturn()));
+        LoggingLoader loader = new LoggingLoader(Map.of("Basket", bytes));
+        Class<?> basket = loader.loadClass("Basket");
+        System.out.println("calling size():");
+        System.out.println("  result " + basket.getMethod("size").invoke(null));
+    }
+}
+```
+
+```text
+  asked for Basket
+  asked for java.lang.Object
+calling size():
+  asked for java.util.ArrayList
+  result 0
+```
+
+</Run>
+
+Loading `Basket` makes the JVM ask its defining loader for its superclass, `java.lang.Object`. `ArrayList` is only requested when `size()` runs and the JVM resolves the `new` instruction: resolution is lazy. Every request is delegated to the parent first, so `Object` and `ArrayList` still come from the bootstrap loader.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Optional features
+
+A program can use a feature only if a class is available. Write `boolean available(String className)` that uses `Class.forName(name, false, loader)` (so nothing is initialised) and returns false on `ClassNotFoundException`. Check `java.sql.Connection`, `java.net.http.HttpClient`, `org.h2.Driver` and `javafx.application.Application`, and print which features the program would switch on.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Optional features">
+
+```java
+import java.util.*;
+
+public class Main {
+    static boolean available(String className) {
+        try {
+            Class.forName(className, false, Main.class.getClassLoader());
+            return true;
+        } catch (ClassNotFoundException e) {
+            return false;
+        }
+    }
+
+    public static void main(String[] args) {
+        Map<String, String> features = new LinkedHashMap<>();
+        features.put("JDBC", "java.sql.Connection");
+        features.put("HTTP client", "java.net.http.HttpClient");
+        features.put("H2 database", "org.h2.Driver");
+        features.put("JavaFX", "javafx.application.Application");
+        features.forEach((feature, cls) ->
+                System.out.printf("%-12s %s%n", feature, available(cls) ? "on" : "off (no " + cls + ")"));
+    }
+}
+```
+
+```text
+JDBC         on
+HTTP client  on
+H2 database  off (no org.h2.Driver)
+JavaFX       off (no javafx.application.Application)
+```
+
+</Run>
+
+JDBC and the HTTP client are part of the JDK; H2 and JavaFX are separate downloads. Libraries like SLF4J and Spring Boot use exactly this check to switch features on when a jar is on the classpath.
+
+</details>
+</div>
