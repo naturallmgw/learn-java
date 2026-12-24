@@ -1,0 +1,677 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Garbage collection"
+track: k
+module: k5
+meta: about 60 minutes · 6 programs · 5-question quiz · 3 exercises
+lede: "You never free memory in Java: the garbage collector finds objects nothing can reach any more and reclaims their space. You'll see what \"reachable\" means, watch weak references being cleared, find out why most collections are quick and a few are slow, meet the collectors HotSpot ships (Serial, Parallel, G1, ZGC and Shenandoah), read GC logs, find and fix a memory leak, and use Cleaner instead of finalize. The project takes a program with long pauses and makes them almost disappear, measured on five collectors."
+next:
+  href: lessons/jit-compiler/
+  label: "Next: The JIT compiler"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Reachable or not
+
+<Fig name="k5-gc" wide caption="The collector starts from the <b>roots</b> (local variables of running methods, static fields, live threads) and follows references. Everything it reaches is live; everything else is <b>garbage</b>, even objects that point at each other. Because most objects die young, the heap is split into a <b>young</b> generation, collected often and cheaply, and an <b>old</b> generation, collected rarely." />
+
+Three ideas carry this lesson:
+
+1. **Garbage is decided by reachability, not by counting references.** An object is kept if some chain of references leads to it from a root. Two objects that only refer to each other are still garbage. You don't free anything; you just stop referring to it.
+2. **Most objects die young.** The request object, the temporary string, the iterator: they're garbage within microseconds. Collecting the young generation means copying out the few survivors, which is fast however much garbage there is. Long pauses come from the old generation.
+3. **A memory leak in Java is an object you forgot you're still holding.** A static map that only grows, a listener never removed, a cache with no limit. The collector can't free what's still reachable.
+
+## <span class="sec-tag">The theory</span>How collectors work and which one to use
+
+### Mark, sweep, copy, compact
+
+All tracing collectors share a few building blocks:
+
+- **Mark:** starting from the roots, visit every reachable object and mark it live.
+- **Sweep:** walk the heap and treat every unmarked object's space as free. Fast, but leaves free space scattered in holes (**fragmentation**).
+- **Copy (evacuate):** move the live objects to an empty area, packed together. The cost depends only on how much is live, which is why it suits the young generation, where almost nothing survives.
+- **Compact:** slide live objects together within the same area, removing the holes.
+
+While a collector moves objects it must update every reference to them, so some or all of the work happens while application threads are stopped at a **safepoint**: a **stop-the-world pause**. The art of a collector is making those pauses rare and short.
+
+### Generations
+
+New objects are allocated in **eden**, part of the young generation. A **young collection** copies eden's survivors into a **survivor** space; an object that survives several young collections (its age is kept in the header) is **promoted** to the old generation. Old-generation collections are rarer but have much more to look at.
+
+### The collectors in JDK 25
+
+| Collector | Turn it on | Pauses | Best for |
+|---|---|---|---|
+| **G1** (the default) | `-XX:+UseG1GC` | short, aims for `-XX:MaxGCPauseMillis` (200 ms by default) | almost everything: a balance of throughput and pause time |
+| **ZGC** | `-XX:+UseZGC` | under a millisecond, whatever the heap size | low latency: trading systems, interactive services, very large heaps |
+| **Shenandoah** | `-XX:+UseShenandoahGC` | under a few milliseconds | low latency, an alternative to ZGC |
+| **Parallel** | `-XX:+UseParallelGC` | longer, all threads work on it | batch jobs that care about total throughput, not pauses |
+| **Serial** | `-XX:+UseSerialGC` | longer, one thread | small heaps, one or two CPUs, containers with little memory |
+
+**G1** divides the heap into equal-sized regions and collects the regions with the most garbage first (hence "garbage first"), finding live objects in the old generation concurrently while the application runs. **ZGC** and **Shenandoah** go further: they also *move* objects concurrently, using extra checks on every reference load (load barriers), so their pauses don't grow with the heap. They pay for that with some CPU time and a need for headroom: if the program allocates faster than the collector can keep up, threads have to wait (an **allocation stall**). Since JDK 23, ZGC is generational by default.
+
+The JVM picks Serial by itself when it sees fewer than 2 CPUs or less than about 1.8 GB of memory, which is common in small containers.
+
+### Tuning, in order of importance
+
+1. **Don't, until you've measured.** The defaults are good. Turn on GC logging first: `-Xlog:gc`.
+2. **Give the heap headroom.** A heap that is almost full of live data has to collect constantly. `-Xmx` is the most effective setting there is; a rule of thumb is at least two to three times the live data.
+3. **Pick the collector for the goal:** G1 for balance, ZGC for latency, Parallel for throughput.
+4. **Allocate less** if the allocation rate is the problem: reuse buffers, avoid boxing, stream instead of collecting into big intermediate lists.
+5. Only then reach for detailed flags such as `-XX:MaxGCPauseMillis`.
+
+### References that don't keep objects alive
+
+| Type | Cleared when | Use |
+|---|---|---|
+| strong (normal) | never, while reachable | everything |
+| `SoftReference` | the heap is running out of memory | memory-sensitive caches (use sparingly) |
+| `WeakReference` | at the next GC after no strong references remain | canonicalising maps, listeners, `WeakHashMap` |
+| `PhantomReference` | after the object is collected, through a `ReferenceQueue` | cleanup actions; `Cleaner` is built on it |
+
+`finalize()` is deprecated for removal: it ran at unpredictable times, could resurrect objects and slowed the collector. Use try-with-resources for anything you can close explicitly, and `java.lang.ref.Cleaner` as a safety net.
+
+<Callout kind="cs">
+The CLR's collector is also generational (gen 0, 1 and 2, plus a large object heap) and also traces from roots. C#'s <code>IDisposable</code> and <code>using</code> correspond to Java's <code>AutoCloseable</code> and try-with-resources, and C# finalizers carry the same warnings as Java's deprecated <code>finalize</code>.
+</Callout>
+
+## <span class="sec-tag">The code</span>Watching the collector
+
+`System.gc()` asks the JVM for a full collection. It's only a request (and almost never belongs in production code), but the standard collectors honour it, which makes it useful for experiments. A `WeakReference` tells you whether its object has been collected:
+
+<Run title="1. Reachable or garbage">
+
+```java
+import java.lang.ref.WeakReference;
+
+public class Main {
+    static class Node {
+        Node next;
+        final byte[] payload = new byte[100_000];
+    }
+
+    static Node keptByStatic;
+
+    public static void main(String[] args) {
+        Node held = new Node();
+        WeakReference<Node> heldRef = new WeakReference<>(held);
+        WeakReference<Node> droppedRef = new WeakReference<>(new Node());   // nothing else refers to it
+        keptByStatic = new Node();
+        WeakReference<Node> staticRef = new WeakReference<>(keptByStatic);
+
+        Node a = new Node(), b = new Node();
+        a.next = b;
+        b.next = a;                                    // a cycle
+        WeakReference<Node> cycleRef = new WeakReference<>(a);
+        a = null;
+        b = null;                                      // the cycle is now unreachable from any root
+
+        System.gc();
+        System.out.println("held in a local variable: kept " + (heldRef.get() != null));
+        System.out.println("never stored:             kept " + (droppedRef.get() != null));
+        System.out.println("held in a static field:   kept " + (staticRef.get() != null));
+        System.out.println("a cycle nobody reaches:   kept " + (cycleRef.get() != null));
+
+        System.out.println("still using held: " + held.payload.length);
+        held = null;
+        System.gc();
+        System.out.println("after held = null:        kept " + (heldRef.get() != null));
+    }
+}
+```
+
+```text
+held in a local variable: kept true
+never stored:             kept false
+held in a static field:   kept true
+a cycle nobody reaches:   kept false
+still using held: 100000
+after held = null:        kept false
+```
+
+</Run>
+
+The cycle shows that the JVM doesn't count references: `a` and `b` point at each other, but no path leads to them from a root, so both go. The line that prints `held.payload.length` matters: once a local variable is no longer used, the JIT may treat it as dead even before the method ends, so a program that wants to keep an object alive must actually use it.
+
+Most garbage never reaches the old generation. This program allocates about a gigabyte of short-lived arrays and asks the collectors what they did:
+
+<Run title="2. Young collections do the work">
+
+```java
+import java.lang.management.*;
+import java.util.*;
+
+public class Main {
+    static boolean young(String name) { return name.matches(".*(Young|Copy|Scavenge|Minor).*"); }
+    static boolean old(String name) { return name.matches(".*(Old|MarkSweep|Major).*"); }
+
+    static long[] counts() {
+        long y = 0, o = 0;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            if (young(gc.getName())) y += gc.getCollectionCount();
+            if (old(gc.getName())) o += gc.getCollectionCount();
+        }
+        return new long[] {y, o};
+    }
+
+    public static void main(String[] args) {
+        long[] before = counts();
+        long checksum = 0;
+        List<int[]> survivors = new ArrayList<>();
+        for (int i = 0; i < 1_000_000; i++) {
+            int[] temp = new int[256];                    // about 1 KB, garbage almost at once
+            temp[i % 256] = i;
+            checksum += temp[i % 256];
+            if (i % 50_000 == 0) survivors.add(temp);     // a few live on
+        }
+        long[] after = counts();
+        System.out.println("allocated about 1 GB in short-lived arrays, checksum " + checksum);
+        System.out.println("young collections ran: " + (after[0] - before[0] > 0));
+        System.out.println("full or old collections: " + (after[1] - before[1]));
+        System.out.println("arrays still alive: " + survivors.size());
+    }
+}
+```
+
+```text
+allocated about 1 GB in short-lived arrays, checksum 499999500000
+young collections ran: true
+full or old collections: 0
+arrays still alive: 20
+```
+
+</Run>
+
+A gigabyte of allocation needs only young collections, and each one copies just the handful of arrays still in use. Nothing had to be traced in the old generation. That's the generational hypothesis paying off.
+
+Weak, soft and phantom references, a `ReferenceQueue` that tells you when objects went, and a `WeakHashMap` that forgets entries whose keys are gone:
+
+<Run title="3. Weak, soft and phantom references">
+
+```java
+import java.lang.ref.*;
+import java.util.*;
+
+public class Main {
+    record Customer(String name) {}
+
+    public static void main(String[] args) throws InterruptedException {
+        ReferenceQueue<Object> queue = new ReferenceQueue<>();
+        Object w = new Object(), s = new Object(), p = new Object();
+        WeakReference<Object> weak = new WeakReference<>(w, queue);
+        SoftReference<Object> soft = new SoftReference<>(s, queue);
+        PhantomReference<Object> phantom = new PhantomReference<>(p, queue);
+        System.out.println("a phantom reference's get() is always null: " + (phantom.get() == null));
+
+        w = null; s = null; p = null;
+        System.gc();
+        System.out.println("weak cleared:   " + (weak.get() == null));
+        System.out.println("soft cleared:   " + (soft.get() == null) + " (only when memory runs short)");
+
+        Set<String> queued = new TreeSet<>();
+        Reference<?> r;
+        while ((r = queue.remove(500)) != null) {
+            queued.add(r == weak ? "weak" : r == soft ? "soft" : "phantom");
+        }
+        System.out.println("queued: " + queued);
+
+        Map<Customer, String> lastOrder = new WeakHashMap<>();
+        Customer ana = new Customer("Ana"), tom = new Customer("Tom");
+        lastOrder.put(ana, "latte");
+        lastOrder.put(tom, "tea");
+        tom = null;                                   // Tom leaves; nothing else refers to his Customer
+        System.gc();
+        System.out.println("WeakHashMap after Tom's object became garbage: " + lastOrder);
+    }
+}
+```
+
+```text
+a phantom reference's get() is always null: true
+weak cleared:   true
+soft cleared:   false (only when memory runs short)
+queued: [phantom, weak]
+WeakHashMap after Tom's object became garbage: {Customer[name=Ana]=latte}
+```
+
+</Run>
+
+A soft reference survives an ordinary collection; the JVM clears soft references only when it would otherwise run out of memory. A phantom reference never gives the object back. It exists only to be queued after the object is gone, which makes it safe for cleanup. The `WeakHashMap` entry for Tom disappeared on its own, because the map holds its keys weakly. That's useful for attaching data to objects you don't own, as long as the keys don't override `equals` in a way that makes two different objects look like one.
+
+`Cleaner` runs an action after an object becomes unreachable. It's the modern safety net for native resources, and it pairs with `close()`:
+
+<Run title="4. Cleaner instead of finalize">
+
+```java
+import java.lang.ref.Cleaner;
+import java.util.concurrent.*;
+
+public class Main {
+    static final Cleaner CLEANER = Cleaner.create();
+    static final ConcurrentLinkedQueue<String> log = new ConcurrentLinkedQueue<>();
+
+    static final class Till implements AutoCloseable {
+        private final Cleaner.Cleanable cleanable;
+        private final String name;
+
+        // the cleanup state must not refer back to the Till, or the Till could never become unreachable
+        private record Drawer(String name) implements Runnable {
+            public void run() { log.add("drawer of " + name + " locked"); }
+        }
+
+        Till(String name) {
+            this.name = name;
+            this.cleanable = CLEANER.register(this, new Drawer(name));
+        }
+        void sell(String item) { log.add(name + " sold " + item); }
+        @Override public void close() { cleanable.clean(); }        // runs the action at most once
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        try (Till t = new Till("front till")) {
+            t.sell("latte");
+        }                                                            // closed properly: cleaned now
+
+        Till forgotten = new Till("back till");
+        forgotten.sell("tea");
+        forgotten = null;                                            // never closed!
+        for (int i = 0; i < 20 && log.stream().noneMatch(s -> s.startsWith("drawer of back")); i++) {
+            System.gc();
+            Thread.sleep(50);
+        }
+        log.forEach(System.out::println);
+    }
+}
+```
+
+```text
+front till sold latte
+drawer of front till locked
+back till sold tea
+drawer of back till locked
+```
+
+</Run>
+
+The front till was cleaned the moment it was closed; calling `clean()` again would do nothing. The back till was never closed, so the `Cleaner`'s own thread ran the action some time after the garbage collector found it unreachable. Never rely on that timing: it's a safety net, not a replacement for `close()`. And notice `Drawer` is a separate record: if the cleanup action held a reference to the `Till`, the `Till` would always be reachable from the `Cleaner`, and it would never run.
+
+A memory leak, found by measuring how much of the heap is still in use after each full collection, then fixed with a bounded cache. The exact megabytes vary a little from run to run:
+
+<Run title="5. A leak and its fix" check="skip">
+
+```java
+import java.lang.management.*;
+import java.util.*;
+
+public class Main {
+    static long usedAfterGc() {
+        System.gc();
+        return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed();
+    }
+
+    // the leak: every request adds a receipt to a cache that is never trimmed
+    static final Map<Integer, byte[]> leakyReceipts = new HashMap<>();
+
+    // the fix: keep only the most recent 1,000 receipts
+    static final Map<Integer, byte[]> recentReceipts = new LinkedHashMap<>(16, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<Integer, byte[]> eldest) { return size() > 1_000; }
+    };
+
+    static void serve(Map<Integer, byte[]> cache, int from, int count) {
+        for (int id = from; id < from + count; id++) cache.put(id, new byte[2_000]);
+    }
+
+    public static void main(String[] args) {
+        long base = usedAfterGc();
+        long[] leak = new long[5], fixed = new long[5];
+        for (int round = 0; round < 5; round++) {
+            serve(leakyReceipts, round * 5_000, 5_000);
+            leak[round] = (usedAfterGc() - base) / 1_000_000;
+        }
+        leakyReceipts.clear();
+        base = usedAfterGc();
+        for (int round = 0; round < 5; round++) {
+            serve(recentReceipts, round * 5_000, 5_000);
+            fixed[round] = (usedAfterGc() - base) / 1_000_000;
+        }
+        System.out.println("leaky cache, MB still used after each round: " + Arrays.toString(leak));
+        System.out.println("bounded cache:                               " + Arrays.toString(fixed));
+        System.out.println("leaky cache grew every round: " + (leak[4] > leak[0] * 3));
+        System.out.println("bounded cache stayed flat:    " + (fixed[4] <= fixed[0] + 1));
+    }
+}
+```
+
+```text
+leaky cache, MB still used after each round: [10, 21, 31, 41, 52]
+bounded cache:                               [2, 2, 2, 2, 2]
+leaky cache grew every round: true
+bounded cache stayed flat:    true
+```
+
+</Run>
+
+The leaky cache holds 10 MB more after every round, even right after a full collection: everything in it is reachable from a static field, so none of it is garbage. The bounded cache, a `LinkedHashMap` that evicts its oldest entry once it holds 1,000, uses the same 2 MB however long the program runs. "Memory still used after a full GC keeps rising" is the signature of a leak; a heap dump (next lesson) shows what's holding it.
+
+Every collection sends a notification you can listen to. This program records each pause while it allocates. The numbers depend on the machine, the heap size and the collector, so it shows a run from a 4-core machine using G1:
+
+<Run title="6. Listening to GC pauses" check="skip">
+
+```java
+import com.sun.management.GarbageCollectionNotificationInfo;
+import java.lang.management.*;
+import java.util.*;
+import javax.management.NotificationEmitter;
+import javax.management.openmbean.CompositeData;
+
+public class Main {
+    public static void main(String[] args) throws InterruptedException {
+        List<String> events = Collections.synchronizedList(new ArrayList<>());
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            ((NotificationEmitter) gc).addNotificationListener((n, handback) -> {
+                if (!n.getType().equals(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION)) return;
+                var info = GarbageCollectionNotificationInfo.from((CompositeData) n.getUserData());
+                events.add(String.format("%-22s %-28s %3d ms", info.getGcName(), info.getGcCause(), info.getGcInfo().getDuration()));
+            }, null, null);
+        }
+        List<byte[]> keep = new ArrayList<>();
+        for (int i = 0; i < 300_000; i++) {
+            byte[] b = new byte[1_000];
+            if (i % 3 == 0) keep.add(b);              // a third of everything survives
+        }
+        System.gc();
+        Thread.sleep(200);                             // notifications arrive on another thread
+        events.forEach(System.out::println);
+        System.out.println(events.size() + " collections, " + keep.size() + " arrays kept");
+    }
+}
+```
+
+```text
+G1 Young Generation    G1 Evacuation Pause            3 ms
+G1 Young Generation    G1 Evacuation Pause            6 ms
+G1 Young Generation    G1 Evacuation Pause            8 ms
+G1 Young Generation    G1 Evacuation Pause            8 ms
+G1 Old Generation      System.gc()                   17 ms
+5 collections, 100000 arrays kept
+```
+
+</Run>
+
+Young pauses of a few milliseconds each, and one full collection caused by the explicit `System.gc()`. Monitoring tools collect exactly this information.
+
+<Callout kind="core">
+A young collection only looks at the young generation, but old objects can point to young ones. To find those references without scanning the whole old generation, the JVM runs a tiny piece of code, a <b>write barrier</b>, every time a reference field is written; it marks the part of the heap (the "card") that changed. At the next young collection, only dirty cards are scanned. Concurrent collectors such as ZGC add <b>load barriers</b> too, which is part of why they use a little more CPU in exchange for their tiny pauses.
+</Callout>
+
+### Reading a GC log
+
+Add `-Xlog:gc` and every collection prints a line: when it happened, what kind it was, why, the heap before and after (with the current heap size in brackets), and how long it took:
+
+```shell
+$ java -Xmx1g -XX:+UseG1GC -Xlog:gc Main
+[0.003s][info][gc] Using G1
+[0.050s][info][gc] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 29M->28M(216M) 4.377ms
+[0.077s][info][gc] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 99M->99M(216M) 10.299ms
+[0.097s][info][gc] GC(3) Pause Young (Concurrent Start) (G1 Evacuation Pause) 162M->162M(216M) 4.846ms
+[0.097s][info][gc] GC(4) Concurrent Mark Cycle
+[0.141s][info][gc] GC(4) Pause Remark 318M->317M(540M) 0.603ms
+...
+$ java -Xmx1g -XX:+UseZGC -Xlog:gc Main
+[0.018s][info][gc] Using The Z Garbage Collector
+[0.193s][info][gc] GC(2) Minor Collection (Allocation Rate)
+[0.307s][info][gc] GC(2) Minor Collection (Allocation Rate) 426M(42%)->586M(57%) 0.113s
+```
+
+G1's lines are pauses: the application was stopped for 4.4 ms, 10.3 ms and so on. "29M->28M" means almost everything survived, because this program keeps what it allocates. ZGC's 0.113s is how long the concurrent collection took *while the program kept running*; its actual pauses are under a millisecond and appear with `-Xlog:gc+phases`. `-Xlog:gc*` shows much more detail, and `-Xlog:gc:file=gc.log` writes it to a file.
+
+## <span class="sec-tag">The project</span>Make it pause, then make it stop pausing
+
+A server keeps 400,000 user sessions in memory, about 450 MB of live data, and every request replaces one session and creates some temporary garbage. That's the worst case for a collector: lots of long-lived data that keeps changing, so old objects keep dying. The program serves three million requests, records every GC pause through the notification API, and times each request.
+
+It needs more memory than the online runner allows, so here it is with the results of running it on a 4-core machine with each collector:
+
+<Run title="7. Sessions under load" check="skip local">
+
+```java
+import com.sun.management.GarbageCollectionNotificationInfo;
+import java.lang.management.*;
+import java.util.*;
+import javax.management.NotificationEmitter;
+import javax.management.openmbean.CompositeData;
+
+public class Main {
+    record Session(long id, byte[] data) {}
+
+    public static void main(String[] args) throws Exception {
+        List<Long> pauses = Collections.synchronizedList(new ArrayList<>());
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            ((NotificationEmitter) gc).addNotificationListener((n, h) -> {
+                if (!n.getType().equals(GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION)) return;
+                var info = GarbageCollectionNotificationInfo.from((CompositeData) n.getUserData());
+                // ZGC and Shenandoah report their concurrent cycles too; count only real pauses
+                if (!info.getGcAction().contains("cycle") && !info.getGcName().contains("Cycles"))
+                    pauses.add(info.getGcInfo().getDuration());
+            }, null, null);
+        }
+        String collector = ManagementFactory.getGarbageCollectorMXBeans().stream().map(GarbageCollectorMXBean::getName).toList().toString();
+
+        Map<Long, Session> cache = new HashMap<>();
+        for (long id = 0; id < 400_000; id++) cache.put(id, new Session(id, new byte[1_000]));   // fill it first
+        Random rnd = new Random(42);
+        long t0 = System.nanoTime();
+        long worstRequest = 0;
+        for (long i = 0; i < 3_000_000; i++) {
+            long r0 = System.nanoTime();
+            long id = rnd.nextInt(400_000);
+            cache.put(id, new Session(id, new byte[1_000]));     // the old session becomes garbage
+            byte[] scratch = new byte[2_000];                    // short-lived garbage per request
+            scratch[0] = (byte) id;
+            long took = System.nanoTime() - r0;
+            if (i > 400_000) worstRequest = Math.max(worstRequest, took);
+        }
+        double secs = (System.nanoTime() - t0) / 1e9;
+        Thread.sleep(200);
+        long max = pauses.stream().mapToLong(Long::longValue).max().orElse(0);
+        long total = pauses.stream().mapToLong(Long::longValue).sum();
+        System.out.printf("%s: 3000000 requests in %.1f s, %d pauses, longest %d ms, total %d ms, worst request %.0f ms%n",
+                collector, secs, pauses.size(), max, total, worstRequest / 1e6);
+    }
+}
+```
+
+```text
+[G1 Young Generation, G1 Concurrent GC, G1 Old Generation]: 3000000 requests in 2.6 s, 90 pauses, longest 125 ms, total 1268 ms, worst request 136 ms
+```
+
+</Run>
+
+The same program, run with different collectors and heap sizes:
+
+| Run with | Time | Pauses | Longest pause | Total paused | Slowest request |
+|---|---|---|---|---|---|
+| `-Xmx1g -XX:+UseSerialGC` | 5.5 s | 49 | 317 ms | 4,067 ms | 317 ms |
+| `-Xmx1g -XX:+UseParallelGC` | 3.7 s | 80 | 140 ms | 2,318 ms | 126 ms |
+| `-Xmx1g -XX:+UseG1GC` (default) | 2.6 s | 90 | 125 ms | 1,268 ms | 136 ms |
+| `-Xmx2g -XX:+UseG1GC` | 2.4 s | 47 | 34 ms | 781 ms | 34 ms |
+| `-Xmx1g -XX:+UseZGC` | 4.6 s | 247 | under 1 ms | under 1 ms | 76 ms |
+| `-Xmx2g -XX:+UseZGC` | 3.2 s | 51 | under 1 ms | under 1 ms | 104 ms |
+
+What the numbers say:
+
+- **With 1 GB, the heap is nearly full of live data** (450 MB live, constantly changing), so every collector struggles. Serial stops everything for up to a third of a second.
+- **More headroom is the single biggest fix.** The same default G1 with 2 GB has half as many pauses, the longest drops from 125 ms to 34 ms, and the program gets faster.
+- **ZGC's pauses vanish,** but it does its work concurrently, using CPU the program would otherwise have, so it takes longer overall on this 4-core machine. Its slowest request still took tens of milliseconds even though no pause lasted more than one: most likely the program's thread waiting for a CPU while the collector's threads were running, or for the collector to free memory. Low pause times are not the same as low latency, which is why the program measures both.
+- **The right choice depends on the goal.** For this workload, G1 with enough memory gives the best throughput and pauses short enough for most services; ZGC on a machine with spare cores is the choice when no single pause may exceed a millisecond.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Two objects refer only to each other, and nothing else refers to either. What happens at the next full GC?", o:["They are kept forever because their reference counts are 1","Both are collected because neither is reachable from a root","Only one is collected","They cause a memory leak"], a:1, w:"Java's collectors trace reachability from roots; cycles are no problem."},
+{q:"Why are young-generation collections usually fast?", o:["They don't stop the application","They copy only the few objects that are still alive, and most young objects are already garbage","They skip arrays","They run on the GPU"], a:1, w:"Copying cost depends on live data, and the generational hypothesis says little young data survives."},
+{q:"Memory used right after each full GC keeps rising over hours. What is the most likely cause?", o:["The heap is too small","A memory leak: something still references objects the program no longer needs","Too many threads","The JIT"], a:1, w:"Rising live data after full collections means objects are still reachable."},
+{q:"Which reference type is cleared at the next GC once no strong references remain?", o:["SoftReference","WeakReference","Strong reference","None"], a:1, w:"Weak references are cleared promptly; soft ones only under memory pressure."},
+{q:"A service must never pause for more than 1 ms, and the machine has spare cores. Which collector fits best?", o:["Serial","Parallel","ZGC","No GC at all"], a:2, w:"ZGC (or Shenandoah) does its work concurrently, keeping pauses under a millisecond."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Soft versus weak
+
+Create a `SoftReference` and a `WeakReference` to two arrays of 10 MB each, drop the strong references, call `System.gc()` and print which survived. Then explain why a cache made of soft references is risky.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Soft versus weak">
+
+```java
+import java.lang.ref.*;
+
+public class Main {
+    public static void main(String[] args) {
+        byte[] a = new byte[10_000_000], b = new byte[10_000_000];
+        SoftReference<byte[]> soft = new SoftReference<>(a);
+        WeakReference<byte[]> weak = new WeakReference<>(b);
+        a = null;
+        b = null;
+        System.gc();
+        System.out.println("soft survived: " + (soft.get() != null));
+        System.out.println("weak survived: " + (weak.get() != null));
+    }
+}
+```
+
+```text
+soft survived: true
+weak survived: false
+```
+
+</Run>
+
+Soft references are cleared only when the heap is nearly exhausted, so a soft cache tends to grow until memory runs short, then gets emptied all at once, just when the system is under the most pressure. A bounded cache (an LRU map like program 5's, or a library like Caffeine) is more predictable.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>The listener leak
+
+A `PriceBoard` keeps a list of listeners. Each customer screen subscribes but never unsubscribes. Simulate 10,000 screens, each holding a 2 KB image, being opened and "closed" (dropped), and show the memory they keep alive. Then fix it by having screens unsubscribe when closed, and show the difference.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Listener leak">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.*;
+import java.util.function.IntConsumer;
+
+public class Main {
+    static class PriceBoard {
+        final List<IntConsumer> listeners = new ArrayList<>();
+        void subscribe(IntConsumer l) { listeners.add(l); }
+        void unsubscribe(IntConsumer l) { listeners.remove(l); }
+    }
+
+    static class Screen implements AutoCloseable {
+        final byte[] image = new byte[2_000];
+        final IntConsumer onPrice = price -> image[0] = (byte) price;
+        final PriceBoard board;
+        final boolean tidy;
+        Screen(PriceBoard board, boolean tidy) { this.board = board; this.tidy = tidy; board.subscribe(onPrice); }
+        @Override public void close() { if (tidy) board.unsubscribe(onPrice); }
+    }
+
+    static long usedMb() {
+        System.gc();
+        return ManagementFactory.getMemoryMXBean().getHeapMemoryUsage().getUsed() / 1_000_000;
+    }
+
+    static long run(boolean tidy) {
+        PriceBoard board = new PriceBoard();
+        long before = usedMb();
+        for (int i = 0; i < 10_000; i++) {
+            try (Screen s = new Screen(board, tidy)) { s.onPrice.accept(320); }   // shown, then closed
+        }
+        long kept = usedMb() - before;
+        System.out.println((tidy ? "unsubscribing:       " : "never unsubscribing: ") + board.listeners.size() + " listeners left");
+        return kept;
+    }
+
+    public static void main(String[] args) {
+        long leak = run(false);
+        long fixed = run(true);
+        System.out.println("the fix frees the screens: " + (fixed < leak / 10));
+    }
+}
+```
+
+```text
+never unsubscribing: 10000 listeners left
+unsubscribing:       0 listeners left
+the fix frees the screens: true
+```
+
+</Run>
+
+Each lambda `onPrice` captures its `Screen` (it uses `image`), so a listener left in the board's list keeps the whole screen, image and all, reachable. Unsubscribing in `close()` removes the last reference. Forgotten listeners are one of the commonest leaks in GUI and event-driven code.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>Allocation rate
+
+GC load is driven by how fast a program allocates. Measure the allocation rate in MB per second of two ways to sum the numbers 1 to 5,000,000: a loop with a primitive `long`, and a stream of boxed `Long`s collected into a `List` and then summed. Use the thread allocation counter.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Allocation rate">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.List;
+import java.util.stream.*;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+    public static void main(String[] args) {
+        long a = THREADS.getCurrentThreadAllocatedBytes();
+        long sum1 = 0;
+        for (long i = 1; i <= 5_000_000; i++) sum1 += i;
+        long b = THREADS.getCurrentThreadAllocatedBytes();
+        List<Long> boxed = LongStream.rangeClosed(1, 5_000_000).boxed().collect(Collectors.toList());
+        long sum2 = boxed.stream().mapToLong(Long::longValue).sum();
+        long c = THREADS.getCurrentThreadAllocatedBytes();
+        System.out.println("same sum: " + (sum1 == sum2));
+        System.out.printf("primitive loop allocated %d KB%n", (b - a) / 1024);
+        System.out.printf("boxed list allocated     %d MB%n", (c - b) / 1_000_000);
+    }
+}
+```
+
+```text
+same sum: true
+primitive loop allocated 0 KB
+boxed list allocated     193 MB
+```
+
+</Run>
+
+The primitive loop allocates nothing at all. The boxed version allocates five million `Long` objects plus the list's arrays as it grows. Every one of those bytes is work for the garbage collector, which is why "allocate less" is on the tuning list.
+
+</details>
+</div>
