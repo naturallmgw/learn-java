@@ -1,0 +1,705 @@
+---
+layout: ../../layouts/Lesson.astro
+title: "Memory: stack, heap and objects"
+track: k
+module: k4
+meta: about 55 minutes · 7 programs · 5-question quiz · 3 exercises
+lede: "Every Java program uses memory in a few well-defined places: a stack for each thread, one shared heap for objects, and areas outside the heap for classes and compiled code. You'll see each region from inside a running program, measure exactly how many bytes an object, an array, a boxed Integer and a String take, find out what a StackOverflowError and an OutOfMemoryError really mean, and see why a list of a million Integers costs four times as much as an int array. The project compares two designs for the same data and measures the difference."
+next:
+  href: lessons/jit-compiler/
+  label: "Next: The JIT compiler"
+---
+import Fig from '../../components/Fig.astro';
+import Run from '../../components/Run.astro';
+import Callout from '../../components/Callout.astro';
+import Quiz from '../../components/Quiz.astro';
+
+## <span class="sec-tag">The picture</span>Stacks, a heap, and the rest
+
+<Fig name="k4-memory" wide caption="Each thread has its own <b>stack</b> of frames, one per method call, holding local variables and references. Objects live in the shared <b>heap</b>, managed by the garbage collector. Class metadata, JIT-compiled code and other bookkeeping live <b>outside the heap</b>. An object is a <b>header</b> followed by its fields, padded to a multiple of 8 bytes." />
+
+Three ideas carry this lesson:
+
+1. **Locals live on the stack, objects live on the heap.** A local `int` is a slot in the current frame and disappears when the method returns. `new Order(...)` puts an object on the heap, and the local variable only holds a reference to it.
+2. **Every object pays for a header.** On a typical 64-bit JVM an object starts with 12 bytes of header before its first field, and its size is rounded up to a multiple of 8. A `new Object()` is 16 bytes; an `Integer` is 16 bytes to hold 4 bytes of data.
+3. **The two "out of memory" errors are different problems.** `StackOverflowError` means one thread made too many nested calls. `OutOfMemoryError` usually means the heap is full of objects that are still reachable, or a single request was too big.
+
+## <span class="sec-tag">The theory</span>The regions and the layout of an object
+
+### The regions
+
+| Region | Holds | Size set by | Error when full |
+|---|---|---|---|
+| thread stack (one per platform thread) | frames: locals, operand stack, return address | `-Xss`, default 1 MB on Linux | `StackOverflowError` |
+| heap | every object and array | `-Xms` (start), `-Xmx` (maximum) | `OutOfMemoryError: Java heap space` |
+| metaspace | class metadata: methods, bytecode, constant pools | grows as needed, `-XX:MaxMetaspaceSize` | `OutOfMemoryError: Metaspace` |
+| code cache | machine code from the JIT | `-XX:ReservedCodeCacheSize` | JIT stops compiling, with a warning |
+| direct memory | `ByteBuffer.allocateDirect`, NIO, some libraries | `-XX:MaxDirectMemorySize` | `OutOfMemoryError: Direct buffer memory` |
+
+Without `-Xmx`, the JVM's maximum heap is a quarter of the machine's (or container's) memory. Virtual threads don't have fixed stacks; their frames are stored in heap objects, as you saw in the virtual threads lesson.
+
+### What a frame holds
+
+Each call pushes a frame with the method's local variable slots and its operand stack (the bytecode lesson). Primitives are stored right in the slots; for objects, the slot holds a reference. That's why Java is always **pass by value**: a method gets a copy of an `int`, or a copy of a reference. Changing the copy of the `int` changes nothing outside; following the copied reference to change an object's field changes the one shared object.
+
+### The layout of an object
+
+On 64-bit HotSpot with default settings:
+
+| Part | Size | Holds |
+|---|---|---|
+| mark word | 8 bytes | identity hash code, lock state, GC age |
+| class pointer | 4 bytes (compressed) | which class this object is |
+| array length | 4 bytes | arrays only |
+| fields | as declared | `long`/`double` 8, `int`/`float` 4, `short`/`char` 2, `byte`/`boolean` 1, reference 4 (compressed) |
+| padding | 0 to 7 | rounds the total up to a multiple of 8 |
+
+The JVM reorders fields to pack them tightly, so declaration order doesn't matter for size. **Compressed oops** (ordinary object pointers) let a reference fit in 4 bytes as long as the heap is under 32 GB. That's why a 31 GB heap can hold more than a 33 GB one.
+
+Java 25 adds **compact object headers** (JEP 519), an option that squeezes the mark word and class pointer into 8 bytes. It isn't on by default yet; turn it on with `-XX:+UseCompactObjectHeaders`, and many objects shrink by 4 to 8 bytes.
+
+### Primitives versus boxes
+
+| Holding a million numbers as | Bytes, roughly |
+|---|---|
+| `int[]` | 4 MB: 4 bytes each, plus one 16-byte header |
+| `Integer[]` filled with distinct values | 20 MB: a 4-byte reference plus a 16-byte `Integer` each |
+| `ArrayList<Integer>` | about 20 MB as well, plus the list object and some spare capacity |
+
+Boxing also costs time: every value is a separate object the garbage collector has to track, and reading it means following a reference. Prefer primitive arrays and `IntStream` for large amounts of numeric data. (Project Valhalla, in the startup lesson, aims to remove much of this cost.)
+
+<Callout kind="cs">
+C# has the same split, but lets you choose per type: a <code>struct</code> is a value type stored inline, without a header, while a <code>class</code> lives on the heap. Java has only the eight primitives as value types, so every other value, even a two-field <code>record</code>, is a heap object with a header and a reference to it.
+</Callout>
+
+## <span class="sec-tag">The code</span>Looking at memory from inside
+
+The memory regions of the running JVM, as the management API reports them. The names depend on which garbage collector the JVM chose: G1 on a machine with 2 or more cores and at least about 1.8 GB of memory, otherwise the Serial collector. The online runner gets Serial, so its list will look different from this one, which came from a 4-core machine:
+
+<Run title="1. The regions of this JVM" check="skip">
+
+```java
+import java.lang.management.*;
+
+public class Main {
+    static String mb(long bytes) { return bytes < 0 ? "no limit" : String.format("%,.1f MB", bytes / 1048576.0); }
+
+    public static void main(String[] args) {
+        Runtime rt = Runtime.getRuntime();
+        System.out.println("cores " + rt.availableProcessors() + ", max heap " + mb(rt.maxMemory()));
+        MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+        System.out.println("heap now:     used " + mb(mem.getHeapMemoryUsage().getUsed()) + ", committed " + mb(mem.getHeapMemoryUsage().getCommitted()));
+        System.out.println("non-heap now: used " + mb(mem.getNonHeapMemoryUsage().getUsed()));
+        for (MemoryPoolMXBean p : ManagementFactory.getMemoryPoolMXBeans())
+            System.out.printf("  %-8s %-32s used %s%n", p.getType() == MemoryType.HEAP ? "heap" : "non-heap", p.getName(), mb(p.getUsage().getUsed()));
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans())
+            System.out.println("  collector: " + gc.getName());
+    }
+}
+```
+
+```text
+cores 4, max heap 3,936.0 MB
+heap now:     used 4.0 MB, committed 252.0 MB
+non-heap now: used 6.3 MB
+  non-heap CodeHeap 'non-nmethods'           used 1.2 MB
+  non-heap Metaspace                         used 0.4 MB
+  non-heap CodeHeap 'profiled nmethods'      used 0.3 MB
+  non-heap Compressed Class Space            used 0.0 MB
+  heap     G1 Eden Space                     used 4.0 MB
+  heap     G1 Old Gen                        used 0.0 MB
+  heap     G1 Survivor Space                 used 0.0 MB
+  non-heap CodeHeap 'non-profiled nmethods'  used 0.1 MB
+  collector: G1 Young Generation
+  collector: G1 Concurrent GC
+  collector: G1 Old Generation
+```
+
+</Run>
+
+"Committed" is memory the JVM has reserved from the operating system; "used" is what objects actually occupy. The maximum is a quarter of this machine's 16 GB. The code heap is split into three parts for different kinds of JIT code, as the JIT lesson describes.
+
+How big is an object? HotSpot counts how many bytes each thread allocates, so the program can allocate 100,000 of something and divide:
+
+<Run title="2. Measuring object sizes">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
+import java.util.function.IntFunction;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static final Object[] keep = new Object[100_000];
+
+    // average bytes allocated per call of make
+    static long bytesEach(IntFunction<Object> make) {
+        for (int i = 0; i < keep.length; i++) keep[i] = make.apply(i);         // warm up first
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < keep.length; i++) keep[i] = make.apply(i);
+        return Math.round((THREADS.getCurrentThreadAllocatedBytes() - before) / (double) keep.length);
+    }
+
+    record Point(int x, int y) {}
+    record Order(String drink, int qty, boolean hot) {}
+    record Precise(long a, long b, long c) {}
+    static class Empty {}
+
+    public static void main(String[] args) {
+        byte[] latin = "hello".getBytes(StandardCharsets.ISO_8859_1);
+        Object[][] tests = {
+                {"new Object()", (IntFunction<Object>) i -> new Object()},
+                {"new Empty()", (IntFunction<Object>) i -> new Empty()},
+                {"Integer (not cached)", (IntFunction<Object>) i -> Integer.valueOf(1000 + i)},
+                {"Long", (IntFunction<Object>) i -> Long.valueOf(1000 + i)},
+                {"Point(int, int)", (IntFunction<Object>) i -> new Point(i, i)},
+                {"Order(String, int, boolean)", (IntFunction<Object>) i -> new Order("latte", i, true)},
+                {"Precise(long, long, long)", (IntFunction<Object>) i -> new Precise(i, i, i)},
+                {"int[0]", (IntFunction<Object>) i -> new int[0]},
+                {"int[1]", (IntFunction<Object>) i -> new int[1]},
+                {"int[10]", (IntFunction<Object>) i -> new int[10]},
+                {"long[10]", (IntFunction<Object>) i -> new long[10]},
+                {"Object[10]", (IntFunction<Object>) i -> new Object[10]},
+                {"String \"hello\" (copy)", (IntFunction<Object>) i -> new String(latin, StandardCharsets.ISO_8859_1)},
+        };
+        for (Object[] t : tests) {
+            @SuppressWarnings("unchecked") IntFunction<Object> make = (IntFunction<Object>) t[1];
+            System.out.printf("%-28s %3d bytes%n", t[0], bytesEach(make));
+        }
+    }
+}
+```
+
+```text
+new Object()                  16 bytes
+new Empty()                   16 bytes
+Integer (not cached)          16 bytes
+Long                          24 bytes
+Point(int, int)               24 bytes
+Order(String, int, boolean)   24 bytes
+Precise(long, long, long)     40 bytes
+int[0]                        16 bytes
+int[1]                        24 bytes
+int[10]                       56 bytes
+long[10]                      96 bytes
+Object[10]                    56 bytes
+String "hello" (copy)         48 bytes
+```
+
+</Run>
+
+Work a few out by hand. `new Object()`: a 12-byte header, padded to 16. `Point`: 12 + 4 + 4 = 20, padded to 24. `Order`: 12 + 4 (reference) + 4 + 1 = 21, padded to 24. `Precise`: 12 + 24 = 36, padded to 40. An empty `int[]` is a 12-byte header plus a 4-byte length: 16. Each extra `int` adds 4 bytes, rounded up to 8: `int[10]` is 16 + 40 = 56. A `String` is two objects: the `String` itself (24 bytes) and its `byte[]` (16 + 5, rounded to 24).
+
+Strings are stored compactly: one byte per character when every character fits in Latin-1, two bytes otherwise (**compact strings**, since Java 9):
+
+<Run title="3. Compact strings">
+
+```java
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+    // bytes of string data per character: build the text 100 and 200 times over and compare
+    static long bytesPerChar(String s) {
+        long a = THREADS.getCurrentThreadAllocatedBytes();
+        String x = s.repeat(100);
+        long b = THREADS.getCurrentThreadAllocatedBytes();
+        String y = s.repeat(200);
+        long c = THREADS.getCurrentThreadAllocatedBytes();
+        if (y.length() != 2 * x.length()) throw new AssertionError();
+        return Math.round(((c - b) - (b - a)) / (100.0 * s.length()));
+    }
+
+    public static void main(String[] args) {
+        String[] samples = {"latte", "café au lait", "চা", "চা এবং কফি", "coffee ☕"};
+        for (String s : samples)
+            System.out.printf("%-14s %2d chars, %d byte(s) per character%n", s, s.length(), bytesPerChar(s));
+    }
+}
+```
+
+```text
+latte           5 chars, 1 byte(s) per character
+café au lait   12 chars, 1 byte(s) per character
+চা              2 chars, 2 byte(s) per character
+চা এবং কফি     10 chars, 2 byte(s) per character
+coffee ☕        8 chars, 2 byte(s) per character
+```
+
+</Run>
+
+"café au lait" still fits Latin-1 (é is in it), so it uses one byte per character. Bengali text, or a single emoji, switches the whole string to two bytes per character. The `String` object itself is 24 bytes either way; only its `byte[]` grows. (Measuring the difference between 100 and 200 copies cancels out the fixed costs, so only the per-character bytes remain.)
+
+Stack and heap with method calls. The parameter is a copy, but a copied reference still points at the same object:
+
+<Run title="4. Pass by value, references included">
+
+```java
+import java.util.*;
+
+public class Main {
+    static class Cup { int sips = 10; }
+
+    static void drinkInt(int sips) { sips -= 3; }                     // changes the copy in this frame
+    static void drinkCup(Cup cup) { cup.sips -= 3; }                   // follows the copied reference
+    static void replaceCup(Cup cup) { cup = new Cup(); cup.sips = 0; } // re-points the copy only
+    static void addTo(List<String> list) { list.add("tea"); list = new ArrayList<>(); list.add("ignored"); }
+
+    public static void main(String[] args) {
+        int sips = 10;
+        drinkInt(sips);
+        System.out.println("int after drinkInt:     " + sips);
+
+        Cup cup = new Cup();
+        drinkCup(cup);
+        System.out.println("cup after drinkCup:     " + cup.sips);
+        replaceCup(cup);
+        System.out.println("cup after replaceCup:   " + cup.sips);
+
+        Cup alias = cup;
+        alias.sips = 1;
+        System.out.println("cup after alias.sips=1: " + cup.sips + " (same object: " + (alias == cup) + ")");
+
+        List<String> orders = new ArrayList<>(List.of("latte"));
+        addTo(orders);
+        System.out.println("orders after addTo:     " + orders);
+    }
+}
+```
+
+```text
+int after drinkInt:     10
+cup after drinkCup:     7
+cup after replaceCup:   7
+cup after alias.sips=1: 1 (same object: true)
+orders after addTo:     [latte, tea]
+```
+
+</Run>
+
+Every method call gets its own frame with its own copies of the arguments. `drinkInt` changes its own `int`. `drinkCup` and `addTo` follow their copy of the reference to the one heap object and change it. `replaceCup` points its copy at a new object, which the caller never sees, and that new `Cup` becomes garbage as soon as the method returns.
+
+Deep recursion fills a thread's stack. How deep depends on how big each frame is:
+
+<Run title="5. StackOverflowError">
+
+```java
+public class Main {
+    static int depth;
+
+    static void small(int n) { depth++; small(n + 1); }
+
+    static void big(long a, long b, long c, long d, long e, long f) {
+        depth++;
+        long x = a + b, y = c + d, z = e + f, w = x * y * z;
+        big(x, y, z, w, a, b);
+    }
+
+    static int measure(Runnable r) {
+        depth = 0;
+        try { r.run(); } catch (StackOverflowError e) { /* the stack is full */ }
+        return depth;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int smallDepth = measure(() -> small(0));
+        int bigDepth = measure(() -> big(1, 2, 3, 4, 5, 6));
+        System.out.println("small frames reached thousands of calls: " + (smallDepth > 1_000));
+        System.out.println("bigger frames run out sooner: " + (bigDepth < smallDepth));
+
+        int[] onBigStack = new int[1];
+        Thread t = new Thread(null, () -> onBigStack[0] = measure(() -> small(0)), "deep", 64L * 1024 * 1024);
+        t.start();
+        t.join();
+        System.out.println("a thread with a 64 MB stack goes much deeper: " + (onBigStack[0] > 4 * smallDepth));
+        System.out.println("and the JVM survives: a StackOverflowError only ends the calls that overflowed");
+    }
+}
+```
+
+```text
+small frames reached thousands of calls: true
+bigger frames run out sooner: true
+a thread with a 64 MB stack goes much deeper: true
+and the JVM survives: a StackOverflowError only ends the calls that overflowed
+```
+
+</Run>
+
+The exact depths change from run to run (the JIT changes frame sizes as it compiles), so the program prints comparisons. On this machine the default stack allowed tens of thousands of small calls. A thread can ask for a bigger stack in its constructor, and `-Xss` changes the default for all threads. Running out of stack is almost always a recursion with no proper base case, not a reason to raise the limit.
+
+`OutOfMemoryError` comes in several kinds, and the message says which. Two can be triggered safely in a moment:
+
+<Run title="6. OutOfMemoryError messages">
+
+```java
+public class Main {
+    public static void main(String[] args) {
+        long max = Runtime.getRuntime().maxMemory();
+        System.out.println("max heap is below 16 GB: " + (max < 16L << 30));
+        try {
+            long[] huge = new long[Integer.MAX_VALUE];        // no array can be this long
+            System.out.println(huge.length);
+        } catch (OutOfMemoryError e) {
+            System.out.println("1. " + e.getMessage());
+        }
+        try {
+            long[] big = new long[2_000_000_000];             // 16 GB: more than the heap can hold
+            System.out.println(big.length);
+        } catch (OutOfMemoryError e) {
+            System.out.println("2. " + e.getMessage());
+        }
+        long[] fine = new long[1_000_000];                    // the JVM carries on afterwards
+        System.out.println("3. a normal 8 MB array still works: " + fine.length);
+    }
+}
+```
+
+```text
+max heap is below 16 GB: true
+1. Requested array size exceeds VM limit
+2. Java heap space
+3. a normal 8 MB array still works: 1000000
+```
+
+</Run>
+
+The first fails before trying: Java arrays are indexed by `int`, and the JVM reserves a few slots, so the largest possible array is slightly under `Integer.MAX_VALUE` elements. The second is the real thing, `Java heap space`: there wasn't room even after a full garbage collection. Catching `OutOfMemoryError` is fine for a single oversized request like this, but if a heap genuinely fills with live objects, the program is in trouble whatever it catches; the fix is to find what's holding on to memory (the measuring performance lesson shows heap dumps).
+
+Escape analysis: when the JIT can prove an object never leaves a method, it can avoid allocating it on the heap at all:
+
+<Run title="7. Allocations that disappear">
+
+```java
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+
+    record Point(int x, int y) {
+        Point plus(Point o) { return new Point(x + o.x, y + o.y); }
+    }
+
+    static long walk(int steps) {                 // creates three Points per step, keeps none
+        long sum = 0;
+        for (int i = 0; i < steps; i++) {
+            Point a = new Point(i, 2);
+            Point b = a.plus(new Point(1, 1));
+            sum += b.x() + b.y();
+        }
+        return sum;
+    }
+
+    public static void main(String[] args) {
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        long r = walk(100_000);
+        long cold = THREADS.getCurrentThreadAllocatedBytes() - before;
+
+        for (int i = 0; i < 300; i++) walk(100_000);     // let the JIT compile walk()
+
+        before = THREADS.getCurrentThreadAllocatedBytes();
+        r += walk(100_000);
+        long hot = THREADS.getCurrentThreadAllocatedBytes() - before;
+
+        System.out.println("result " + r);
+        System.out.println("first run allocated about 3 Points (72 bytes) per step: " + (cold > 100_000 * 60));
+        System.out.println("after JIT compilation it allocates almost nothing: " + (hot < cold / 100));
+    }
+}
+```
+
+```text
+result 10000700000
+first run allocated about 3 Points (72 bytes) per step: true
+after JIT compilation it allocates almost nothing: true
+```
+
+</Run>
+
+The first, interpreted run really allocates 300,000 `Point`s. Once C2 compiles `walk`, it sees that no `Point` escapes the method, so it keeps their fields in CPU registers instead (**scalar replacement**). This is why small short-lived objects are cheaper in Java than their header size suggests, and why measuring allocation only in a cold program can mislead.
+
+<Callout kind="core">
+The heap isn't handed out one object at a time. Each thread gets a private chunk of the young generation called a <b>TLAB</b> (thread-local allocation buffer), and allocating an object is usually just moving a pointer forward within it, a handful of machine instructions with no locking. That's why <code>new</code> in Java is far cheaper than <code>malloc</code> in C, and why the cost of an object is mostly paid later, by the garbage collector, if the object survives.
+</Callout>
+
+### Seeing the effect of JVM options
+
+The object sizes above depend on options you can't set from the online runner. Run program 2 on your machine with different flags to see them change:
+
+```shell
+$ java Main.java                                   # defaults: compressed references, 12-byte headers
+new Object()                  16 bytes
+Long                          24 bytes
+Point(int, int)               24 bytes
+$ java -XX:+UseCompactObjectHeaders Main.java      # Java 25's 8-byte headers
+new Object()                   8 bytes
+Long                          16 bytes
+Point(int, int)               16 bytes
+$ java -XX:-UseCompressedOops Main.java            # 8-byte references, as on heaps over 32 GB
+Order(String, int, boolean)   32 bytes
+```
+
+## <span class="sec-tag">The project</span>Two designs, measured
+
+A café chain keeps a year of orders in memory for reports: a million orders, each with a drink, a quantity, a price in cents and a "hot" flag. The obvious design is a `List<Order>` of records. The alternative stores each field in its own array, **column by column**, and refers to drinks by a small number. The program builds both, measures how many bytes each allocates, and checks they give the same answers.
+
+<Run title="8. Rows or columns?">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.*;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static long allocated() { return THREADS.getCurrentThreadAllocatedBytes(); }
+
+    static final String[] DRINKS = {"latte", "tea", "mocha", "flat white", "iced tea", "cappuccino"};
+    static final int N = 1_000_000;
+
+    // design 1: one object per order
+    record Order(String drink, Integer qty, Integer cents, Boolean hot) {}
+
+    // design 2: one array per field
+    static final class Orders {
+        final byte[] drink = new byte[N];        // index into DRINKS
+        final byte[] qty = new byte[N];
+        final int[] cents = new int[N];
+        final boolean[] hot = new boolean[N];
+    }
+
+    static int qtyOf(int i) { return 1 + i % 4; }
+    static int centsOf(int i) { return 220 + (i * 37) % 300; }
+
+    public static void main(String[] args) {
+        long t0 = allocated();
+        List<Order> rows = new ArrayList<>();
+        for (int i = 0; i < N; i++)
+            rows.add(new Order(DRINKS[i % DRINKS.length], qtyOf(i), centsOf(i), i % 3 != 1));
+        long rowBytes = allocated() - t0;
+
+        long t1 = allocated();
+        Orders cols = new Orders();
+        for (int i = 0; i < N; i++) {
+            cols.drink[i] = (byte) (i % DRINKS.length);
+            cols.qty[i] = (byte) qtyOf(i);
+            cols.cents[i] = centsOf(i);
+            cols.hot[i] = i % 3 != 1;
+        }
+        long colBytes = allocated() - t1;
+
+        long rowTakings = 0, colTakings = 0;
+        int rowHotLattes = 0, colHotLattes = 0;
+        for (Order o : rows) {
+            rowTakings += (long) o.qty() * o.cents();
+            if (o.hot() && o.drink().equals("latte")) rowHotLattes++;
+        }
+        for (int i = 0; i < N; i++) {
+            colTakings += (long) cols.qty[i] * cols.cents[i];
+            if (cols.hot[i] && cols.drink[i] == 0) colHotLattes++;
+        }
+
+        System.out.printf("rows (List<Order> with boxed fields): %,6.1f MB, about %d bytes per order%n", rowBytes / 1e6, rowBytes / N);
+        System.out.printf("columns (primitive arrays):           %,6.1f MB, about %d bytes per order%n", colBytes / 1e6, colBytes / N);
+        System.out.printf("columns use %.1f times less memory%n", (double) rowBytes / colBytes);
+        System.out.println("same takings: " + (rowTakings == colTakings) + " (" + rowTakings + " cents)");
+        System.out.println("same hot lattes: " + (rowHotLattes == colHotLattes) + " (" + rowHotLattes + ")");
+    }
+}
+```
+
+```text
+rows (List<Order> with boxed fields):   62.6 MB, about 62 bytes per order
+columns (primitive arrays):              7.0 MB, about 7 bytes per order
+columns use 8.9 times less memory
+same takings: true (924998400 cents)
+same hot lattes: true (166667)
+```
+
+</Run>
+
+Where the row design's bytes go, per order:
+
+- **The `Order` object:** a 12-byte header and four 4-byte references: 28, padded to 32.
+- **The boxed fields:** `qty()` and `hot()` come from caches (`Integer.valueOf` caches -128 to 127, and there are only two `Boolean`s), but almost every `cents` value is a new 16-byte `Integer`.
+- **The list:** a 4-byte reference per element in `ArrayList`'s backing array, plus the copies made each time the array grew.
+
+The column design pays 1 + 1 + 4 + 1 = 7 bytes per order, plus four array headers in total. It's also faster to scan, because the CPU reads consecutive bytes instead of jumping between objects. The price is code that's harder to read and change, so it's worth it only for large, hot data: analytics, games, caches with millions of entries. With `int` fields instead of `Integer`, the record design already gets much closer; try it in exercise 2.
+
+## <span class="sec-tag">Check yourself</span>Quiz
+
+<Quiz q={[
+{q:"Where does the object created by new Order(\"tea\", 1) live, and where does the variable o in Order o = new Order(...) live?", o:["Both on the stack","The object on the heap, the reference o in the current method's stack frame","Both on the heap","The object in metaspace, o on the heap"], a:1, w:"Objects are allocated on the heap; local variables, including references, are slots in the frame."},
+{q:"How many bytes does new Object() take on a default 64-bit JVM?", o:["0","8","16","24"], a:2, w:"A 12-byte header (8-byte mark word + 4-byte compressed class pointer), padded to a multiple of 8: 16."},
+{q:"A method sets its parameter list = new ArrayList<>(). Does the caller's variable change?", o:["Yes, Java passes objects by reference","No: the method has a copy of the reference, and re-pointing the copy doesn't affect the caller","Only if the list was empty","Only for final variables"], a:1, w:"Java passes everything by value, including references."},
+{q:"What usually causes StackOverflowError?", o:["Too many objects on the heap","Recursion that goes too deep, often a missing base case","A full metaspace","Too many threads"], a:1, w:"Each call needs a frame on the thread's fixed-size stack."},
+{q:"Why can an ArrayList<Integer> of a million values use about five times the memory of an int[]?", o:["ArrayList stores each value twice","Each value is a separate Integer object with a header, plus a reference to it","Integers are 64-bit","The JVM pads lists to 1 MB"], a:1, w:"4 bytes of data become a 16-byte object plus a 4-byte reference."}
+]} />
+
+## Exercises
+
+<div class="ex">
+
+#### <span>Ex 1</span>Predict the sizes
+
+Predict the size of each class, then measure it with the allocation counter from program 2: a class with one `byte`; one with one `long`; one with three `int`s; one with a `String` and a `long`; and a `record Range(double from, double to)`.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Predict the sizes">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.function.IntFunction;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static final Object[] keep = new Object[100_000];
+
+    static long bytesEach(IntFunction<Object> make) {
+        for (int i = 0; i < keep.length; i++) keep[i] = make.apply(i);
+        long before = THREADS.getCurrentThreadAllocatedBytes();
+        for (int i = 0; i < keep.length; i++) keep[i] = make.apply(i);
+        return Math.round((THREADS.getCurrentThreadAllocatedBytes() - before) / (double) keep.length);
+    }
+
+    static class OneByte { byte b; }
+    static class OneLong { long l; }
+    static class ThreeInts { int a, b, c; }
+    static class NameAndId { String name = "x"; long id; }
+    record Range(double from, double to) {}
+
+    public static void main(String[] args) {
+        System.out.println("OneByte   predicted 16, measured " + bytesEach(i -> new OneByte()));
+        System.out.println("OneLong   predicted 24, measured " + bytesEach(i -> new OneLong()));
+        System.out.println("ThreeInts predicted 24, measured " + bytesEach(i -> new ThreeInts()));
+        System.out.println("NameAndId predicted 24, measured " + bytesEach(i -> new NameAndId()));
+        System.out.println("Range     predicted 32, measured " + bytesEach(i -> new Range(i, i + 1)));
+    }
+}
+```
+
+```text
+OneByte   predicted 16, measured 16
+OneLong   predicted 24, measured 24
+ThreeInts predicted 24, measured 24
+NameAndId predicted 24, measured 24
+Range     predicted 32, measured 32
+```
+
+</Run>
+
+12 + 1 = 13 → 16. 12 + 8 = 20 → 24. 12 + 12 = 24. 12 + 4 + 8 = 24. 12 + 16 = 28 → 32. The header is the same 12 bytes every time; the padding to 8 explains the rest.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 2</span>Records with primitives
+
+Change the project's `Order` record to use `int qty, int cents, boolean hot` instead of boxed types, keep the `List`, and measure again. How much of the gap to the column design does that close?
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Primitive record fields">
+
+```java
+import java.lang.management.ManagementFactory;
+import java.util.*;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static final String[] DRINKS = {"latte", "tea", "mocha", "flat white", "iced tea", "cappuccino"};
+    static final int N = 1_000_000;
+
+    record Boxed(String drink, Integer qty, Integer cents, Boolean hot) {}
+    record Plain(String drink, int qty, int cents, boolean hot) {}
+
+    public static void main(String[] args) {
+        long t0 = THREADS.getCurrentThreadAllocatedBytes();
+        List<Boxed> boxed = new ArrayList<>(N);
+        for (int i = 0; i < N; i++) boxed.add(new Boxed(DRINKS[i % 6], 1 + i % 4, 220 + (i * 37) % 300, i % 3 != 1));
+        long t1 = THREADS.getCurrentThreadAllocatedBytes();
+        List<Plain> plain = new ArrayList<>(N);
+        for (int i = 0; i < N; i++) plain.add(new Plain(DRINKS[i % 6], 1 + i % 4, 220 + (i * 37) % 300, i % 3 != 1));
+        long t2 = THREADS.getCurrentThreadAllocatedBytes();
+        System.out.printf("boxed fields: %d bytes per order%n", (t1 - t0) / N);
+        System.out.printf("plain fields: %d bytes per order%n", (t2 - t1) / N);
+        System.out.println("lists hold " + boxed.size() + " and " + plain.size());
+    }
+}
+```
+
+```text
+boxed fields: 52 bytes per order
+plain fields: 36 bytes per order
+lists hold 1000000 and 1000000
+```
+
+</Run>
+
+Sizing the `ArrayList` up front removes the growth copies, and primitive fields remove the `Integer` objects: each order becomes one 32-byte object (12 + 4 + 4 + 4 + 1, padded) plus a 4-byte reference. That's most of the saving, with code that's still easy to read. The column design's remaining advantage is mainly for scanning speed and very large data.
+
+</details>
+</div>
+
+<div class="ex">
+
+#### <span>Ex 3</span>The Integer cache
+
+`Integer.valueOf` returns cached objects for -128 to 127. Measure the bytes allocated per call of `Integer.valueOf(i % 100)` and of `Integer.valueOf(1000 + i)`, and show with `==` why comparing `Integer`s with `==` is a bug.
+
+<details>
+<summary>Show a solution</summary>
+
+<Run title="Integer cache">
+
+```java
+import java.lang.management.ManagementFactory;
+
+public class Main {
+    static final com.sun.management.ThreadMXBean THREADS =
+            (com.sun.management.ThreadMXBean) ManagementFactory.getThreadMXBean();
+    static final Integer[] keep = new Integer[100_000];
+
+    public static void main(String[] args) {
+        for (int round = 0; round < 2; round++) {           // second round is measured
+            long a = THREADS.getCurrentThreadAllocatedBytes();
+            for (int i = 0; i < keep.length; i++) keep[i] = Integer.valueOf(i % 100);
+            long b = THREADS.getCurrentThreadAllocatedBytes();
+            for (int i = 0; i < keep.length; i++) keep[i] = Integer.valueOf(1000 + i);
+            long c = THREADS.getCurrentThreadAllocatedBytes();
+            if (round == 1) {
+                System.out.println("small values: " + (b - a) / keep.length + " bytes per call");
+                System.out.println("large values: " + (c - b) / keep.length + " bytes per call");
+            }
+        }
+        Integer x = 100, y = 100, p = 1000, q = 1000;
+        System.out.println("100 == 100:   " + (x == y));
+        System.out.println("1000 == 1000: " + (p == q) + ", equals: " + p.equals(q));
+    }
+}
+```
+
+```text
+small values: 0 bytes per call
+large values: 16 bytes per call
+100 == 100:   true
+1000 == 1000: false, equals: true
+```
+
+</Run>
+
+Small values come from the cache, so nothing is allocated and `==` happens to be true. Larger values are new objects, so `==` compares two different references and is false even though the numbers are equal. Always compare boxed numbers with `equals`, or unbox them first.
+
+</details>
+</div>
