@@ -3,11 +3,14 @@
 // whose frontmatter sets: title, track (f, o, l, a, k, t or u), module, meta, lede, and optionally next.
 import Base from './Base.astro';
 import { T, LEVELS } from '../data/curriculum.js';
+import { VIDEOS } from '../data/videos.js';
+import Video from '../components/Video.astro';
 const { frontmatter: f } = Astro.props;
 const base = import.meta.env.BASE_URL.replace(/\/?$/, '/');
 const track = T.find((t) => t.id === f.track);
 const mod = track.mods.find((m) => m[0] === f.module);
 const [roast, lvName, beans] = LEVELS[mod[2]];
+const vid = VIDEOS[f.module];
 ---
 <Base title={`${f.title} · Bean to Bytecode`} description={f.lede}>
   <article class={`lesson tr-${f.track}`}>
@@ -28,7 +31,10 @@ const [roast, lvName, beans] = LEVELS[mod[2]];
       </div>
     </div><div class="band" aria-hidden="true"></div></div>
     <div class="wrap lbody">
-      <div class="panel-build callout tip"><p class="ct">You'll build</p><p>{mod[4]}</p></div>
+      <div class={`brief${vid ? '' : ' novid'}`}>
+        <div class="panel-build callout tip"><p class="ct">You'll build</p><p>{mod[4]}</p></div>
+        {vid && <div class="brief-v"><p class="vk">Watch alongside</p><Video v={vid} /></div>}
+      </div>
       <slot />
       <div class="lfoot">
         <button class="done" type="button" data-m={f.module} aria-pressed="false">Mark done</button>
